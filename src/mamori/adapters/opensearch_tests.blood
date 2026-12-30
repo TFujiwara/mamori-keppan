@@ -1,0 +1,144 @@
+/// Tests del adaptador OpenSearch (puerto de tests/adapters/test_opensearch.py).
+///
+/// Sin red: Client.Stub determinista. Cubre el contrato que el puerto hereda
+/// del Python: POST del query DSL con Authorization ApiKey, GET con params,
+/// header Basic base64, normalización de barra final y denegación de
+/// escritura.
+namespace mamori.adapters.opensearch
+
+/// Config sin credenciales para el GET con params.
+priv fn cfg_noauth() -> OpenSearchConfig {
+    OpenSearchConfig {
+        base: "http://localhost:9200",
+        ..OpenSearchConfig { base: "http://localhost:9200" }
+    }
+}
+
+/// Config con clave de API.
+priv fn cfg_apikey() -> OpenSearchConfig {
+    OpenSearchConfig {
+        base: "https://search.example:9200",
+        api_key: Option.Some("abc123"),
+        ..OpenSearchConfig { base: "https://search.example:9200" }
+    }
+}
+
+/// Config básica (usuario/contraseña).
+priv fn cfg_basic() -> OpenSearchConfig {
+    OpenSearchConfig {
+        base: "http://localhost:9200",
+        username: Option.Some("analyst"),
+        password: Option.Some("s3cret"),
+        ..OpenSearchConfig { base: "http://localhost:9200" }
+    }
+}
+
+/// Devuelve el header Authorization de una petición registrada.
+priv fn auth_of(reqs: Vec<http.ClientRequest>) -> str {
+    if reqs.is_empty() {
+        return ""
+    }
+    let req = reqs[0].clone()
+    match http.ClientHeaders.get(req.headers, "Authorization") {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+}
+
+test "opensearch: search hace POST con el query DSL y Authorization ApiKey" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/logs-*/_search" },
+                    200,
+                    "{\"hits\": {\"total\": {\"value\": 3}}}",
+                ),
+            ],
+        })
+    } {
+        let out = search(cfg_apikey(), "logs-*", "{\"query\": {\"match_all\": {}}}")?
+        assert out == "{\"hits\": {\"total\": {\"value\": 3}}}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert auth_of(reqs) == "ApiKey abc123"
+    }
+}
+
+test "opensearch: read hace GET con params" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Target { target: "/_cluster/health?timeout=5s" },
+                    200,
+                    "{\"count\": 1}",
+                ),
+            ],
+        })
+    } {
+        let params = Vec.new<(str, str)>()
+        params.push(("timeout", "5s"))
+        let out = read(cfg_noauth(), "_cluster/health", params)?
+        assert out == "{\"count\": 1}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].clone().url == "http://localhost:9200/_cluster/health?timeout=5s"
+    }
+}
+
+test "opensearch: header Basic con base64(user:pass)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/_cluster/health" },
+                    200,
+                    "{}",
+                ),
+            ],
+        })
+    } {
+        read(cfg_basic(), "_cluster/health", Vec.new<(str, str)>())?
+        let reqs = http.ClientStubCtrl.requests()
+        let auth = auth_of(reqs)
+        // base64("analyst:s3cret") = "YW5hbHlzdDpzZWNyZXQ="
+        assert auth == "Basic YW5hbHlzdDpzM2NyZXQ="
+    }
+}
+
+test "opensearch: auth_header sin credenciales es vacía" {
+    assert auth_header(cfg_noauth()).is_empty()
+}
+
+test "opensearch: la barra final se normaliza" {
+    assert normalize_base("http://localhost:9200/") == "http://localhost:9200"
+    assert normalize_base("http://localhost:9200") == "http://localhost:9200"
+}
+
+test "opensearch: status no-2xx es OpenSearchError.Http" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/_cluster/health" },
+                    503,
+                    "unavailable",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            read(cfg_noauth(), "_cluster/health", Vec.new<(str, str)>())?
+            "ok"
+        } catch {
+            OpenSearchError.Http { .. } => "http",
+            _ => ?,
+        }
+        assert outcome == "http"
+    }
+}

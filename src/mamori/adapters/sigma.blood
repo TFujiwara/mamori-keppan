@@ -1,12 +1,25 @@
-/// Adaptador Sigma — validación y borradores (puerto parcial de
-/// src/mamori/adapters/sigma/client.py; la fase 4 del puerto añade lectura y
-/// listado de ficheros en rules/).
+/// Adaptador Sigma — validación, borradores y ficheros (puerto de
+/// src/mamori/adapters/sigma/client.py).
 ///
 /// Mamori nunca despliega reglas en el SIEM: los borradores salen con
 /// `status: test` para revisión humana (documento de diseño, fase 3:
-/// ingeniería de detecciones). Las funciones de este fichero son puras sobre
-/// el Doc del paquete yaml: testeables sin disco.
+/// ingeniería de detecciones). La validación y el emisor son puros sobre el
+/// Doc del paquete yaml; la lectura y el listado usan std.sys.Fs (nivel 0:
+/// solo lectura — write no existe aquí, denegar por defecto).
 namespace mamori.adapters.sigma
+
+/// Errores del adaptador Sigma (fiel a FileNotFoundError/ValueError del
+/// original, tipados).
+@derive(std.Eq, std.Show)
+pub enum SigmaError {
+    /// El fichero de la regla no existe.
+    NotFound { path: str }
+    /// El borrador falló la validación Sigma.
+    InvalidRule { problems: Vec<str> }
+    /// El YAML generado no se puede parsear (no debería ocurrir: denegar
+    /// por defecto en vez de proponer algo ilegible).
+    BadYaml { detail: str }
+}
 
 /// Campos exigidos por la especificación Sigma más los que exige
 /// CONTRIBUTING.md (author, date, description).
@@ -117,4 +130,457 @@ pub fn force_status_test(yaml_text: str) -> str {
     let text = std.text.join(out, "\n")
     text.push("\n")
     text
+}
+
+// ---------------------------------------------------------------------------
+// Lectura y listado (nivel 0: solo lectura; write no existe — denegar por
+// defecto: las acciones de nivel 2 pasan por ApprovalGate, no por aquí).
+// ---------------------------------------------------------------------------
+
+/// Carga una regla por nombre (query = fichero sin extensión).
+///
+/// El nombre se reduce a su último segmento: una consulta nunca puede escapar
+/// de rules_dir (los datos de entrada son hostiles — fiel al Path(query).name
+/// del original).
+pub fn read_rule(rules_dir: str, query: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, SigmaError }
+{
+    let parts = query.split("/")
+    if parts.is_empty() {
+        fail SigmaError.NotFound { path: rules_dir.clone() }
+    }
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() {
+        fail SigmaError.NotFound { path: rules_dir.clone() }
+    }
+    let path = "${rules_dir}/${name}.yml"
+    if !std.sys.Fs.exists(path)? {
+        fail SigmaError.NotFound { path: path }
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Nombres (stems) de las reglas .yml disponibles en rules_dir, ordenados.
+/// Si el directorio no existe: lista vacía (fiel al glob del original).
+pub fn list_rules(rules_dir: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let names = Vec.new<str>()
+    if !std.sys.Fs.exists(rules_dir)? {
+        return names
+    }
+    let entries = std.sys.Fs.list(rules_dir)?
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".yml") {
+            // stem: el nombre sin la extensión de 4 bytes.
+            names.push(e.name[0..e.name.len() - 4].clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+// ---------------------------------------------------------------------------
+// Emisor YAML mínimo para construir borradores.
+//
+// El paquete yaml parsea y emite, pero no hay constructor de documentos: un
+// árbol pequeño (YamlValue) serializa en estilo block (indent 2) el input de
+// draft_rule. La normalización final la hace el paquete (yaml.emit); este
+// emisor solo necesita producir YAML parseable.
+// ---------------------------------------------------------------------------
+
+/// Valor YAML construible programáticamente (mapas ordenados: el orden de
+///inserción es el orden del documento).
+pub enum YamlValue {
+    pub Str(str)
+    pub Bool(bool)
+    pub Num(u64)
+    pub Seq(Vec<YamlValue>)
+    pub Map(Vec<(str, YamlValue)>)
+}
+
+/// Espacios de indentación.
+priv fn spaces(n: u64) -> str {
+    let out: str = ""
+    let out = out
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push(" ")
+        continue(i + 1)
+    }
+    out
+}
+
+/// ¿El primer byte es un indicador YAML (el scalar dejaría de ser plano)?
+priv fn is_indicator(b: u8) -> bool {
+    b == 45   // -
+        || b == 63   // ?
+        || b == 58   // :
+        || b == 44   // ,
+        || b == 91   // [
+        || b == 93   // ]
+        || b == 123  // {
+        || b == 125  // }
+        || b == 35   // #
+        || b == 38   // &
+        || b == 42   // *
+        || b == 33   // !
+        || b == 124  // |
+        || b == 62   // >
+        || b == 39   // '
+        || b == 34   // "
+        || b == 37   // %
+        || b == 64   // @
+        || b == 96   // `
+}
+
+/// Plegado ASCII a minúsculas (comparaciones de literales bool/null).
+priv fn fold_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let out = out
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        continue(i + 1)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// ¿La cadena se parsearía como algo distinto de str (bool/null/número)?
+priv fn is_non_string(s: str) -> bool {
+    let folded = fold_lower(s)
+    if folded == "true" || folded == "false" {
+        return true
+    }
+    if folded == "null" || s == "~" {
+        return true
+    }
+    // Entero: todos dígitos (con signo opcional).
+    let digits = true
+    let has_digit = false
+    let start = if s.byte(0) == 43 || s.byte(0) == 45 { 1 } else { 0 }
+    let i = start
+    loop (i: u64 = i) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            has_digit = true
+        } else {
+            digits = false
+        }
+        continue(i + 1)
+    }
+    if digits && has_digit {
+        return true
+    }
+    // Float-ish: dígitos con un punto o exponente.
+    if s.contains(".") || folded.contains("e") {
+        let numeric = true
+        let j: u64 = 0
+        loop (j: u64 = j) {
+            if j >= s.len() {
+                break
+            }
+            let b = s.byte(j)
+            let ok = (b >= 48 && b <= 57) || b == 46 || b == 43 || b == 45 || b == 101 || b == 69
+            if !ok {
+                numeric = false
+            }
+            continue(j + 1)
+        }
+        if numeric && has_digit {
+            return true
+        }
+    }
+    false
+}
+
+/// ¿El scalar puede ir plano (sin comillas) en estilo block?
+priv fn plain_safe(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if is_indicator(s.byte(0)) {
+        return false
+    }
+    // Espacios alrededor: cambian el valor o lo vuelven ambiguo.
+    if s.byte(0) == 32 || s.byte(s.len() - 1) == 32 {
+        return false
+    }
+    // Caracteres de control o salto de línea: el block style se complica.
+    let i: u64 = 0
+    loop (i: u64 = i) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        continue(i + 1)
+    }
+    if s.contains(": ") || s.contains(" #") || s.ends_with(":") {
+        return false
+    }
+    !is_non_string(s)
+}
+
+/// Comilla simple con escape por duplicación (' → '').
+priv fn quote_single(s: str) -> str {
+    let out: str = ""
+    let out = out
+    out.push("'")
+    out.push(s.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+/// Serializa un scalar/clave: plano si es seguro, comilla simple si no.
+priv fn quote_scalar(s: str) -> str {
+    if plain_safe(s) {
+        s.clone()
+    } else {
+        quote_single(s)
+    }
+}
+
+/// Emite pares "clave: valor" en estilo block. inline_first: el primer par va
+/// en la línea actual (tras un "- ") sin prefijo de indentación.
+priv fn emit_pairs(pairs: Vec<(str, YamlValue)>, indent: u64, inline_first: bool) -> str {
+    let out: str = ""
+    let out = out
+    for i in 0..pairs.len() {
+        let pair = pairs[i].clone()
+        let k = pair.0
+        let v = pair.1
+        if !(i == 0 && inline_first) {
+            out.push(spaces(indent))
+        }
+        out.push(quote_scalar(k))
+        match v {
+            .Str(s) => {
+                out.push(": ")
+                out.push(quote_scalar(s))
+                out.push("\n")
+            }
+            .Bool(b) => {
+                out.push(": ")
+                out.push(if b { "true" } else { "false" })
+                out.push("\n")
+            }
+            .Num(n) => {
+                out.push(": ${n}\n")
+            }
+            .Map(inner) => {
+                if inner.is_empty() {
+                    out.push(": {}\n")
+                } else {
+                    out.push(":\n")
+                    out.push(emit_pairs(inner, indent + 2, false))
+                }
+            }
+            .Seq(items) => {
+                if items.is_empty() {
+                    out.push(": []\n")
+                } else {
+                    out.push(":\n")
+                    out.push(emit_seq(items, indent + 2))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Emite una secuencia block ("- item") con la indentación dada.
+priv fn emit_seq(items: Vec<YamlValue>, indent: u64) -> str {
+    let out: str = ""
+    let out = out
+    for item in items {
+        out.push(spaces(indent))
+        match item {
+            .Map(pairs) => {
+                if pairs.is_empty() {
+                    out.push("- {}\n")
+                } else {
+                    out.push("- ")
+                    out.push(emit_pairs(pairs, indent + 2, true))
+                }
+            }
+            .Str(s) => {
+                out.push("- ")
+                out.push(quote_scalar(s))
+                out.push("\n")
+            }
+            .Bool(b) => {
+                out.push("- ")
+                out.push(if b { "true" } else { "false" })
+                out.push("\n")
+            }
+            .Num(n) => {
+                out.push("- ${n}\n")
+            }
+            .Seq(inner) => {
+                if inner.is_empty() {
+                    out.push("- []\n")
+                } else {
+                    out.push("-\n")
+                    out.push(emit_seq(inner, indent + 2))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Serializa un valor YAML en estilo block (2 espacios de indentación).
+/// Termina en salto de línea; los mapas vacíos son "{}" y las secuencias
+/// vacías "[]" (como el dump del original).
+pub fn yaml_text(value: YamlValue) -> str {
+    match value {
+        .Map(pairs) => {
+            if pairs.is_empty() {
+                "{}\n"
+            } else {
+                emit_pairs(pairs, 0, true)
+            }
+        }
+        .Seq(items) => {
+            if items.is_empty() {
+                "[]\n"
+            } else {
+                emit_seq(items, 0)
+            }
+        }
+        .Str(s) => {
+            let out: str = ""
+            let out = out
+            out.push(quote_scalar(s))
+            out.push("\n")
+            out
+        }
+        .Bool(b) => {
+            let out: str = ""
+            let out = out
+            out.push(if b { "true" } else { "false" })
+            out.push("\n")
+            out
+        }
+        .Num(n) => "${n}\n",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Borradores (nivel 1): YAML con status: test, validado antes de salir.
+// ---------------------------------------------------------------------------
+
+/// Parámetros del borrador (fiel a draft_rule del original).
+pub struct DraftRuleSpec {
+    pub title: str
+    pub description: str
+    pub logsource: Vec<(str, YamlValue)>
+    pub detection: Vec<(str, YamlValue)>
+    pub author: str = "mamori"
+    pub date: Option<str> = Option.None
+    pub level: str = "medium"
+    pub references: Option<Vec<str>> = Option.None
+    pub tags: Option<Vec<str>> = Option.None
+    pub falsepositives: Option<Vec<str>> = Option.None
+}
+
+/// Produce una regla Sigma en YAML como borrador (`status: test`).
+///
+/// Valida la regla antes de devolverla: un borrador inválido falla
+/// SigmaError.InvalidRule en vez de salir como propuesta. Nunca despliega.
+///
+/// id: uuid4 real (UUID v4 con azar; Python usaba uuid.uuid4()).
+/// date: la fecha de hoy (YYYY-MM-DD) si no se pasa.
+pub fn draft_rule(spec: DraftRuleSpec) -> str
+    needs { std.sys.Random, std.sys.Clock }
+    fails { std.os.Errno, yaml.Error, SigmaError }
+{
+    let id = std.Uuid.text(std.Uuid.v4()?)
+    let today = std.time.format_date(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }).date)
+
+    let rule: Vec<(str, YamlValue)> = Vec.new<(str, YamlValue)>()
+    rule.push(("title", YamlValue.Str(spec.title.clone())))
+    rule.push(("id", YamlValue.Str(id)))
+    rule.push(("status", YamlValue.Str("test")))
+    rule.push(("description", YamlValue.Str(spec.description.clone())))
+    rule.push(("author", YamlValue.Str(spec.author.clone())))
+    let date_text = match spec.date {
+        Option.Some(d) => d,
+        Option.None => today,
+    }
+    rule.push(("date", YamlValue.Str(date_text.clone())))
+    rule.push(("logsource", YamlValue.Map(spec.logsource.clone())))
+    rule.push(("detection", YamlValue.Map(spec.detection.clone())))
+    rule.push(("level", YamlValue.Str(spec.level.clone())))
+
+    match spec.references {
+        Option.Some(refs) => {
+            if !refs.is_empty() {
+                let items = Vec.new<YamlValue>()
+                for r in refs {
+                    items.push(YamlValue.Str(r.clone()))
+                }
+                rule.push(("references", YamlValue.Seq(items)))
+            }
+        }
+        Option.None => (),
+    }
+    match spec.tags {
+        Option.Some(tags) => {
+            if !tags.is_empty() {
+                let items = Vec.new<YamlValue>()
+                for t in tags {
+                    items.push(YamlValue.Str(t.clone()))
+                }
+                rule.push(("tags", YamlValue.Seq(items)))
+            }
+        }
+        Option.None => (),
+    }
+    match spec.falsepositives {
+        Option.Some(fp) => {
+            if !fp.is_empty() {
+                let items = Vec.new<YamlValue>()
+                for f in fp {
+                    items.push(YamlValue.Str(f.clone()))
+                }
+                rule.push(("falsepositives", YamlValue.Seq(items)))
+            }
+        }
+        Option.None => (),
+    }
+
+    let yaml_text = yaml_text(YamlValue.Map(rule))
+
+    // Validación: el borrador debe pasar la misma validación que una regla
+    // cargada (fiel a validate() del original).
+    let doc = yaml.parse(yaml_text)?
+    let root = match yaml.Doc.root_id(doc) {
+        Option.Some(r) => r,
+        Option.None => fail SigmaError.InvalidRule {
+            problems: Vec.new<str>(),
+        },
+    }
+    let problems = validate_rule(doc, root)
+    if !problems.is_empty() {
+        fail SigmaError.InvalidRule { problems: problems }
+    }
+
+    // El status: test ya está garantizado por el constructor, pero se aplica
+    // force_status_test por si el flujo futuro lo cambia (defensa en
+    // profundidad, fiel al "nunca despliega" del original).
+    force_status_test(yaml_text)
 }

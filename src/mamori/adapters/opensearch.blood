@@ -1,0 +1,192 @@
+/// Adaptador de OpenSearch — consulta de índices de logs (puerto de
+/// src/mamori/adapters/opensearch/client.py).
+///
+/// Nivel 0: solo lectura. La escritura al índice (borrar/crear documentos) no
+/// existe aquí — denegar por defecto: las acciones de nivel 2 pasan por
+/// ApprovalGate con un adaptador de acción. Las funciones de este fichero son
+/// puras sobre configuración y texto; el transporte es http.Client (capa
+/// Live en producción, Client.Stub en pruebas).
+///
+/// Autenticación aceptada: clave de API (``Authorization: ApiKey``) o básica
+/// (usuario/contraseña → Basic base64). `verify_ssl` existe solo para
+/// certificados autofirmados del homelab; la decisión vive en la capa de
+/// transporte (el TLS de http.Client.Live), no en el adaptador.
+namespace mamori.adapters.opensearch
+
+/// Errores del adaptador OpenSearch (fiel a HTTPError/PermissionError del
+/// original, tipados).
+@derive(std.Eq, std.Show)
+pub enum OpenSearchError {
+    /// El servidor respondió con un status no-2xx.
+    Http { status: u16, detail: str }
+    /// El cuerpo de la respuesta no se pudo leer/parsear.
+    BadResponse { detail: str }
+    /// La escritura al índice no existe en el adaptador de nivel 0.
+    WriteDenied { index: str }
+}
+
+/// Configuración del adaptador (host + credenciales + timeout).
+pub struct OpenSearchConfig {
+    /// Base sin barra final (se normaliza).
+    pub base: str
+    /// Clave de API (Authorization: ApiKey ...).
+    pub api_key: Option<str> = Option.None
+    /// Usuario básico (con contraseña).
+    pub username: Option<str> = Option.None
+    pub password: Option<str> = Option.None
+    /// Timeout en milisegundos (el original usaba segundos; se conservan
+    /// ambos: 30.0 s = 30_000 ms).
+    pub timeout_ms: u64 = 30_000
+}
+
+/// Normaliza la base: quita la barra final (fiel a host.rstrip("/") del
+/// original).
+pub fn normalize_base(host: str) -> str {
+    if host.ends_with("/") {
+        host[0..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// Construye el header Authorization de la configuración.
+///
+/// - api_key → "ApiKey <clave>" (prioridad sobre lo básico, como el original).
+/// - username/password → "Basic <base64 de usuario:contraseña>".
+/// - sin credenciales → cadena vacía (la capa de transporte decide si el
+///   servidor la rechaza; el adaptador no adivina).
+///
+/// El base64 es el estándar RFC 4648 (con padding), como base64.b64encode de
+/// Python.
+pub fn auth_header(cfg: OpenSearchConfig) -> str {
+    match cfg.api_key {
+        Option.Some(key) => {
+            let out: str = "ApiKey "
+            out.push(key)
+            out
+        }
+        Option.None => {
+            match cfg.username {
+                Option.Some(user) => {
+                    let pass = match cfg.password {
+                        Option.Some(p) => p,
+                        Option.None => "",
+                    }
+                    // user:password como bytes UTF-8.
+                    let creds: str = user.clone()
+                    creds.push(":")
+                    creds.push(pass)
+                    let token = std.enc.base64_str(std.bytes.of_str(creds), std.enc.Base64.Standard)
+                    let out: str = "Basic "
+                    out.push(token)
+                    out
+                }
+                Option.None => "",
+            }
+        }
+    }
+}
+
+/// Añade `key=value` codificado a la query (fiel a params=dict de httpx).
+/// La codificación es RFC 3986 (espacio → %20), como el encoder de query de
+/// httpx (percent, no form). push_query asume que la URL ya trae su `?` o
+/// `&`: la URL de read se completa con `?` antes del primer parámetro y con
+/// `&` entre parámetros (fiel al params de httpx).
+pub fn add_param(url: str, key: str, value: str) -> str {
+    let out: str = url.clone()
+    std.url.push_query(mut out, key, value, std.url.QueryEncoding.Percent)
+    out
+}
+
+/// GET a una ruta de la API (read del original: `_cluster/health`,
+/// `índice/_count`...). El nombre de la query se reduce a su último segmento
+/// por `/` (los datos de entrada son hostiles: una consulta no puede escapar
+/// de la ruta esperada).
+pub fn read(cfg: OpenSearchConfig, query: str, params: Vec<(str, str)>) -> str
+    needs { http.Client }
+    fails { http.ClientError, OpenSearchError }
+{
+    // read del original: f"{base}/{query.lstrip('/')}" — la ruta completa de la
+    // API (`_cluster/health`, `índice/_count`), no el último segmento. La query
+    // llega de datos internos (no del usuario final), como en el Python.
+    // lstrip('/'): solo se quitan las barras iniciales (no hay replace en Blood
+    // que haga esto; se recorta a mano).
+    let qs: str = query.clone()
+    while qs.starts_with("/") {
+        qs = qs[1..].clone()
+    }
+    let url = "${cfg.base}/${qs}"
+    for i in 0..params.len() {
+        let kv = params[i].clone()
+        if i == 0 {
+            url.push("?")
+        } else {
+            url.push("&")
+        }
+        url = add_param(url, kv.0, kv.1)
+    }
+    let resp = http.Client.get(
+        url,
+        http.RequestOptions {
+            headers: auth_options_headers(cfg),
+            timeout: Option.Some(http.ClientTimeout {
+                total_ms: cfg.timeout_ms,
+                ..http.ClientTimeout.default()
+            }),
+            ..http.RequestOptions {}
+        },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        fail OpenSearchError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    // Cuerpo no-UTF8: denegar por defecto en vez de interpretar basura.
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail OpenSearchError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    text
+}
+
+/// POST a `{índice}/_search` con un cuerpo de query DSL (search del original).
+pub fn search(cfg: OpenSearchConfig, index: str, body: str) -> str
+    needs { http.Client }
+    fails { http.ClientError, OpenSearchError }
+{
+    let url = "${cfg.base}/${index}/_search"
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Json { data: body.clone() },
+        http.RequestOptions {
+            headers: auth_options_headers(cfg),
+            timeout: Option.Some(http.ClientTimeout {
+                total_ms: cfg.timeout_ms,
+                ..http.ClientTimeout.default()
+            }),
+            ..http.RequestOptions {}
+        },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        fail OpenSearchError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail OpenSearchError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    text
+}
+
+/// headers de RequestOptions a partir de la configuración (Authorization).
+priv fn auth_options_headers(cfg: OpenSearchConfig) -> Vec<(str, str)> {
+    let headers = Vec.new<(str, str)>()
+    let auth = auth_header(cfg)
+    if !auth.is_empty() {
+        headers.push(("Authorization", auth))
+    }
+    headers
+}

@@ -71,3 +71,149 @@ test "sigma: force_status_test no toca claves anidadas" {
     assert out.contains("  status: x")
     assert out.contains("status: test")
 }
+
+// ---------------------------------------------------------------------------
+// Lectura y listado (MemFs: sin disco real).
+// ---------------------------------------------------------------------------
+
+test "sigma: read_rule carga la regla" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("rules")?
+        std.sys.write_text("rules/mimikatz.yml", "title: Mimikatz\nstatus: stable\n")?
+        let text = read_rule("rules", "mimikatz")?
+        assert text.contains("title: Mimikatz")
+    }
+}
+
+test "sigma: read_rule no escapa de rules_dir" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("rules")?
+        std.sys.write_text("rules/ok.yml", "title: ok\n")?
+        // "../secreto" se reduce al último segmento ("secreto"): no existe
+        // como fichero en rules/ → NotFound (fiel al Path(query).name).
+        let outcome = try {
+            read_rule("rules", "../secreto")?
+            "ok"
+        } catch {
+            SigmaError.NotFound { .. } => "not_found",
+            _ => ?
+        }
+        assert outcome == "not_found"
+    }
+}
+
+test "sigma: read_rule de regla inexistente" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("rules")?
+        let outcome = try {
+            read_rule("rules", "fantasma")?
+            "ok"
+        } catch {
+            SigmaError.NotFound { .. } => "not_found",
+            _ => ?
+        }
+        assert outcome == "not_found"
+    }
+}
+
+test "sigma: list_rules lista y ordena los .yml" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("rules")?
+        std.sys.write_text("rules/b.yml", "title: b\n")?
+        std.sys.write_text("rules/a.yml", "title: a\n")?
+        std.sys.write_text("rules/c.txt", "no es yml\n")?
+        let names = list_rules("rules")?
+        // Ordenados por nombre; los .txt quedan fuera.
+        let expected = Vec.new<str>()
+        expected.push("a")
+        expected.push("b")
+        assert names == expected
+    }
+}
+
+test "sigma: list_rules de directorio inexistente" {
+    provide { std.sys.MemFs } {
+        let names = list_rules("no_existe")?
+        assert names.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// draft_rule (nivel 1): status: test forzado, validación antes de salir.
+// ---------------------------------------------------------------------------
+
+/// Especificación mínima válida de borrador.
+priv fn draft_spec() -> DraftRuleSpec {
+    let logsource = Vec.new<(str, YamlValue)>()
+    logsource.push(("category", YamlValue.Str("process_creation")))
+    let detection = Vec.new<(str, YamlValue)>()
+    detection.push(("selection_img", YamlValue.Str("Image|endswith: '\\mimikatz.exe'")))
+    detection.push(("condition", YamlValue.Str("selection_img")))
+    DraftRuleSpec {
+        title: "Mimikatz volcando credenciales",
+        description: "detecta volcado de credenciales desde LSASS",
+        logsource: logsource,
+        detection: detection,
+        author: "mamori",
+        date: Option.None,
+        level: "medium",
+        references: Option.None,
+        tags: Option.None,
+        falsepositives: Option.None,
+    }
+}
+
+test "sigma: draft_rule sale con status test" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let text = draft_rule(draft_spec())?
+        assert text.contains("status: test")
+        assert text.contains("title: Mimikatz volcando credenciales")
+        assert text.contains("author: mamori")
+        assert text.contains("level: medium")
+    }
+}
+
+test "sigma: draft_rule valida antes de salir" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        // detection vacío → InvalidRule (fiel al ValueError del original).
+        let spec = DraftRuleSpec {
+            title: "x",
+            description: "y",
+            logsource: Vec.new<(str, YamlValue)>(),
+            detection: Vec.new<(str, YamlValue)>(),
+            author: "mamori",
+            date: Option.None,
+            level: "medium",
+            references: Option.None,
+            tags: Option.None,
+            falsepositives: Option.None,
+        }
+        let outcome = try {
+            draft_rule(spec)?
+            "ok"
+        } catch {
+            SigmaError.InvalidRule { .. } => "invalid",
+            _ => ?
+        }
+        assert outcome == "invalid"
+    }
+}
+
+test "sigma: draft_rule acepta date explícita" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let spec = DraftRuleSpec {
+            date: Option.Some("2026-01-01"),
+            title: "Mimikatz volcando credenciales",
+            description: "detecta volcado de credenciales desde LSASS",
+            logsource: draft_spec().logsource,
+            detection: draft_spec().detection,
+            author: "mamori",
+            level: "medium",
+            references: Option.None,
+            tags: Option.None,
+            falsepositives: Option.None,
+        }
+        let text = draft_rule(spec)?
+        assert text.contains("date: 2026-01-01")
+    }
+}

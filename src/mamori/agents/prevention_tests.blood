@@ -1,0 +1,277 @@
+/// Tests del agente de prevención: fusión determinista del scope, parseo
+/// del informe y propuestas al ApprovalGate. LLM.Fixed con informes JSON
+/// de prueba: deterministas, sin red.
+namespace mamori.agents
+
+/// Informe completo del modelo (las cinco secciones, con una contramedida
+/// registrada, un honeypot y una sonda con ip/mac null).
+const PREVENTION_FULL: str = "\n```json\n{\n  \"findings\": [{\"asset\": \"prod-web\", \"vulnerability\": \"openssl desactualizado\", \"severity\": \"high\", \"evidence\": \"agente 001 reporta os.version 22.04\"}],\n  \"escalation_paths\": [{\"technique\": \"T1068\", \"from_point\": \"usuario root en prod-web\", \"to_point\": \"control del host\", \"severity\": \"critical\", \"evidence\": \"usuario=root sin MFA\"}],\n  \"countermeasures\": [{\"title\": \"Bloquear IP de ataque\", \"action_type\": \"block_indicator\", \"target_id\": \"10.0.0.66\", \"params\": {\"reason\": \"indicador activo\"}, \"reasoning\": \"la IP ataca prod-web\"}],\n  \"honeypots\": [{\"name\": \"share-canario\", \"kind\": \"share\", \"placement\": \"segmento admin\", \"lure\": \"credenciales de admin falsas\", \"telemetry_out\": \"accesos al share al SIEM\", \"detection\": \"cualquier acceso autenticado es interaccion\"}],\n  \"probes\": [{\"name\": \"sonda-admin-01\", \"target\": \"prod-web\", \"agent_name\": \"sonda-admin-01\", \"ip\": null, \"mac\": null, \"group\": \"sondas\", \"provides\": \"trafico del segmento admin\"}]\n}\n```\n"
+
+/// Informe con una contramedida fuera del registro (deploy_honeypot no
+/// existe como acción: se descarta con motivo).
+const PREVENTION_OUT_OF_REGISTRY: str = "\n```json\n{\n  \"findings\": [],\n  \"escalation_paths\": [],\n  \"countermeasures\": [{\"title\": \"Desplegar honeypot\", \"action_type\": \"deploy_honeypot\", \"target_id\": \"prod-web\", \"reasoning\": \"mejorar la deteccion\"}],\n  \"honeypots\": [],\n  \"probes\": []\n}\n```\n"
+
+/// Informe limpio sin nada aplicable (todas las secciones vacías).
+const PREVENTION_EMPTY: str = "\n```json\n{\n  \"findings\": [],\n  \"escalation_paths\": [],\n  \"countermeasures\": [],\n  \"honeypots\": [],\n  \"probes\": []\n}\n```\n"
+
+/// Puerta con nivel ActApproved y alcance indicator/10.0.0.66 (como la
+/// suite del Responder), con el caso ya creado.
+priv fn prevention_gate() -> mamori.core.ApprovalGate
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let policy = mamori.core.PolicyEngine.new()
+    policy.level = mamori.core.PermissionLevel.ActApproved
+    policy.add_scope(mamori.core.ScopeRule { resource_type: "indicator", resource_id: "10.0.0.66" })
+    let gate = mamori.core.ApprovalGate {
+        graph: mamori.core.CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+        audit: mamori.core.AuditLog { path: "audit.jsonl" },
+        policy: policy,
+    }
+    gate.graph.create_case("case-p", "Objetivo de prueba", Vec.new<str>())?
+    gate
+}
+
+/// Agente Wazuh de prueba (001 · prod-web · active; identity Option según
+/// lo que pase el test).
+priv fn wazuh_agent(
+    user: Option<str>,
+    ip: Option<str>,
+    mac: Option<str>,
+    os_name: Option<str>,
+    os_version: Option<str>,
+) -> mamori.adapters.wazuh.WazuhAgent {
+    mamori.adapters.wazuh.WazuhAgent {
+        id: "001",
+        name: "prod-web",
+        status: "active",
+        user: user.clone(),
+        ip: ip.clone(),
+        mac: mac.clone(),
+        os_name: os_name.clone(),
+        os_version: os_version.clone(),
+        version: Option.None,
+        last_keepalive: Option.None,
+    }
+}
+
+test "prevention: snapshot fusiona manager y telemetría sin inventar" {
+    let agents: Vec<mamori.adapters.wazuh.WazuhAgent> = Vec.new<mamori.adapters.wazuh.WazuhAgent>()
+    // El manager trae ip y so; NO trae usuario ni mac (los trae la telemetría).
+    agents.push(wazuh_agent(Option.None, Option.Some("10.0.0.5"), Option.None, Option.Some("Ubuntu"), Option.Some("22.04")))
+    let assets: Vec<mamori.telemetry.AgentAsset> = Vec.new<mamori.telemetry.AgentAsset>()
+    assets.push(mamori.telemetry.AgentAsset {
+        agent_id: "001",
+        hostname: Option.Some("prod-web"),
+        user: Option.Some("root"),
+        // El asset reporta otra IP: el manager manda en lo que reporta.
+        ip: Option.Some("10.9.9.9"),
+        mac: Option.Some("aa:bb:cc:dd:ee:ff"),
+    })
+    // Asset que no identifica un agente del manager: se descarta.
+    assets.push(mamori.telemetry.AgentAsset {
+        agent_id: "999",
+        hostname: Option.None,
+        user: Option.Some("fantasma"),
+        ip: Option.None,
+        mac: Option.None,
+    })
+    let packages: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
+    packages.push(mamori.telemetry.PackageEvent {
+        agent_id: "001",
+        action: "install",
+        name: "nginx",
+        version: Option.Some("1.24"),
+        timestamp: Option.Some("2026-01-02T00:00:00Z"),
+    })
+    // Evento de software de agente inexistente: se descarta.
+    packages.push(mamori.telemetry.PackageEvent {
+        agent_id: "888",
+        action: "download",
+        name: "x",
+        version: Option.None,
+        timestamp: Option.None,
+    })
+    let snap = snapshot_from_agents(agents, assets, packages)
+    assert snap.endpoints.len() == 1u64
+    let ep = snap.endpoints[0]
+    assert ep.agent_id == "001"
+    assert ep.name == "prod-web"
+    assert ep.status == "active"
+    // La telemetría completa los huecos del manager...
+    assert ep.user == Option.Some("root")
+    assert ep.mac == Option.Some("aa:bb:cc:dd:ee:ff")
+    // ...y el manager manda en lo que ya reporta (no lo pisa).
+    assert ep.ip == Option.Some("10.0.0.5")
+    assert ep.os_name == Option.Some("Ubuntu")
+    assert ep.os_version == Option.Some("22.04")
+    // Eventos atribuidos (el de 888 se descartó).
+    assert ep.packages.len() == 1u64
+    assert ep.packages[0].action == "install"
+    assert ep.packages[0].name == "nginx"
+}
+
+test "prevention: lo que ninguna fuente reporta queda ausente (nunca se inventa)" {
+    let agents: Vec<mamori.adapters.wazuh.WazuhAgent> = Vec.new<mamori.adapters.wazuh.WazuhAgent>()
+    // Agent sin identidad reportada y sin telemetría que lo complete.
+    agents.push(wazuh_agent(Option.None, Option.None, Option.None, Option.None, Option.None))
+    let snap = snapshot_from_agents(agents, Vec.new<mamori.telemetry.AgentAsset>(), Vec.new<mamori.telemetry.PackageEvent>())
+    assert snap.endpoints.len() == 1u64
+    let ep = snap.endpoints[0]
+    assert ep.user.is_none()
+    assert ep.ip.is_none()
+    assert ep.mac.is_none()
+    assert ep.os_name.is_none()
+    assert ep.os_version.is_none()
+    assert ep.packages.len() == 0u64
+}
+
+test "prevention: render_scope_facts marca ausencias con <none> y cita software" {
+    let agents: Vec<mamori.adapters.wazuh.WazuhAgent> = Vec.new<mamori.adapters.wazuh.WazuhAgent>()
+    agents.push(wazuh_agent(Option.None, Option.None, Option.None, Option.None, Option.None))
+    let packages: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
+    packages.push(mamori.telemetry.PackageEvent {
+        agent_id: "001",
+        action: "install",
+        name: "nginx",
+        version: Option.Some("1.24"),
+        timestamp: Option.Some("2026-01-02T00:00:00Z"),
+    })
+    let snap = snapshot_from_agents(agents, Vec.new<mamori.telemetry.AgentAsset>(), packages)
+    let rendered = render_scope_facts(snap)
+    // Identidad y estado citados; ausencias marcadas (nunca inventadas).
+    assert rendered.contains("agente 001")
+    assert rendered.contains("prod-web")
+    assert rendered.contains("estado=active")
+    assert rendered.contains("usuario=<none>")
+    assert rendered.contains("ip=<none>")
+    assert rendered.contains("mac=<none>")
+    // Ciclo de software con versión y marca temporal.
+    assert rendered.contains("install nginx 1.24")
+    assert rendered.contains("@2026-01-02T00:00:00Z")
+    // Scope vacío: ausencia honesta, no un error.
+    let empty = render_scope_facts(snapshot_from_agents(Vec.new<mamori.adapters.wazuh.WazuhAgent>(), Vec.new<mamori.telemetry.AgentAsset>(), Vec.new<mamori.telemetry.PackageEvent>()))
+    assert empty.contains("no reporta endpoints")
+}
+
+test "prevention: parse_prevention tipa el informe completo y niega la basura" {
+    let report = std.Option.get(parse_prevention(PREVENTION_FULL))?
+    // findings
+    assert report.findings.len() == 1u64
+    assert report.findings[0].asset == "prod-web"
+    assert report.findings[0].vulnerability == "openssl desactualizado"
+    assert report.findings[0].severity == "high"
+    // escalation_paths
+    assert report.escalation_paths.len() == 1u64
+    assert report.escalation_paths[0].technique == "T1068"
+    assert report.escalation_paths[0].from_point == "usuario root en prod-web"
+    // countermeasures (target_type ausente → vacío; params crudo)
+    assert report.countermeasures.len() == 1u64
+    assert report.countermeasures[0].title == "Bloquear IP de ataque"
+    assert report.countermeasures[0].action_type == "block_indicator"
+    assert report.countermeasures[0].target_type == ""
+    assert report.countermeasures[0].target_id == "10.0.0.66"
+    assert report.countermeasures[0].params.is_some()
+    // honeypots
+    assert report.honeypots.len() == 1u64
+    assert report.honeypots[0].name == "share-canario"
+    assert report.honeypots[0].kind == "share"
+    // probes (ip/mac null → None; group presente)
+    assert report.probes.len() == 1u64
+    assert report.probes[0].name == "sonda-admin-01"
+    assert report.probes[0].target == "prod-web"
+    assert report.probes[0].ip.is_none()
+    assert report.probes[0].mac.is_none()
+    assert report.probes[0].group == Option.Some("sondas")
+    // Denegar por defecto: basura y segundo objeto son None.
+    assert parse_prevention("basura sin json").is_none()
+    assert parse_prevention("{\"findings\": []} {\"countermeasures\": []}").is_none()
+    // Categorías ausentes: secciones vacías (el modelo no propuso nada).
+    let partial = std.Option.get(parse_prevention("{\"findings\": []}"))?
+    assert partial.findings.len() == 0u64
+    assert partial.countermeasures.len() == 0u64
+    assert partial.honeypots.len() == 0u64
+    assert partial.probes.len() == 0u64
+}
+
+test "prevention: contramedida registrada queda pendiente (ni ejecuta ni aprueba)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(PREVENTION_FULL, "stub-prevention") } {
+        let gate = prevention_gate()?
+        let agent = PreventionAgent { gate: gate.clone(), case_id: Option.Some("case-p") }
+        let outcome = std.Option.get(agent.propose_prevention("hechos del scope de prueba")?)?
+        // Una contramedida válida → propuesta pendiente en la puerta.
+        assert outcome.proposals.len() == 1u64
+        assert outcome.rejected.len() == 0u64
+        // El informe tipado viaja también (análisis, nunca ejecutado).
+        assert outcome.report.findings.len() == 1u64
+        assert outcome.report.honeypots.len() == 1u64
+        assert outcome.report.probes.len() == 1u64
+        let node = outcome.proposals[0]
+        // Pendiente: el agente NO la ejecuta ni la aprueba (estructural).
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<mamori.core.ProposalData>(node.data.clone())?
+        assert data.action_type == "block_indicator"
+        // target_type ausente en el JSON → el del registro (denegar por
+        // defecto con el registro, no con lo que el modelo dijera).
+        assert data.target_type == "indicator"
+        assert data.target_id == "10.0.0.66"
+        assert data.status == "proposed"
+    }
+}
+
+test "prevention: acción fuera del registro se descarta con motivo" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(PREVENTION_OUT_OF_REGISTRY, "stub-prevention") } {
+        let gate = prevention_gate()?
+        let agent = PreventionAgent { gate: gate.clone(), case_id: Option.Some("case-p") }
+        let outcome = std.Option.get(agent.propose_prevention("hechos")?)?
+        // deploy_honeypot no está en el registro: no llega a la bandeja,
+        // pero el motivo queda (transparencia, no silencio).
+        assert outcome.proposals.len() == 0u64
+        assert outcome.rejected.len() == 1u64
+        assert outcome.rejected[0].clone().contains("fuera del registro")
+    }
+}
+
+test "prevention: informe sin nada aplicable es Some con secciones vacías" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(PREVENTION_EMPTY, "stub-prevention") } {
+        let gate = prevention_gate()?
+        let agent = PreventionAgent { gate: gate.clone(), case_id: Option.Some("case-p") }
+        let outcome = std.Option.get(agent.propose_prevention("telemetría limpia")?)?
+        assert outcome.proposals.len() == 0u64
+        assert outcome.rejected.len() == 0u64
+        assert outcome.report.findings.len() == 0u64
+        assert outcome.report.escalation_paths.len() == 0u64
+        assert outcome.report.countermeasures.len() == 0u64
+        assert outcome.report.honeypots.len() == 0u64
+        assert outcome.report.probes.len() == 0u64
+    }
+}
+
+test "prevention: JSON ilegible del modelo es None (nunca informe parcial)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed("no contesté JSON", "stub-prevention") } {
+        let gate = prevention_gate()?
+        let agent = PreventionAgent { gate: gate.clone(), case_id: Option.Some("case-p") }
+        let outcome = agent.propose_prevention("hechos")?
+        assert outcome.is_none()
+    }
+}
+
+test "prevention: countermeasure_findings renderiza para el drafting Sigma" {
+    let cms: Vec<Countermeasure> = Vec.new<Countermeasure>()
+    cms.push(Countermeasure {
+        title: "Bloquear IP de ataque",
+        action_type: "block_indicator",
+        target_type: "indicator",
+        target_id: "10.0.0.66",
+        params: Option.None,
+        reasoning: "la IP ataca prod-web",
+    })
+    let text = countermeasure_findings(cms)
+    assert text.contains("Bloquear IP de ataque")
+    assert text.contains("block_indicator")
+    assert text.contains("indicator/10.0.0.66")
+    assert text.contains("pendientes de aprobación humana")
+    // Sin contramedidas: ausencia honesta.
+    let empty = countermeasure_findings(Vec.new<Countermeasure>())
+    assert empty.contains("ninguna contramedida")
+}

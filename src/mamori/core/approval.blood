@@ -451,7 +451,7 @@ pub fn ApprovalGate.execute(
     // Límite de ritmo: corte automático si se supera.
     if !gate.policy.check_rate(data.action_type) {
         fail PermissionError.Denied {
-            detail: "límite de ritmo superado para ${data.action_type}"
+            detail: "límite de ritmo superado para '${data.action_type}'"
         }
     }
     let result = ActionAdapter.execute(data.action_type, data.target_id, data.params)?

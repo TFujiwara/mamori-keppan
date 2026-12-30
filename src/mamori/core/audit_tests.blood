@@ -116,3 +116,53 @@ test "audit: línea corrupta es StoreError (denegar por defecto)" {
         assert outcome == "corrupt"
     }
 }
+test "audit: manipular el dato de una entrada se detecta (el hash no cuadra)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog {
+            path: "audit.jsonl",
+            signing_key: Option.Some(std.bytes.of_str("clave")),
+        }
+        log.record(
+            "ana",
+            "approve_action",
+            Option.Some("n1"),
+            Option.None,
+            Option.Some("approved"),
+            Option.Some("ana"),
+        )?
+        assert log.verify_chain()?
+        // Manipulación: cambiar la decisión sin recalcular entry_hash/firma.
+        let text = std.sys.Fs.read_text("audit.jsonl")?
+        let lines = text.lines()
+        let e = decode_entry(lines[0].clone())?
+        e.decision = Option.Some("denied")
+        std.sys.write_text("audit.jsonl", std.json.encode(e))?
+        // La evidencia ahora dice otra cosa: la cadena lo delata.
+        assert !log.verify_chain()?
+    }
+}
+
+test "audit: manipular la firma se detecta" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog {
+            path: "audit.jsonl",
+            signing_key: Option.Some(std.bytes.of_str("clave")),
+        }
+        log.record(
+            "ana",
+            "execute_action",
+            Option.Some("n1"),
+            Option.None,
+            Option.Some("executed"),
+            Option.None,
+        )?
+        assert log.verify_chain()?
+        // Manipulación: firma falsa sobre datos intactos.
+        let text = std.sys.Fs.read_text("audit.jsonl")?
+        let lines = text.lines()
+        let e = decode_entry(lines[0].clone())?
+        e.signature = Option.Some("firma-falsa")
+        std.sys.write_text("audit.jsonl", std.json.encode(e))?
+        assert !log.verify_chain()?
+    }
+}

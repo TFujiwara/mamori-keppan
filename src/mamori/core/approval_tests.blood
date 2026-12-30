@@ -254,3 +254,154 @@ test "approval: propuesta inexistente es estado unknown" {
         assert outcome == "invalid"
     }
 }
+test "approval: la máquina de estados no retrocede ni se repite" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        // approve → approved; un segundo approve es transición inválida.
+        gate.approve(n.id, "ana")?
+        let again = try {
+            gate.approve(n.id, "ana")?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert again == "invalid"
+        assert gate.get_status(n.id)? == "approved"
+        // execute → executed; un segundo execute es transición inválida.
+        let e1 = gate.execute(n.id)?
+        assert e1.status == "executed"
+        let again_e = try {
+            gate.execute(n.id)?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert again_e == "invalid"
+        // revert → reverted; un segundo revert es transición inválida.
+        let r1 = gate.revert(n.id, "ana")?
+        assert r1.status == "reverted"
+        let again_r = try {
+            gate.revert(n.id, "ana")?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert again_r == "invalid"
+    }
+}
+
+test "approval: deny cierra la propuesta (re-aprobar, re-denegar y ejecutar son inválidos)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        let d = gate.deny(n.id, "ana", "motivo")?
+        assert d.status == "denied"
+        let re_approve = try {
+            gate.approve(n.id, "ana")?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert re_approve == "invalid"
+        let re_deny = try {
+            gate.deny(n.id, "ana")?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert re_deny == "invalid"
+        // Denegada: nunca se ejecuta (transición inválida).
+        let exec = try {
+            gate.execute(n.id)?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert exec == "invalid"
+    }
+}
+
+test "approval: revertir sin ejecutar es transición inválida" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        gate.approve(n.id, "ana")?
+        // Estado approved: revert sólo acepta ejecutadas.
+        let outcome = try {
+            gate.revert(n.id, "ana")?
+            "NO_FALLÓ"
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert outcome == "invalid"
+    }
+}
+
+test "approval: aprobador vacío o sólo-espacios es Denied (fiel al strip de Python)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        for id in ["", "   ", "\t"] {
+            let outcome = try {
+                gate.approve(n.id, id)?
+                "NO_FALLÓ"
+            } catch {
+                PermissionError.Denied { .. } => "denied",
+                _ => ?,
+            }
+            assert outcome == "denied"
+        }
+        // El estado no cambió: nadie aprobó nada.
+        assert gate.get_status(n.id)? == "proposed"
+    }
+}
+
+test "approval: evidencia inexistente se registra tal cual (fiel al Python)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let ids = Vec.new<str>()
+        ids.push("node-fantasma")
+        // Python: evidence_node_ids or [] — se registra sin validar existencia.
+        let n = gate.propose(
+            ProposalSpec {
+                case_id: "case-001",
+                action_type: "isolate_host",
+                target_type: "host",
+                target_id: "host-01",
+            },
+            Option.None,
+            Option.Some(ids),
+        )?
+        let data = proposal_data(gate, n.id)?
+        assert data.evidence_node_ids.len() == 1
+        assert data.evidence_node_ids[0] == "node-fantasma"
+    }
+}

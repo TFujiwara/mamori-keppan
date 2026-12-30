@@ -646,8 +646,12 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
             }
 
             // Fiel al input() de Python: una lectura ilegible se propaga
-            // (el original tampoco la capturaba).
-            let approver = HumanPrompt.approver()?
+            // (el original tampoco la capturaba). El strip ocurre en el
+            // sitio de la llamada (Python: input().strip()): un aprobador
+            // sólo-espacios cae en la ruta "sin aprobador identificado",
+            // nunca en un Denied de la puerta. La capa Tty ya plega en el
+            // transporte; aquí se unifican ambas capas.
+            let approver = trim_ws(HumanPrompt.approver()?)
             if approver.len() == 0 {
                 lines.push("💡 Sin aprobador identificado: la propuesta queda pendiente.")
             } else {
@@ -658,56 +662,75 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
                         let d = responder.gate.approve(node.id, approver)?
                         d.status
                     } catch {
-                        mamori.core.PermissionError.ForbiddenApprover { .. }
-                        | mamori.core.PermissionError.Denied { .. } => "blocked",
                         // Fiel al except PermissionError del original: el
-                        // resto de ApprovalError se propaga (crash → exit≠0).
+                        // mensaje concreto viaja tal cual lo imprime Python
+                        // (print(f"⛔ {e}")); el resto de ApprovalError se
+                        // propaga (crash → exit≠0).
+                        mamori.core.PermissionError.ForbiddenApprover { identity: i } =>
+                            forbidden_msg(i),
+                        mamori.core.PermissionError.Denied { detail: d } => d,
                         _ => ?,
                     }
                     if appr == "approved" {
                         lines.push("✅ Aprobada y registrada en el log firmado.")
                         if args.enable_response {
-                            let exec = try {
+                            // Python: except (PermissionError, ApprovalError)
+                            // as e: print(f"⛔ Política bloqueó la ejecución: {e}").
+                            let exec_line = try {
                                 let e = responder.gate.execute(node.id)?
-                                e.result
+                                let s: str = "⚡ Ejecutada (dry-run): "
+                                s.push(e.result)
+                                s
                             } catch {
-                                mamori.core.PermissionError.ForbiddenApprover { .. }
-                                | mamori.core.PermissionError.Denied { .. }
-                                | mamori.core.ApprovalError.ProposalMissing { .. }
-                                | mamori.core.ApprovalError.BadConfig { .. }
-                                | mamori.core.ApprovalError.InvalidStatus { .. }
-                                | mamori.core.AdapterError.NoAdapter { .. }
-                                | mamori.core.AdapterError.Failed { .. } => "blocked",
+                                mamori.core.PermissionError.ForbiddenApprover { identity: i } =>
+                                    blocked_line(forbidden_msg(i)),
+                                mamori.core.PermissionError.Denied { detail: d } =>
+                                    blocked_line(d),
+                                mamori.core.ApprovalError.ProposalMissing { id: i } =>
+                                    blocked_line(inexistente_msg(i)),
+                                mamori.core.ApprovalError.BadConfig { detail: d } =>
+                                    blocked_line(d),
+                                mamori.core.ApprovalError.InvalidStatus { detail: d } =>
+                                    blocked_line(d),
+                                // Adaptación documentada: Python no captura
+                                // AdapterError (revienta); Blood deniega con
+                                // el mensaje fiel del original.
+                                mamori.core.AdapterError.NoAdapter { action_type: t } =>
+                                    blocked_line(no_adapter_msg(t)),
+                                mamori.core.AdapterError.Failed { detail: d } =>
+                                    blocked_line(d),
                                 _ => ?,
                             }
-                            if exec == "blocked" {
-                                lines.push("⛔ Política bloqueó la ejecución")
-                            } else {
-                                let exec_msg: str = "⚡ Ejecutada (dry-run): "
-                                exec_msg.push(exec)
-                                lines.push(exec_msg)
-                            }
+                            lines.push(exec_line)
                         } else {
                             lines.push(
                                 "ℹ️  Nivel 2 inactivo (usa --enable-response para ejecutar): la acción queda aprobada pero sin ejecutar.",
                             )
                         }
                     } else {
-                        lines.push("⛔ la puerta rechazó la aprobación")
+                        // Python: except PermissionError as e: print(f"⛔ {e}").
+                        let msg: str = "⛔ "
+                        msg.push(appr)
+                        lines.push(msg)
                     }
                 } else {
-                    let denied = try {
+                    let deny_out = try {
                         responder.gate.deny(node.id, approver, "Denegada en prompt interactivo")?
-                        "denied"
+                        "ok"
                     } catch {
-                        mamori.core.PermissionError.ForbiddenApprover { .. }
-                        | mamori.core.PermissionError.Denied { .. } => "blocked",
+                        // Fiel al except PermissionError del original: el
+                        // mensaje concreto viaja tal cual.
+                        mamori.core.PermissionError.ForbiddenApprover { identity: i } =>
+                            forbidden_msg(i),
+                        mamori.core.PermissionError.Denied { detail: d } => d,
                         _ => ?,
                     }
-                    if denied == "denied" {
+                    if deny_out == "ok" {
                         lines.push("🚫 Denegada; registrada en el log firmado.")
                     } else {
-                        lines.push("⛔ la puerta rechazó la denegación")
+                        let msg: str = "⛔ "
+                        msg.push(deny_out)
+                        lines.push(msg)
                     }
                 }
             }
@@ -782,4 +805,36 @@ priv fn confirm_question(action_type: str, target_id: str) -> str {
     s.push(target_id)
     s.push("? [y/N] ")
     s
+}
+
+/// Mensaje de identidad prohibida (fiel al f-string con !r del original:
+/// comillas simples alrededor de la identidad ASCII).
+priv fn forbidden_msg(identity: str) -> str {
+    let m: str = "la identidad '"
+    m.push(identity)
+    m.push("' no puede aprobar acciones de nivel 2 (el modelo y los modos automáticos quedan excluidos)")
+    m
+}
+
+/// Línea de ejecución bloqueada por la política (fiel al
+/// f"⛔ Política bloqueó la ejecución: {e}" del original).
+priv fn blocked_line(detail: str) -> str {
+    let m: str = "⛔ Política bloqueó la ejecución: "
+    m.push(detail)
+    m
+}
+
+/// Mensaje de adaptador ausente (fiel al ApprovalError con !r del original).
+priv fn no_adapter_msg(action_type: str) -> str {
+    let m: str = "no hay adaptador de acción registrado para '"
+    m.push(action_type)
+    m.push("'")
+    m
+}
+
+/// Mensaje de propuesta inexistente (fiel al ApprovalError del original).
+priv fn inexistente_msg(id: str) -> str {
+    let m: str = "propuesta inexistente: "
+    m.push(id)
+    m
 }

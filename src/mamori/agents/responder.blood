@@ -65,7 +65,7 @@ pub fn parse_proposal(text: str) -> Option<ProposalReply> {
     // Todo el parseo bajo un mismo techo: cualquier Bad es None.
     try {
         let cursor = std.json.Cursor.new(std.bytes.of_str(object_text))
-        Option.Some(ProposalReply {
+        let reply = ProposalReply {
             action_type: cursor.opt_str("action_type")?,
             target_type: cursor.opt_str("target_type")?,
             target_id: cursor.opt_str("target_id")?,
@@ -74,7 +74,23 @@ pub fn parse_proposal(text: str) -> Option<ProposalReply> {
                 .None => Option.None,
             },
             reasoning: cursor.opt_str("reasoning")?,
-        })
+        }
+        // Agotar los campos que queden: el cursor queda al final del objeto
+        // y at_end puede exigir que no sobre nada — fiel a json.loads de
+        // Python, donde un segundo objeto o basura tras el primero hacen
+        // ilegible el span entero (None), no "gana el primero".
+        loop {
+            let step: Option<std.json.Field> = cursor.next_field()?
+            match step {
+                .Some(_) => {},
+                .None => break,
+            }
+        }
+        if std.json.Cursor.at_end(cursor) {
+            Option.Some(reply)
+        } else {
+            Option.None
+        }
     } catch {
         std.json.Bad { .. } => Option.None,
     }

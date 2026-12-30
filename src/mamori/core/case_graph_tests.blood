@@ -157,3 +157,27 @@ test "graph: verify_chain detecta manipulación" {
         assert !g.verify_chain(n1.id)?
     }
 }
+test "graph: línea corrupta es StoreError al leer (denegar por defecto)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        g.create_case("case-001", "obj", Vec.new<str>())?
+        // Corrupción en el JSONL de nodos: toda lectura falla con error tipado.
+        std.sys.write_text("nodes.jsonl", "esto-no-es-json\n")?
+        let q = try {
+            g.query_nodes(Option.None)?
+            "NO_FALLÓ"
+        } catch {
+            StoreError.CorruptLine { .. } => "corrupt",
+            _ => ?,
+        }
+        assert q == "corrupt"
+        let v = try {
+            g.verify_chain("cualquiera")?
+            "NO_FALLÓ"
+        } catch {
+            StoreError.CorruptLine { .. } => "corrupt",
+            _ => ?,
+        }
+        assert v == "corrupt"
+    }
+}

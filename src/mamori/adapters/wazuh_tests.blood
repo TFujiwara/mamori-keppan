@@ -175,3 +175,87 @@ test "wazuh: la escritura está denegada por defecto" {
     }
     assert outcome == "denegado"
 }
+
+test "wazuh: token vacío es BadResponse (denegar por defecto)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"\"}}",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            authenticate(cfg_test())?
+            "NO_FALLÓ"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            WazuhError.Http { .. } => "http",
+            WazuhError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        // El original devolvía "" y el siguiente GET fallaba con 401; aquí se
+        // deniega en la frontera (nunca un token vacío como si fuera válido).
+        assert outcome == "bad"
+    }
+}
+
+test "wazuh: respuesta sin token es BadResponse" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {}}",
+                ),
+            ],
+        })
+    } {
+        // El original moría con KeyError; aquí es error tipado.
+        let outcome = try {
+            authenticate(cfg_test())?
+            "NO_FALLÓ"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            WazuhError.Http { .. } => "http",
+            WazuhError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        assert outcome == "bad"
+    }
+}
+
+test "wazuh: respuesta sin data es BadResponse" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"token\": \"x\"}",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            authenticate(cfg_test())?
+            "NO_FALLÓ"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            WazuhError.Http { .. } => "http",
+            WazuhError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        assert outcome == "bad"
+    }
+}

@@ -48,3 +48,17 @@ test "planner: el plan de contención propone, nunca ejecuta" {
     assert tasks[1].dependencies.len() == 1
     assert tasks[1].dependencies[0] == "task_analyze"
 }
+test "planner: complete_task de id desconocido es un no-op (fiel al Python)" {
+    let p = Planner { tasks: Vec.new<Task>() }
+    let tasks = p.plan_containment("obj", Vec.new<str>())
+    assert tasks.len() == 3
+    // Python recorre las tareas y si ninguna cuadra, no hace nada.
+    p.complete_task("task-fantasma", Option.Some("x"))
+    assert p.tasks.len() == 3
+    assert p.tasks[0].status == "pending"
+    let next = p.next_task()
+    assert next.is_some()
+    if next is .Some(t) {
+        assert t.id == "task_analyze"
+    }
+}

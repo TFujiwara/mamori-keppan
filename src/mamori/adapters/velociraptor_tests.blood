@@ -164,3 +164,49 @@ test "velociraptor: read equivale a run_vql con entorno" {
         assert result.columns.len() == 1
     }
 }
+
+test "velociraptor: VQL vacía se deniega" {
+    let outcome = try {
+        assert_readonly_vql("")?
+        "pasó"
+    } catch {
+        VelociraptorError.NotReadonly { .. } => "denegada",
+        _ => ?,
+    }
+    // Denegar por defecto: vacío no es una consulta de solo lectura.
+    assert outcome == "denegada"
+}
+
+test "velociraptor: sólo comentarios se deniega" {
+    let outcome = try {
+        assert_readonly_vql("-- sólo un comentario\n")?
+        "pasó"
+    } catch {
+        VelociraptorError.NotReadonly { .. } => "denegada",
+        _ => ?,
+    }
+    // Tras quitar comentarios no queda consulta: denegar.
+    assert outcome == "denegada"
+}
+
+test "velociraptor: payload vacío de respuesta se deniega (BadResponse)" {
+    let outcome = try {
+        let _rows = split_rows("")?
+        "pasó"
+    } catch {
+        VelociraptorError.BadResponse { .. } => "bad",
+        VelociraptorError.NotReadonly { .. } => "nor",
+        VelociraptorError.Transport { .. } => "trans",
+    }
+    // El original moría con json.JSONDecodeError; aquí denegar tipado.
+    assert outcome == "bad"
+}
+
+test "velociraptor: payload escalar es una fila y la lista se parte (fiel al isinstance)" {
+    // Python: isinstance(package, list) → una fila por elemento; si no,
+    // el payload entero como una única fila.
+    let scalar = split_rows("{\"status\": 200}")?
+    assert scalar.len() == 1
+    let list = split_rows("[{\"a\": 1}, {\"b\": 2}]")?
+    assert list.len() == 2
+}

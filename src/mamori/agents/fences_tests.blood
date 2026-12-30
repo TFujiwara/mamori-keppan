@@ -1,0 +1,56 @@
+/// Tests de extract_fenced: la extracción de bloques cercados compartida por
+/// engineer (yaml) y responder (json). Texto puro, sin dependencias: fija la
+/// paridad con el re.search del original, incluidos sus quirk (una cerca de
+/// cierre puede re-leerse como apertura de idioma vacío).
+namespace mamori.agents
+
+test "fences: cerca yaml con idioma extrae el contenido" {
+    let text = "pre ```yaml\ntitle: x\n``` post"
+    assert extract_fenced(text, "yaml") == "title: x\n"
+}
+
+test "fences: cerca sin idioma se admite" {
+    let text = "```\nx\n```"
+    assert extract_fenced(text, "yaml") == "x\n"
+}
+
+test "fences: idioma errado devuelve el texto entero" {
+    let text = "```json\n{}\n```"
+    assert extract_fenced(text, "yaml") == text
+}
+
+test "fences: cerca sin cierre devuelve el texto entero" {
+    let text = "```yaml\nx"
+    assert extract_fenced(text, "yaml") == text
+}
+
+test "fences: sin cercas devuelve el texto entero" {
+    assert extract_fenced("plano", "json") == "plano"
+    assert extract_fenced("", "yaml") == ""
+}
+
+test "fences: idioma con espacios de sobra se plega" {
+    let text = "```yaml  \nx\n```"
+    assert extract_fenced(text, "yaml") == "x\n"
+}
+
+test "fences: primera cerca válida gana (lang yaml)" {
+    let text = "```yaml\nA\n```\nprosa\n```json\nB\n```"
+    // La primera cerca casa: su contenido gana.
+    assert extract_fenced(text, "yaml") == "A\n"
+}
+
+test "fences: quirk del regex — cerca de cierre re-leída como apertura" {
+    let text = "```yaml\nA\n```\nprosa\n```json\nB\n```"
+    // Con lang json la primera cerca no casa; el regex del original (y el
+    // bucle del puerto) re-leen la cerca de cierre como apertura de idioma
+    // vacío: el contenido que sigue es "prosa\n", no "B\n". Fijar la paridad.
+    assert extract_fenced(text, "json") == "prosa\n"
+}
+
+test "fences: apertura de idioma pegado sin salto no casa" {
+    let text = "```yamlx\nq\n```"
+    // El regex exige el salto tras el idioma: "yamlx" no casa y la cerca de
+    // cierre final no tiene salto detrás → el texto entero.
+    assert extract_fenced(text, "yaml") == text
+}

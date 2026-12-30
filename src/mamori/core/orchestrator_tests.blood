@@ -81,3 +81,19 @@ test "orchestrator: close_case registra el cierre en el log firmado" {
         assert o.audit.verify_chain()?
     }
 }
+test "orchestrator: open_case sin alcance abre con alcance vacío" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let o = Orchestrator {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+        }
+        let state = o.open_case("case-sin-alcance", "obj", Option.None)?
+        assert state.scope.is_empty()
+        assert state.status == "open"
+        // Sin alcance explícito: la política no añade ScopeRules (denegar
+        // por defecto en nivel 2: el alcance vacío bloquea la ejecución).
+        assert o.policy.scope.len() == 0
+        let found = o.graph.get_case("case-sin-alcance")?
+        assert found.is_some()
+    }
+}

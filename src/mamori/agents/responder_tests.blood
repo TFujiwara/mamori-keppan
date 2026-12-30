@@ -95,3 +95,34 @@ test "responder: parse_proposal de basura es None" {
     assert parse_proposal("sin JSON ninguno").is_none()
     assert parse_proposal("{\"action_type\": ").is_none()
 }
+
+test "responder: dos bloques JSON son None (fiel al json.loads codicioso)" {
+    let text = "{\"action_type\": \"isolate_host\", \"target_type\": \"host\", \"target_id\": \"host-01\"} basura {\"action_type\": \"otro\"}"
+    // Python: json.loads(del primer { al último }) con dos objetos falla
+    // (JSONDecodeError) → None. Denegar por defecto: nunca un objeto a medias.
+    let reply = parse_proposal(text)
+    assert reply.is_none()
+}
+
+test "responder: prosa después del bloque sin llave final sigue parseando" {
+    let text = "{\"action_type\": \"isolate_host\", \"target_type\": \"host\", \"target_id\": \"host-01\"} listo"
+    // El rfind("}") cae dentro del objeto: el span es el objeto entero y
+    // Python también lo parsea (fiel).
+    let reply = parse_proposal(text)
+    assert reply.is_some()
+    let r = std.Option.get(reply)?
+    assert (r.action_type ?? "") == "isolate_host"
+    assert (r.target_type ?? "") == "host"
+    assert (r.target_id ?? "") == "host-01"
+}
+
+test "responder: el orden de los campos no importa (fiel a json.loads)" {
+    let text = "{\"reasoning\": \"por qué\", \"target_id\": \"host-01\", \"target_type\": \"host\", \"action_type\": \"isolate_host\"}"
+    // Python: json.loads no depende del orden de las claves del objeto.
+    let reply = parse_proposal(text)
+    assert reply.is_some()
+    let r = std.Option.get(reply)?
+    assert (r.action_type ?? "") == "isolate_host"
+    assert (r.target_id ?? "") == "host-01"
+    assert (r.reasoning ?? "") == "por qué"
+}

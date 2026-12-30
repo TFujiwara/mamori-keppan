@@ -193,3 +193,280 @@ test "cli: triage completo abre el caso, lee la telemetría y genera informe" {
         assert informe
     }
 }
+// ── Helpers de las rutas de error ───────────────────────────────────────────
+
+/// Datos de alerta guionizados ({"alert": "mimikatz"}, como el patch original).
+priv fn cli_alert_data() -> Vec<mamori.agents.TelemetryDatum> {
+    let datum = mamori.agents.TelemetryDatum { key: "alert", value: "mimikatz" }
+    let data: Vec<mamori.agents.TelemetryDatum> = Vec.new<mamori.agents.TelemetryDatum>()
+    data.push(datum)
+    data
+}
+
+/// Argumentos de triage (fiel al _args del original: alcance host-01).
+priv fn triage_args(adapter: str, model: str, output: Option<str>) -> TriageArgs {
+    let scope: Vec<str> = Vec.new<str>()
+    scope.push("host-01")
+    TriageArgs {
+        adapter: adapter.clone(),
+        alert_id: "777",
+        wazuh_host: "localhost",
+        wazuh_user: "mamori",
+        wazuh_password: "",
+        database: "nodes.jsonl",
+        output: output.clone(),
+        scope: scope,
+        model: model.clone(),
+        ollama_model: "mistral",
+        openai_model: "gpt-4o",
+    }
+}
+
+/// Argumentos de respond (fiel al _args; enable_response parametrizado).
+priv fn respond_args_cli(enable: bool, model: str) -> RespondArgs {
+    let scope: Vec<str> = Vec.new<str>()
+    scope.push("host-01")
+    RespondArgs {
+        adapter: "wazuh",
+        alert_id: "777",
+        wazuh_host: "localhost",
+        wazuh_user: "mamori",
+        wazuh_password: "",
+        database: "nodes.jsonl",
+        audit_database: "audit.jsonl",
+        output: Option.None,
+        scope: scope,
+        enable_response: enable,
+        model: model.clone(),
+        ollama_model: "mistral",
+        openai_model: "gpt-4o",
+    }
+}
+
+/// Decisiones registradas en el log firmado para la acción del caso.
+priv fn cli_action_decisions() -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let graph = mamori.core.CaseGraph {
+        nodes_path: "nodes.jsonl",
+        edges_path: "nodes.edges.jsonl",
+    }
+    let audit = mamori.core.AuditLog { path: "audit.jsonl" }
+    let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+    let decisions: Vec<str> = Vec.new<str>()
+    if actions.is_empty() {
+        return decisions
+    }
+    for e in audit.entries_for(actions[0].id)? {
+        if e.decision is .Some(d) {
+            decisions.push(d.clone())
+        }
+    }
+    decisions
+}
+
+/// ¿Alguna línea contiene el aguja? (aserciones de mensajes multi-línea).
+priv fn lines_contain(lines: Vec<str>, needle: str) -> bool {
+    for line in lines {
+        if std.text.contains(line, needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "cli: triage con adaptador no soportado sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("hallazgos", "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+    } {
+        let r = cmd_triage(triage_args("splunk", "ollama", Option.None))?
+        assert r.code == 1
+        assert std.text.contains(r.lines[2], "Solo se soporta 'wazuh'")
+    }
+}
+
+test "cli: triage con modelo no reconocido sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("hallazgos", "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+    } {
+        let r = cmd_triage(triage_args("wazuh", "gpt4", Option.None))?
+        assert r.code == 1
+        // [0] caso, [1] objetivo, [2] alerta obtenida, [3] modelo errado.
+        assert std.text.contains(r.lines[3], "Modelo no reconocido")
+    }
+}
+
+test "cli: sign-plugin sin manifiesto sale 1" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let r = cmd_sign_plugin(SignPluginArgs { plugin_dir: "vacio" })?
+        assert r.code == 1
+        assert std.text.contains(r.lines[0], "Falta el manifiesto")
+    }
+}
+
+test "cli: sign-plugin con manifiesto ilegible sale 1" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("malo")?
+        std.sys.write_text("malo/plugin.json", "esto no es json")?
+        let r = cmd_sign_plugin(SignPluginArgs { plugin_dir: "malo" })?
+        assert r.code == 1
+        assert std.text.contains(r.lines[0], "Manifiesto ilegible")
+    }
+}
+
+test "cli: sign-plugin con módulo declarado ausente sale 1" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("sinmod")?
+        let manifest = mamori.plugins.PluginManifest {
+            name: "x",
+            version: "1.0.0",
+            module: "fantasma.py",
+            class_name: "X",
+            module_sha256: "abc",
+            description: "d",
+        }
+        std.sys.write_text(
+            "sinmod/plugin.json",
+            mamori.plugins.PluginManifest.to_json(manifest),
+        )?
+        let r = cmd_sign_plugin(SignPluginArgs { plugin_dir: "sinmod" })?
+        assert r.code == 1
+        assert std.text.contains(r.lines[0], "El módulo declarado no existe: fantasma.py")
+    }
+}
+
+test "cli: respond con modelo basura no propone y sale 0" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed("lo siento, no puedo ayudarte con eso", "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_respond(respond_args_cli(false, "ollama"))?
+        assert r.code == 0
+        assert lines_contain(r.lines, "no propuso ninguna acción")
+        // Sin propuesta: el log firmado no tiene acciones.
+        let decisions = cli_action_decisions()?
+        assert decisions.is_empty()
+    }
+}
+
+test "cli: respond con aprobador sólo-espacios queda pendiente (fiel al strip)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "   ", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_respond(respond_args_cli(false, "ollama"))?
+        assert r.code == 0
+        // Python: input().strip() → "" → "Sin aprobador identificado" (no
+        // Denied de la puerta): el strip ocurre en el sitio de la llamada.
+        assert lines_contain(r.lines, "Sin aprobador identificado")
+        let decisions = cli_action_decisions()?
+        assert decisions.len() == 1
+        assert decisions[0] == "proposed"
+    }
+}
+
+test "cli: respond aprobando sin --enable-response deja la acción aprobada" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_respond(respond_args_cli(false, "ollama"))?
+        assert r.code == 0
+        assert lines_contain(r.lines, "✅ Aprobada y registrada en el log firmado.")
+        assert lines_contain(r.lines, "Nivel 2 inactivo")
+        assert lines_contain(r.lines, "Cadena de auditoría íntegra: True")
+        // Decisiones: proposed + approved, sin executed.
+        let decisions = cli_action_decisions()?
+        assert decisions.len() == 2
+        assert decisions[0] == "proposed"
+        assert decisions[1] == "approved"
+    }
+}
+
+test "cli: respond con identidad prohibida muestra el mensaje concreto y sigue" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "system", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_respond(respond_args_cli(true, "ollama"))?
+        // Python: except PermissionError → print(f"⛔ {e}") → sigue al
+        // informe (código 0); el mensaje es el concreto, no uno genérico.
+        assert r.code == 0
+        assert lines_contain(
+            r.lines,
+            "⛔ la identidad 'system' no puede aprobar acciones de nivel 2",
+        )
+        // La puerta rechazó la aprobación: el estado sigue proposed.
+        let decisions = cli_action_decisions()?
+        assert decisions.len() == 1
+        assert decisions[0] == "proposed"
+    }
+}
+
+test "cli: respond sin MAMORI_AUDIT_KEY avisa del log sin firmar" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: false, approver: "cristian", answer: false }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_respond(respond_args_cli(false, "ollama"))?
+        assert r.code == 1
+        // El aviso abre la lista (antes de abrir el caso).
+        assert std.text.contains(r.lines[0], "MAMORI_AUDIT_KEY sin definir")
+    }
+}
+
+test "cli: triage guarda el informe en --output" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("hallazgos", "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+    } {
+        let r = cmd_triage(triage_args("wazuh", "ollama", Option.Some("out")))?
+        assert r.code == 0
+        assert lines_contain(r.lines, "📄 Informe guardado")
+        // El fichero existe en el directorio pedido.
+        let files = std.sys.Fs.list("out")?
+        assert files.len() == 1
+    }
+}

@@ -105,6 +105,13 @@ pub fn authenticate(cfg: WazuhConfig) -> str
             detail: "respuesta de autenticación ilegible",
         },
     }
+    // Denegar por defecto: un token vacío no es una credencial válida (el
+    // original lo usaba como si lo fuera y el siguiente GET fallaba con 401).
+    if reply.data.token.len() == 0 {
+        fail WazuhError.BadResponse {
+            detail: "respuesta de autenticación sin token",
+        }
+    }
     reply.data.token
 }
 

@@ -1,0 +1,78 @@
+/// Tests del motor de políticas (puerto de tests/test_flow.py, sección de
+/// política). El ritmo se prueba con el reloj de test (Clock.Test): la
+/// ventana deslizante de una hora se ejercita avanzando el tiempo, sin sleeps.
+namespace mamori.core
+
+test "check_level: Propose por defecto; Automate desactivado" {
+    let e = PolicyEngine {}
+    assert e.check_level(PermissionLevel.Observe)
+    assert e.check_level(PermissionLevel.Propose)
+    assert !e.check_level(PermissionLevel.ActApproved)
+    assert !e.check_level(PermissionLevel.Automate)
+}
+
+test "check_level: nivel alto permite ActApproved; Automate sigue bloqueado" {
+    let e = PolicyEngine {}
+    e.level = PermissionLevel.ActApproved
+    assert e.check_level(PermissionLevel.ActApproved)
+    // automate_disabled viene activado: ni el nivel máximo lo abre.
+    assert !e.check_level(PermissionLevel.Automate)
+}
+
+test "check_level: Automate requiere decisión explícita del operador" {
+    let e = PolicyEngine {}
+    e.level = PermissionLevel.Automate
+    e.automate_disabled = false
+    assert e.check_level(PermissionLevel.Automate)
+}
+
+test "check_scope: alcance vacío permite todo" {
+    let e = PolicyEngine {}
+    assert e.check_scope("host", "host-01")
+    assert e.check_scope("account", "cualquiera")
+}
+
+test "check_scope: alcance explícito restringe por tipo e id" {
+    let e = PolicyEngine {}
+    e.add_scope(ScopeRule { resource_type: "host", resource_id: "host-01" })
+    assert e.check_scope("host", "host-01")
+    assert !e.check_scope("host", "host-02")
+    assert !e.check_scope("account", "host-01")
+}
+
+test "check_rate: sin límite configurado, permitido" {
+    provide { std.sys.Clock.Test } {
+        let e = PolicyEngine {}
+        e.add_rate_limit(RateLimit { max_actions_per_hour: 1, action_type: "otro_tipo" })
+        assert e.check_rate("isolate_host")
+    }
+}
+
+test "check_rate: ventana deslizante de una hora" {
+    provide { std.sys.Clock.Test } {
+        let e = PolicyEngine {}
+        e.add_rate_limit(RateLimit { max_actions_per_hour: 2, action_type: "block" })
+        // 0 acciones: permitido.
+        assert e.check_rate("block")
+        e.record_action("block")
+        // 1 < 2: permitido.
+        assert e.check_rate("block")
+        e.record_action("block")
+        // 2 >= 2: superado.
+        assert !e.check_rate("block")
+        // Avanzamos una hora + 1 ns: la ventana expira y vuelve a permitir.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3_600_000_000_001 })
+        assert e.check_rate("block")
+    }
+}
+
+test "check_rate: los tipos no se contaminan entre sí" {
+    provide { std.sys.Clock.Test } {
+        let e = PolicyEngine {}
+        e.add_rate_limit(RateLimit { max_actions_per_hour: 1, action_type: "block" })
+        e.record_action("block")
+        assert !e.check_rate("block")
+        // isolate_host no tiene límite: siempre permitido.
+        assert e.check_rate("isolate_host")
+    }
+}

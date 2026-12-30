@@ -1,0 +1,133 @@
+/// Políticas y niveles de permiso (puerto de src/mamori/core/policy.py).
+///
+/// El motor decide qué nivel puede alcanzar cada agente en cada caso y
+/// deniega por defecto. El ritmo usa reloj monotónico (Clock.now(), ns) en
+/// lugar de la pared (time.time() de Python): una ventana deslizante de una
+/// hora no debe engañarse con saltos del reloj del sistema.
+namespace mamori.core
+
+/// Niveles de permiso. El orden de declaración da la ordenación (>= entre
+/// niveles), fiel al IntEnum original.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum PermissionLevel {
+    /// Consultar SIEM, EDR, logs — sin efectos.
+    Observe
+    /// Redactar reglas, informes, borradores.
+    Propose
+    /// Aislar, bloquear, revertir — requiere aprobación humana.
+    ActApproved
+    /// Respuestas preaprobadas de bajo riesgo (desactivado por defecto).
+    Automate
+}
+
+/// Un host, cuenta o red dentro del alcance del caso.
+pub struct ScopeRule {
+    pub resource_type: str  // host, account, network
+    pub resource_id: str
+    pub description: str = ""
+}
+
+/// Máximo de acciones por hora y por tipo.
+pub struct RateLimit {
+    pub max_actions_per_hour: u64
+    pub action_type: str
+}
+
+/// Motor de políticas: niveles, alcance, límites de ritmo.
+///
+/// `automate_disabled` viene activado: el nivel Automate exige una decisión
+/// explícita del operador, nunca viene de calle.
+pub struct PolicyEngine {
+    pub level: PermissionLevel = PermissionLevel.Propose
+    pub scope: Vec<ScopeRule> = []
+    pub rate_limits: Vec<RateLimit> = []
+    pub automate_disabled: bool = true
+    /// Marca de tiempo (Clock.now(), ns) de acciones ejecutadas por tipo.
+    priv action_timestamps: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+}
+
+/// ¿El nivel actual del caso permite la acción requerida?
+/// Automate con `automate_disabled` se niega siempre, por alto que sea el nivel.
+pub fn PolicyEngine.check_level(e: PolicyEngine, required: PermissionLevel) -> bool {
+    if required is .Automate && e.automate_disabled {
+        false
+    } else {
+        e.level >= required
+    }
+}
+
+/// ¿El recurso está dentro del alcance del caso?
+/// Alcance vacío: sin restricción explícita (semántica del original Python).
+pub fn PolicyEngine.check_scope(e: PolicyEngine, resource_type: str, resource_id: str) -> bool {
+    if e.scope.len() == 0 {
+        true
+    } else {
+        loop (i: u64 = 0) {
+            if i >= e.scope.len() { break false }
+            let r = e.scope[i]
+            if r.resource_type == resource_type && r.resource_id == resource_id {
+                break true
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+/// ¿Se ha superado el límite de ritmo de este tipo en la última hora?
+///
+/// Ventana deslizante de 3600 s sobre el reloj monotónico. Sin límite
+/// configurado para el tipo: permitido (el original también).
+pub fn PolicyEngine.check_rate(e: PolicyEngine, action_type: str) -> bool
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let window_ns: u64 = 3_600 * 1_000_000_000
+    // Primer límite del tipo (Python: next(..., None)). Sin límite: permitido.
+    let max: Option<u64> = Option.None
+    loop (i: u64 = 0) {
+        if i >= e.rate_limits.len() { break }
+        let r = e.rate_limits[i]
+        if r.action_type == action_type {
+            max = Option.Some(r.max_actions_per_hour)
+            break
+        }
+        continue(i + 1)
+    }
+    if max.is_none() {
+        true
+    } else {
+        let limit = max.unwrap_or(0)
+        let stamps = e.action_timestamps.get(action_type) ?? Vec.new<u64>()
+        let recent: u64 = 0
+        for t in stamps {
+            // Anidado para no restar antes de comprobar (sin underflow).
+            if now >= t {
+                if now - t < window_ns {
+                    recent = recent + 1
+                }
+            }
+        }
+        recent < limit
+    }
+}
+
+/// Registra una acción ejecutada en la ventana deslizante del tipo.
+pub fn PolicyEngine.record_action(mut e: PolicyEngine, action_type: str) -> ()
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let stamps = e.action_timestamps.get(action_type) ?? Vec.new<u64>()
+    stamps.push(now)
+    e.action_timestamps.insert(action_type.clone(), stamps)
+}
+
+/// Añade una regla de alcance al caso. La regla se clona: quien la añade
+/// puede seguir usándola (fiel al API Python).
+pub fn PolicyEngine.add_scope(mut e: PolicyEngine, rule: ScopeRule) {
+    e.scope.push(rule.clone())
+}
+
+/// Añade un límite de ritmo por tipo de acción.
+pub fn PolicyEngine.add_rate_limit(mut e: PolicyEngine, limit: RateLimit) {
+    e.rate_limits.push(limit.clone())
+}

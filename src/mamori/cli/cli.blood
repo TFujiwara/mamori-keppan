@@ -1615,6 +1615,116 @@ pub fn cmd_prevent(args: PreventArgs) -> CmdResult
 }
 
 // ---------------------------------------------------------------------------
+// register-probe (alta de sondas: propuesta al gate vía registro de
+// inventario — la ejecución es un paso humano aparte)
+// ---------------------------------------------------------------------------
+
+/// Argumentos del comando `register-probe`: propone el alta de una sonda en
+/// el inventario del manager Wazuh vía la puerta (aprobación humana +
+/// ejecución posterior vía Contain CLI o web).
+pub struct RegisterProbeArgs {
+    /// Ruta del grafo JSONL.
+    pub database: str
+    /// Caso al que se cuelga la propuesta.
+    pub case_id: str
+    /// Nombre de la sonda (agente Wazuh).
+    pub name: str
+    /// IP propuesta (None → Wazuh usa su default "any").
+    pub ip: Option<str>
+}
+
+/// Propone el alta de una sonda (`register_probe`): la puerta valida contra
+/// el registro de inventario (segundo registro explícito — la contención
+/// sigue cerrada en ocho tipos) y la propuesta queda pendiente de aprobación
+/// humana. La ejecución (Contain CLI o Aprobaciones → Ejecutar) es un paso
+/// humano aparte: el manager devuelve una clave que nunca se registra.
+///
+/// Denegar por defecto: caso inexistente es error; el tipo va cableado al
+/// registro (nunca texto libre del operador).
+pub fn cmd_register_probe(args: RegisterProbeArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.core.ApprovalError,
+        mamori.core.PermissionError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // El caso debe existir (la propuesta se cuelga de él).
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("prevent"),
+        profile: Option.Some("prevention"),
+    }
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit,
+        policy: mamori.core.PolicyEngine.new(),
+    }
+    // params: exactamente lo que la escritura consume (name + ip).
+    let params = std.json.encode(mamori.adapters.wazuh.ProbeParams {
+        name: args.name.clone(),
+        ip: args.ip.clone(),
+    })
+    let node = try {
+        gate.propose(
+            mamori.core.ProposalSpec {
+                case_id: args.case_id.clone(),
+                action_type: "register_probe",
+                target_type: "probe",
+                target_id: args.name.clone(),
+            },
+            Option.Some(params),
+            Option.None,
+            "prevention",
+        )?
+    } catch {
+        mamori.core.ApprovalError.BadConfig { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.Denied { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.ForbiddenApprover { .. } => {
+            // propose no lleva identidad; brazo inalcanzable por exhaustividad.
+            let msg: str = "⛔ la propuesta no lleva identidad"
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        _ => ?,
+    }
+    let msg: str = "📡 Sonda propuesta: ${node.id} · register_probe sobre probe/${args.name}"
+    lines.push(msg)
+    lines.push("⏳ Espera tu aprobación humana (bandeja de Aprobaciones).")
+    lines.push(
+        "La ejecución es un paso humano aparte (Contain CLI o Aprobaciones → Ejecutar): alta la sonda en el manager Wazuh (POST /agents); la clave devuelta nunca se registra.",
+    )
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
 // chat (superficie CLI del human-in-the-loop: REPL con los agentes)
 // ---------------------------------------------------------------------------
 

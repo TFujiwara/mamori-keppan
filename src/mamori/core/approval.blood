@@ -66,8 +66,9 @@ pub shareable service ActionAdapter {
     fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError }
 }
 
-/// Capa de prueba determinista: conoce los seis tipos del registro explícito
-/// y responde con un marcador fijo; cualquier otro tipo es NoAdapter.
+/// Capa de prueba determinista: conoce los diez tipos registrados (ocho de
+/// contención + dos de registro de sondas en el inventario Wazuh) y responde
+/// con un marcador fijo; cualquier otro tipo es NoAdapter.
 pub layer ActionAdapter.Stub: ActionAdapter {
     fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
         stub_marker(action_type)?
@@ -81,22 +82,10 @@ priv fn stub_marker(action_type: str) -> str fails { AdapterError } {
     if action_type == "isolate_host" || action_type == "unisolate_host"
         || action_type == "block_indicator" || action_type == "unblock_indicator"
         || action_type == "disable_account" || action_type == "enable_account"
+        || action_type == "register_probe" || action_type == "unregister_probe"
     {
         "stub-ok"
     } else {
-        fail AdapterError.NoAdapter { action_type: action_type.clone() }
-    }
-}
-
-/// Capa de denegación explícita: sin adaptador de producción cableado no
-/// hay camino hacia sistemas externos (denegar por defecto). Quien cablea
-/// un adaptador real (Wazuh/EDR) reemplaza esta capa — la puerta, el
-/// registro y las rutas no cambian.
-pub layer ActionAdapter.Unavailable: ActionAdapter {
-    fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
-        fail AdapterError.NoAdapter { action_type: action_type.clone() }
-    }
-    fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
         fail AdapterError.NoAdapter { action_type: action_type.clone() }
     }
 }
@@ -286,9 +275,10 @@ pub struct ProposalSpec {
 
 /// Redacta una acción de respuesta y la deja pendiente de aprobación.
 ///
-/// Denegar por defecto: el tipo debe estar en el registro explícito, ser
-/// reversible y coincidir con su tipo de objetivo. Proponer es actividad de
-/// nivel 1 (PROPOSE).
+/// Denegar por defecto: el tipo debe estar en el registro explícito (el de
+/// contención —ocho tipos— o el de escrituras de inventario Wazuh), ser
+/// reversible (simetría mutua en su tabla) y coincidir con su tipo de
+/// objetivo. Proponer es actividad de nivel 1 (PROPOSE).
 pub fn ApprovalGate.propose(
     gate: ApprovalGate,
     spec: ProposalSpec,
@@ -307,18 +297,21 @@ pub fn ApprovalGate.propose(
         PermissionError,
     }
 {
-    let action_spec = match get_action_spec(spec.action_type) {
-        .Some(s) => s,
+    // Validación de tipo: registro de contención (ocho tipos) o registro de
+    // inventario Wazuh (escrituras de sondas). Fuera de ambas tablas:
+    // denegar por defecto.
+    let gate_spec = match get_gate_spec(spec.action_type) {
+        .Some(g) => g,
         .None => fail ApprovalError.BadConfig {
             detail: "tipo de acción no registrado (denegar por defecto)"
         },
     }
-    if !is_reversible(spec.action_type) {
+    if !is_reversible(spec.action_type) && !is_registration_reversible(spec.action_type) {
         fail ApprovalError.BadConfig { detail: "la acción no tiene inversa definida" }
     }
-    if spec.target_type != action_spec.target_type {
+    if spec.target_type != gate_spec.target_type {
         fail ApprovalError.BadConfig {
-            detail: "${spec.action_type} actúa sobre ${action_spec.target_type}, no sobre ${spec.target_type}"
+            detail: "${spec.action_type} actúa sobre ${gate_spec.target_type}, no sobre ${spec.target_type}"
         }
     }
     if !gate.policy.check_level(PermissionLevel.Propose) {
@@ -331,7 +324,7 @@ pub fn ApprovalGate.propose(
         target_id: spec.target_id.clone(),
         level: 2,
         reversible: true,
-        inverse_type: action_spec.inverse_type.clone(),
+        inverse_type: gate_spec.inverse_type.clone(),
         params: (params ?? "{}").clone(),
         evidence_node_ids: (evidence_node_ids ?? Vec.new<str>()).clone(),
         status: "proposed",
@@ -523,11 +516,13 @@ pub fn ApprovalGate.revert(
         fail PermissionError.Denied { detail: "nivel 2 desactivado: no se pueden revertir acciones" }
     }
     let data = proposal_data(gate, proposal_id)?
-    let spec = match get_action_spec(data.action_type) {
+    // Spec unificada: contención o registro de inventario Wazuh (misma
+    // disciplina de simetría mutua en ambas tablas).
+    let spec = match get_gate_spec(data.action_type) {
         .Some(s) => s,
         .None => fail ApprovalError.BadConfig { detail: "la acción no es reversible" },
     }
-    if !is_reversible(data.action_type) {
+    if !is_reversible(data.action_type) && !is_registration_reversible(data.action_type) {
         fail ApprovalError.BadConfig { detail: "la acción no es reversible" }
     }
     let result = ActionAdapter.reverse(data.action_type, data.target_id, data.params)?

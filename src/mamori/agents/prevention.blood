@@ -691,8 +691,8 @@ pub struct ScopeSourceConfig {
 ///
 /// Variables:
 /// - `MAMORI_WAZUH_HOST` / `MAMORI_WAZUH_PORT` / `MAMORI_WAZUH_USER` /
-///   `MAMORI_WAZUH_PASSWORD`: manager Wazuh (puerto default 55000, usuario
-///   default "mamori" — los defaults del struct).
+///   `MAMORI_WAZUH_PASSWORD`: manager Wazuh (las lee
+///   `wazuh_config_from_env`, la misma fuente que la capa de inventario).
 /// - `MAMORI_INDEXER_URL` / `MAMORI_INDEXER_API_KEY`: indexer de telemetría
 ///   (las mismas variables que la escritura de alertas de notify).
 /// - `MAMORI_ASSETS_INDEX` / `MAMORI_PACKAGES_INDEX`: índices de identidad de
@@ -706,29 +706,10 @@ pub struct ScopeSourceConfig {
 pub fn scope_source_config_from_env() -> ScopeSourceConfig
     needs { std.sys.Env }
 {
-    let host = std.sys.Env.var_non_empty("MAMORI_WAZUH_HOST") ?? ""
-    let port_raw = std.sys.Env.var_non_empty("MAMORI_WAZUH_PORT") ?? ""
-    let port: u64 = if port_raw.len() == 0 {
-        55_000
-    } else {
-        // Puerto ilegible → default documentado (no se adivina otro).
-        try {
-            std.num.parse_u64(port_raw)?
-        } catch {
-            _ => 55_000,
-        }
-    }
-    let user = std.sys.Env.var_non_empty("MAMORI_WAZUH_USER") ?? "mamori"
-    let password = std.sys.Env.var_non_empty("MAMORI_WAZUH_PASSWORD") ?? ""
     let base = std.sys.Env.var_non_empty("MAMORI_INDEXER_URL") ?? ""
     let api_key = std.sys.Env.var_non_empty("MAMORI_INDEXER_API_KEY")
     ScopeSourceConfig {
-        wazuh: mamori.adapters.wazuh.WazuhConfig {
-            host: host,
-            port: port,
-            user: user,
-            password: password,
-        },
+        wazuh: mamori.adapters.wazuh.wazuh_config_from_env(),
         telemetry: mamori.telemetry.TelemetryConfig {
             store: mamori.adapters.opensearch.OpenSearchConfig {
                 base: base,

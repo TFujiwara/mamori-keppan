@@ -405,3 +405,89 @@ test "approval: evidencia inexistente se registra tal cual (fiel al Python)" {
         assert data.evidence_node_ids[0] == "node-fantasma"
     }
 }
+
+test "approval: el registro de inventario pasa por la puerta (ciclo completo)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let policy = mamori.core.PolicyEngine.new()
+        policy.level = PermissionLevel.ActApproved
+        policy.add_scope(ScopeRule { resource_type: "probe", resource_id: "sonda-01" })
+        let gate = ApprovalGate {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+            policy: policy,
+        }
+        gate.graph.create_case("case-001", "obj", Vec.new<str>())?
+        // Proponer una sonda (registro de inventario, nivel 1): params JSON
+        // con lo que la escritura consume (name + ip).
+        let params = std.json.encode(mamori.adapters.wazuh.ProbeParams {
+            name: "sonda-01",
+            ip: Option.Some("10.0.0.99"),
+        })
+        let node = gate.propose(
+            ProposalSpec {
+                case_id: "case-001",
+                action_type: "register_probe",
+                target_type: "probe",
+                target_id: "sonda-01",
+            },
+            Option.Some(params),
+            Option.None,
+            "prevention",
+        )?
+        assert node.node_type == NODE_TYPE_ACTION
+        assert gate.get_status(node.id)? == "proposed"
+        // Aprobar (humano identificado) y ejecutar (nivel 2, vía stub).
+        let decision = gate.approve(node.id, "ana")?
+        assert decision.status == "approved"
+        let exec = gate.execute(node.id)?
+        assert exec.status == "executed"
+        assert exec.result == "stub-ok"
+        // Revertir mediante la acción inversa del registro de inventario.
+        let reverted = gate.revert(node.id, "ana")?
+        assert reverted.status == "reverted"
+        assert reverted.inverse_type == "unregister_probe"
+        // El log firmado registró todo y la cadena verifica.
+        assert gate.audit.verify_chain()?
+    }
+}
+
+test "approval: register_probe con objetivo que no cuadra se deniega" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        // register_probe actúa sobre probes, no sobre hosts: el tipo existe
+        // pero el objetivo no cuadra (denegar por defecto).
+        let outcome = try {
+            let n = gate.propose(ProposalSpec {
+                case_id: "case-001",
+                action_type: "register_probe",
+                target_type: "host",
+                target_id: "host-01",
+            })?
+            n.id
+        } catch {
+            ApprovalError.BadConfig { .. } => "bad_config",
+            _ => ?,
+        }
+        assert outcome == "bad_config"
+    }
+}
+
+test "approval: la contención no pasa por el registro de inventario" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        // isolate_host sigue siendo contención: la puerta lo resuelve desde
+        // el registro de contención (ocho tipos), no desde el de inventario.
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        assert gate.get_status(node.id)? == "proposed"
+        // Ejecutarlo con alcance de host: la stub lo conoce (ocho + dos).
+        let decision = gate.approve(node.id, "ana")?
+        assert decision.status == "approved"
+        let exec = gate.execute(node.id)?
+        assert exec.result == "stub-ok"
+    }
+}

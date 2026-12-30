@@ -322,3 +322,326 @@ pub fn write() -> () fails { WazuhError } {
         detail: "este adaptador no tiene permisos de escritura; las acciones de respuesta requieren un adaptador de nivel 2 con aprobación humana",
     }
 }
+
+// ---------------------------------------------------------------------------
+// Escrituras de inventario: alta/baja de sondas (POST/DELETE /agents)
+// ---------------------------------------------------------------------------
+
+/// Parámetros de alta/baja de una sonda (JSON crudo de los params de la
+/// propuesta — la puerta los recibe como dato). ip: None → Wazuh usa su
+/// default "any" (el agente puede conectar desde cualquier dirección).
+@derive(std.Json)
+pub struct ProbeParams {
+    pub name: str
+    pub ip: Option<str> = Option.None
+}
+
+/// Payload wire de POST /agents: ip siempre string (sin ip se envía "any"
+/// explícito — el default documentado de Wazuh — para no mandar null).
+@derive(std.Json)
+pub struct ProbeWire {
+    pub name: str
+    pub ip: str
+}
+
+/// Resultado de una escritura de inventario: solo el id del agente. La
+/// clave que el manager devuelve en la respuesta es un secreto: nunca se
+/// registra ni se devuelve (se descarta aquí). outcome: "registered" |
+/// "removed".
+@derive(std.Json)
+pub struct ProbeResult {
+    pub id: str
+    pub outcome: str
+}
+
+/// Cabeceras Bearer para una request autenticada.
+priv fn bearer_headers(token: str) -> Vec<(str, str)> {
+    let headers = Vec.new<(str, str)>()
+    let bearer: str = "Bearer "
+    bearer.push(token)
+    headers.push(("Authorization", bearer))
+    headers
+}
+
+/// Status no-2xx → WazuhError.Http; cuerpo no-UTF8 → BadResponse (misma
+/// disciplina que authenticate/read).
+priv fn wazuh_text(resp: http.ClientResponse) -> str fails { WazuhError } {
+    if resp.status < 200 || resp.status >= 300 {
+        fail WazuhError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail WazuhError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    text
+}
+
+/// Parsea el id del agente creado (POST /agents). El shape de la respuesta
+/// depende del despliegue (4.x/5.x: data.id + data.key); la key se descarta
+/// (secreto). Sin data.id: contrato roto → BadResponse.
+priv fn parse_created_id(text: str) -> str fails { WazuhError } {
+    let doc = try { std.json.Doc.parse(text)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "la respuesta de registro del agente no es JSON válido",
+        } }
+    let root = doc.root()
+    let data = match root.get("data") {
+        .Some(d) => d,
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de registro del agente sin data",
+        },
+    }
+    match node_id(data) {
+        .Some(s) => s,
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de registro del agente sin data.id",
+        },
+    }
+}
+
+/// Registra una sonda en el inventario del manager (POST /agents). Denegar
+/// por defecto: sin host configurado no hay escritura (WriteDenied).
+pub fn register_probe(cfg: WazuhConfig, token: str, name: str, ip: Option<str>) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    if cfg.host.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "manager Wazuh no configurado (MAMORI_WAZUH_HOST)",
+        }
+    }
+    let payload = std.json.encode(ProbeWire {
+        name: name.clone(),
+        ip: match ip {
+            .Some(s) => s.clone(),
+            .None => "any",
+        },
+    })
+    let url = "https://${cfg.host}:${cfg.port}/agents"
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Json { data: payload },
+        http.RequestOptions {
+            headers: bearer_headers(token),
+            ..http.RequestOptions {}
+        },
+    )?
+    let text = wazuh_text(resp)?
+    let id = parse_created_id(text)?
+    std.json.encode(ProbeResult { id: id, outcome: "registered" })
+}
+
+/// Resuelve el id de un agente por su nombre (GET /agents/name/{name}). El
+/// shape depende del despliegue (documentado): objeto único con id o lista
+/// en affected_items. Ninguno → BadResponse (contrato roto o sonda sin
+/// registrar).
+priv fn resolve_agent_id(cfg: WazuhConfig, token: str, name: str) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    let query: str = "agents/name/"
+    query.push(name)
+    let body = read(cfg, token, query, Vec.new<(str, str)>())?
+    let doc = try { std.json.Doc.parse(body)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "la respuesta de búsqueda por nombre no es JSON válido",
+        } }
+    let root = doc.root()
+    let data = match root.get("data") {
+        .Some(d) => d,
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de búsqueda por nombre sin data",
+        },
+    }
+    // Shape 1: objeto único con id.
+    match node_id(data) {
+        .Some(s) => return s,
+        .None => {},
+    }
+    // Shape 2: lista (affected_items).
+    match data.get("affected_items") {
+        .Some(items) => {
+            let count = items.len()
+            if count == 0 {
+                fail WazuhError.BadResponse {
+                    detail: "sonda no registrada en el manager: ${name}",
+                }
+            }
+            match items.at(0) {
+                .Some(item) => match node_id(item) {
+                    .Some(s) => s,
+                    .None => fail WazuhError.BadResponse {
+                        detail: "respuesta de búsqueda por nombre sin id",
+                    },
+                },
+                .None => fail WazuhError.BadResponse {
+                    detail: "respuesta de búsqueda por nombre sin id",
+                },
+            }
+        },
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de búsqueda por nombre sin id ni affected_items",
+        },
+    }
+}
+
+/// Retira un agente del inventario del manager (DELETE /agents/{id}). El
+/// 2xx es la confirmación; el cuerpo no se parsea (el id ya se conoce). El
+/// endpoint depende del despliegue (4.x: DELETE /agents/{id}).
+priv fn remove_agent(cfg: WazuhConfig, token: str, agent_id: str) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    let url: str = "https://${cfg.host}:${cfg.port}/agents/"
+    url.push(agent_id)
+    let resp = http.Client.delete(
+        url,
+        http.RequestOptions {
+            headers: bearer_headers(token),
+            ..http.RequestOptions {}
+        },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        fail WazuhError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    std.json.encode(ProbeResult { id: agent_id.clone(), outcome: "removed" })
+}
+
+/// Escritura de inventario despachada por tipo (register/unregister).
+/// Denegar por defecto: sin host configurado o tipo desconocido →
+/// WriteDenied. Cada llamada autentica contra el manager.
+priv fn inventory_write(cfg: WazuhConfig, action_type: str, params: str) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    if cfg.host.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "manager Wazuh no configurado (MAMORI_WAZUH_HOST)",
+        }
+    }
+    if action_type != "register_probe" && action_type != "unregister_probe" {
+        fail WazuhError.WriteDenied {
+            detail: "tipo de escritura de inventario desconocido: ${action_type}",
+        }
+    }
+    let decoded = try std.json.decode<ProbeParams>(params)
+    let probe = match decoded {
+        .Ok(p) => p,
+        .Err(_) => fail WazuhError.BadResponse {
+            detail: "parámetros de sonda ilegibles",
+        },
+    }
+    if probe.name.len() == 0 {
+        fail WazuhError.BadResponse {
+            detail: "parámetros de sonda sin name",
+        }
+    }
+    let token = authenticate(cfg)?
+    if action_type == "register_probe" {
+        return register_probe(cfg, token, probe.name, probe.ip)?
+    }
+    let id = resolve_agent_id(cfg, token, probe.name)?
+    remove_agent(cfg, token, id)?
+}
+
+/// Mapeo de fallos del adaptador Wazuh al puerto de acciones (la puerta y
+/// las superficies no necesitan saber qué transporte falló).
+priv fn inventory_guarded(cfg: WazuhConfig, action_type: str, params: str) -> str
+    needs { http.Client }
+    fails { mamori.core.AdapterError }
+{
+    // Este adaptador solo conoce escrituras de inventario: cualquier tipo
+    // fuera del registro de inventario (p. ej. los ocho de contención) es
+    // NoAdapter — denegar por defecto sin adivinar (el adaptador real de
+    // contención es otro cableado futuro).
+    let spec = match mamori.core.get_registration_spec(action_type) {
+        .Some(s) => s,
+        .None => fail mamori.core.AdapterError.NoAdapter {
+            action_type: action_type.clone(),
+        },
+    }
+    try {
+        inventory_write(cfg, spec.action_type, params)?
+    } catch {
+        http.ClientError.Request { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "no se pudo contactar al manager Wazuh",
+            },
+        http.ClientError.Response { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "respuesta de red ilegible del manager Wazuh",
+            },
+        WazuhError.Http { status: s, detail: d } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "el manager respondió con error ${s}: ${d}",
+            },
+        WazuhError.BadResponse { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+        WazuhError.WriteDenied { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+    }
+}
+
+/// Capa de producción para escrituras de inventario (alta/baja de sondas
+/// vía POST/DELETE /agents): el único camino desde la puerta de aprobación
+/// hacia estas escrituras. La clave que devuelve el manager NUNCA sale de
+/// este módulo (no se registra ni se devuelve: solo el id del agente).
+/// Denegar por defecto: tipos fuera del registro de inventario (p. ej.
+/// contención) → NoAdapter; host vacío → Failed.
+pub layer ActionAdapter.WazuhInventory(move cfg: WazuhConfig): mamori.core.ActionAdapter
+    needs { http.Client }
+{
+    fn execute(action_type: str, target_id: str, params: str) -> str
+        fails { mamori.core.AdapterError }
+    {
+        inventory_guarded(cfg, action_type, params)?
+    }
+    fn reverse(action_type: str, target_id: str, params: str) -> str
+        fails { mamori.core.AdapterError }
+    {
+        // La inversa sale del registro de inventario (simetría mutua):
+        // registrar ↔ desregistrar. Tipo desconocido → NoAdapter.
+        let spec = match mamori.core.get_registration_spec(action_type) {
+            .Some(s) => s,
+            .None => fail mamori.core.AdapterError.NoAdapter {
+                action_type: action_type.clone(),
+            },
+        }
+        inventory_guarded(cfg, spec.inverse_type, params)?
+    }
+}
+
+/// Configuración de producción leída del entorno (MAMORI_WAZUH_HOST/PORT/
+/// USER/PASSWORD; las mismas variables que la ScopeSource de prevención).
+/// Denegar por defecto: host vacío → la capa de inventario rehúsa toda
+/// escritura. Puerto ilegible → default documentado (55000).
+pub fn wazuh_config_from_env() -> WazuhConfig
+    needs { std.sys.Env }
+{
+    let host = std.sys.Env.var_non_empty("MAMORI_WAZUH_HOST") ?? ""
+    let port_raw = std.sys.Env.var_non_empty("MAMORI_WAZUH_PORT") ?? ""
+    let port: u64 = if port_raw.len() == 0 {
+        55_000
+    } else {
+        // Puerto ilegible → default documentado (no se adivina otro).
+        try {
+            std.num.parse_u64(port_raw)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 55_000,
+        }
+    }
+    let user = std.sys.Env.var_non_empty("MAMORI_WAZUH_USER") ?? "mamori"
+    let password = std.sys.Env.var_non_empty("MAMORI_WAZUH_PASSWORD") ?? ""
+    WazuhConfig {
+        host: host,
+        port: port,
+        user: user,
+        password: password,
+    }
+}

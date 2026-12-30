@@ -1273,3 +1273,56 @@ test "cli: cmd_prevent con informe ilegible sale 1" {
         assert lines_have(r.lines, "informe legible")
     }
 }
+
+test "cli: cmd_register_probe propone el alta de una sonda al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+    } {
+        // El caso existe y recibe la propuesta.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-p", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_register_probe(RegisterProbeArgs {
+            database: "nodes.jsonl",
+            case_id: "case-p",
+            name: "sonda-admin-01",
+            ip: Option.Some("10.0.0.99"),
+        })?
+        assert r.code == 0
+        assert lines_have(r.lines, "Sonda propuesta")
+        assert lines_have(r.lines, "register_probe")
+        // La ejecución es un paso humano aparte: nada se ejecuta aquí.
+        assert lines_have(r.lines, "aprobación humana")
+        assert lines_have(r.lines, "POST /agents")
+        // Una propuesta pendiente en el grafo (tipo acción).
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1u64
+        // El log firmado registró la propuesta (agente prevent/esquema 2).
+        let audit = mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" }
+        let entries = audit.entries()?
+        assert entries.len() >= 1u64
+    }
+}
+
+test "cli: cmd_register_probe con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+    } {
+        let r = cmd_register_probe(RegisterProbeArgs {
+            database: "nodes.jsonl",
+            case_id: "fantasma",
+            name: "sonda-admin-01",
+            ip: Option.None,
+        })?
+        assert r.code == 1
+        assert lines_have(r.lines, "El caso no existe")
+    }
+}

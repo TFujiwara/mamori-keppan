@@ -81,10 +81,12 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         .None => Option.None,
     }
 
+    // Manager Wazuh (misma configuración que la ScopeSource de prevención):
+    // la capa de inventario deniega toda escritura con host vacío — nunca
+    // un alta de sondas a ciegas.
+    let wazuh_cfg = mamori.adapters.wazuh.wazuh_config_from_env()
+
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
-    // El adaptador de acción es de denegación explícita hasta que quien
-    // opera cablea el adaptador real (Wazuh/EDR): la puerta, el registro
-    // y las rutas no cambian.
     provide {
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -92,7 +94,7 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         mamori.llm.LLM.Ollama(llm_cfg),
         mamori.agents.ScopeSource.Wazuh(scope_cfg),
         mamori.notify.Notifier.Auto(notify_cfg),
-        mamori.core.ActionAdapter.Unavailable,
+        mamori.adapters.wazuh.ActionAdapter.WazuhInventory(wazuh_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key, index_writer),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

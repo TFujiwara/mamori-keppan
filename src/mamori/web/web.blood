@@ -481,6 +481,26 @@ pub struct PrevencionRespuesta {
     pub sondas: Vec<PrevencionSondaView>
 }
 
+/// Petición de alta de una sonda (propuesta al gate vía el registro de
+/// inventario; la ejecución es un paso humano aparte — Contain CLI o
+/// Aprobaciones → Ejecutar).
+@derive(std.Json)
+pub struct RegistroPeticion {
+    pub caso: str
+    pub name: str
+    pub ip: Option<str>
+}
+
+/// Respuesta de una propuesta de alta de sonda.
+@derive(std.Json)
+pub struct RegistroView {
+    pub id: str
+    pub status: str
+    pub action_type: str
+    pub target: str
+    pub mensaje: str
+}
+
 @derive(http.Api)
 pub service MamoriWebApi {
     @http.get(path: "/api/estado", kind: .Reply, public: true)
@@ -547,6 +567,14 @@ pub service MamoriWebApi {
     @http.post(path: "/api/prevention", kind: .Reply, public: true)
     @http.body(peticion)
     fn prevention(peticion: PreventionPeticion) -> http.Response
+
+    // Alta de sondas: propuesta al gate vía el registro de inventario
+    // (register_probe). La ejecución es un paso humano aparte (Contain CLI
+    // o Aprobaciones → Ejecutar); la clave que devuelve el manager nunca
+    // se registra.
+    @http.post(path: "/api/registros", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn registro(peticion: RegistroPeticion) -> http.Response
 
     // Interfaz estática (assets con lista blanca: denegar por defecto).
     @http.get(path: "/", kind: .Reply, public: true)
@@ -1170,6 +1198,88 @@ pub layer WebFiles(
             descartadas: outcome.rejected,
             honeypots: honeypots,
             sondas: sondas,
+        })
+    }
+
+    fn registro(peticion: RegistroPeticion) -> http.Response {
+        let graph = graph_for(db)
+        // El caso debe existir (la propuesta se cuelga de él).
+        let caso_existe = try {
+            graph.get_case(peticion.caso)?.is_some()
+        } catch {
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(500, "error-interno", "no se pudo leer el grafo"),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(500, "error-interno", "no se pudo leer el grafo"),
+            std.sys.IoError { .. } =>
+                return json_error(500, "error-interno", "no se pudo leer el grafo"),
+        }
+        if !caso_existe {
+            return json_error(404, "caso-no-encontrado", "el caso no existe")
+        }
+        if peticion.name.len() == 0 {
+            return json_error(400, "nombre-vacio", "la sonda necesita un nombre (agente Wazuh)")
+        }
+        // Puerta con política default: proponer es nivel 1. La propuesta
+        // queda pendiente de aprobación humana (bandeja); la ejecución es un
+        // paso humano aparte.
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: audit_for(db, audit_key),
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        // params: exactamente lo que la escritura consume (name + ip).
+        let params = std.json.encode(mamori.adapters.wazuh.ProbeParams {
+            name: peticion.name.clone(),
+            ip: peticion.ip.clone(),
+        })
+        let node = try {
+            gate.propose(
+                mamori.core.ProposalSpec {
+                    case_id: peticion.caso.clone(),
+                    action_type: "register_probe",
+                    target_type: "probe",
+                    target_id: peticion.name.clone(),
+                },
+                Option.Some(params),
+                Option.None,
+                "prevention",
+            )?
+        } catch {
+            mamori.core.ApprovalError.BadConfig { detail: d } => {
+                return json_error(400, "propuesta-invalida", d)
+            },
+            // Brazos inalcanzables en propose (no cambian estado), pero el
+            // tipo exige exhaustividad.
+            mamori.core.ApprovalError.ProposalMissing { id: pid } => {
+                return json_error(404, "accion-no-encontrada", "la acción ${pid} no existe en el grafo")
+            },
+            mamori.core.ApprovalError.InvalidStatus { detail: d } => {
+                return json_error(409, "estado-invalido", d)
+            },
+            mamori.core.PermissionError.Denied { detail: d } => {
+                return json_error(403, "denegado", d)
+            },
+            mamori.core.PermissionError.ForbiddenApprover { .. } => {
+                // propose no lleva identidad; brazo inalcanzable por exhaustividad.
+                return json_error(403, "aprobador-prohibido", "la propuesta no lleva identidad")
+            },
+            std.sys.IoError { .. } =>
+                return json_error(500, "error-interno", "no se pudo registrar la propuesta"),
+            std.os.Errno { .. } =>
+                return json_error(500, "error-interno", "no se pudo registrar la propuesta"),
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(500, "error-interno", "no se pudo registrar la propuesta"),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(500, "error-interno", "no se pudo registrar la propuesta"),
+        }
+        json_ok(RegistroView {
+            id: node.id,
+            status: "proposed",
+            action_type: "register_probe",
+            target: peticion.name.clone(),
+            mensaje:
+                "Propuesta pendiente de aprobación humana (bandeja de Aprobaciones). La ejecución es un paso humano aparte (Contain CLI o Ejecutar): el alta hace POST /agents en el manager y la clave devuelta nunca se registra.",
         })
     }
 

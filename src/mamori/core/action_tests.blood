@@ -59,3 +59,47 @@ test "action: yara_scan está en el registro y es reversible (involución mutua)
     }
     assert found
 }
+
+test "action: el registro de inventario deniega por defecto" {
+    assert is_known_registration("register_probe")
+    assert is_known_registration("unregister_probe")
+    // Fuera del registro de inventario: ni contención ni inventado.
+    assert !is_known_registration("isolate_host")
+    assert !is_known_registration("delete_everything")
+    assert !is_known_registration("")
+    let spec = get_registration_spec("delete_everything")
+    assert spec.is_none()
+}
+
+test "action: simetría mutua reversible en el registro de inventario" {
+    // registrar ↔ desregistrar: la inversa existe y apunta de vuelta.
+    assert is_registration_reversible("register_probe")
+    assert is_registration_reversible("unregister_probe")
+    // La contención no es reversible por el registro de inventario.
+    assert !is_registration_reversible("isolate_host")
+    assert !is_registration_reversible("delete_everything")
+    let specs = all_registration_specs()
+    assert specs.len() == 2u64
+}
+
+test "action: get_gate_spec unifica las dos tablas sin mezclarlas" {
+    // Contención: resuelve desde el registro de contención.
+    match get_gate_spec("isolate_host") {
+        .Some(s) => {
+            assert s.inverse_type == "unisolate_host"
+            assert s.target_type == "host"
+        },
+        .None => assert false,
+    }
+    // Inventario: resuelve desde el registro de inventario.
+    match get_gate_spec("register_probe") {
+        .Some(s) => {
+            assert s.inverse_type == "unregister_probe"
+            assert s.target_type == "probe"
+        },
+        .None => assert false,
+    }
+    // Fuera de ambas tablas: None (denegar por defecto).
+    assert get_gate_spec("delete_everything").is_none()
+    assert get_gate_spec("").is_none()
+}

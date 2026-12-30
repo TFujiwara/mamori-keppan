@@ -668,3 +668,77 @@ test "web: fallo de registro en el SIEM es advertencia (la ejecución no cambia)
         assert ex.advertencias[0].contains("SIEM")
     }
 }
+
+// ---------------------------------------------------------------------------
+// alta de sondas: propuesta al gate vía el registro de inventario
+// (register_probe). La ejecución es un paso humano aparte; aquí solo se
+// propone (denegar por defecto: sin caso o sin nombre no hay propuesta).
+// ---------------------------------------------------------------------------
+
+test "web: /api/registros propone el alta de una sonda al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Mock,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        // El caso existe y recibe la propuesta.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "web.db",
+            edges_path: "web.db.edges.jsonl",
+        }
+        graph.create_case("MAM-0137", "persistencia en host-01", Vec.new<str>())?
+        let srv: http.TestServer = http.TestServer.new()?
+        // --- camino feliz: propuesta pendiente (register_probe, probe/sonda)
+        let r = srv.post_json(
+            "/api/registros",
+            mamori.web.RegistroPeticion {
+                caso: "MAM-0137",
+                name: "sonda-admin-01",
+                ip: Option.Some("10.0.0.99"),
+            },
+        )
+        assert r.status == 200u16
+        let resp: mamori.web.RegistroView = r.json()?
+        assert resp.status == "proposed"
+        assert resp.action_type == "register_probe"
+        assert resp.target == "sonda-admin-01"
+        // La propuesta quedó colgada del caso (nivel 2: espera aprobación).
+        let acciones = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert acciones.len() == 1u64
+
+        // --- caso inexistente: 404 con forma estable {error, detalle}
+        let r404 = srv.post_json(
+            "/api/registros",
+            mamori.web.RegistroPeticion {
+                caso: "NOPE",
+                name: "sonda-admin-01",
+                ip: Option.None,
+            },
+        )
+        assert r404.status == 404u16
+        let e404: mamori.web.ErrorView = r404.json()?
+        assert e404.error == "caso-no-encontrado"
+
+        // --- nombre vacío: 400 (denegar por defecto, sin propuesta)
+        let r400 = srv.post_json(
+            "/api/registros",
+            mamori.web.RegistroPeticion {
+                caso: "MAM-0137",
+                name: "",
+                ip: Option.None,
+            },
+        )
+        assert r400.status == 400u16
+        let e400: mamori.web.ErrorView = r400.json()?
+        assert e400.error == "nombre-vacio"
+    }
+}

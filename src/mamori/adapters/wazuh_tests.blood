@@ -385,3 +385,233 @@ test "wazuh: get_agents con JSON ilegible o sin data es BadResponse (denegar por
         assert outcome == "bad"
     }
 }
+
+// ---------------------------------------------------------------------------
+// Escrituras de inventario (capa WazuhInventory): alta/baja de sondas
+// ---------------------------------------------------------------------------
+
+test "wazuh: register_probe crea la sonda y la clave del manager nunca sale" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"TOKEN123\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"id\": \"007\", \"key\": \"SECRETA-NO-LOGUEAR\"}}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhInventory(cfg_test()),
+    } {
+        let params = std.json.encode(ProbeParams {
+            name: "sonda-01",
+            ip: Option.Some("10.0.0.99"),
+        })
+        let out = mamori.core.ActionAdapter.execute("register_probe", "sonda-01", params)?
+        let result = match try std.json.decode<ProbeResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ProbeResult { id: "", outcome: "" },
+        }
+        assert result.id == "007"
+        assert result.outcome == "registered"
+        // La clave que el manager devolvió es un secreto: no aparece en el
+        // resultado (solo id + outcome), ni en ningún log.
+        assert !out.contains("SECRETA-NO-LOGUEAR")
+        assert !out.contains("key")
+        // El cuerpo enviado lleva name + ip explícita.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].clone().url == "https://wazuh.local:55000/security/user/auth"
+        assert reqs[1].clone().url == "https://wazuh.local:55000/agents"
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ProbeWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ProbeWire { name: "", ip: "" },
+        }
+        assert sent.name == "sonda-01"
+        assert sent.ip == "10.0.0.99"
+        // Bearer en la escritura (token del authenticate).
+        let auth = match http.ClientHeaders.get(reqs[1].clone().headers, "Authorization") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert auth == "Bearer TOKEN123"
+    }
+}
+
+test "wazuh: register_probe sin ip envía \"any\" explícito (default de Wazuh)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"id\": \"008\"}}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhInventory(cfg_test()),
+    } {
+        let params = std.json.encode(ProbeParams {
+            name: "sonda-02",
+            ip: Option.None,
+        })
+        let out = mamori.core.ActionAdapter.execute("register_probe", "sonda-02", params)?
+        let result = match try std.json.decode<ProbeResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ProbeResult { id: "", outcome: "" },
+        }
+        assert result.id == "008"
+        assert result.outcome == "registered"
+        let reqs = http.ClientStubCtrl.requests()
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ProbeWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ProbeWire { name: "", ip: "" },
+        }
+        assert sent.ip == "any"
+    }
+}
+
+test "wazuh: unregister_probe resuelve el id por nombre y hace DELETE" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents/name/sonda-01" },
+                    200,
+                    "{\"data\": {\"id\": \"007\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Delete,
+                    http.StubMatch.Exact { path: "/agents/007" },
+                    200,
+                    "{}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhInventory(cfg_test()),
+    } {
+        let params = std.json.encode(ProbeParams {
+            name: "sonda-01",
+            ip: Option.None,
+        })
+        let out = mamori.core.ActionAdapter.execute("unregister_probe", "sonda-01", params)?
+        let result = match try std.json.decode<ProbeResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ProbeResult { id: "", outcome: "" },
+        }
+        assert result.id == "007"
+        assert result.outcome == "removed"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[2].clone().url == "https://wazuh.local:55000/agents/007"
+    }
+}
+
+test "wazuh: la simetría mutua del registro se cumple en la capa (reverse)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                // reverse de unregister_probe = registrar de nuevo.
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"id\": \"009\"}}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhInventory(cfg_test()),
+    } {
+        let params = std.json.encode(ProbeParams {
+            name: "sonda-03",
+            ip: Option.Some("10.0.0.77"),
+        })
+        let out = mamori.core.ActionAdapter.reverse("unregister_probe", "sonda-03", params)?
+        let result = match try std.json.decode<ProbeResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ProbeResult { id: "", outcome: "" },
+        }
+        assert result.id == "009"
+        assert result.outcome == "registered"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].clone().url == "https://wazuh.local:55000/agents"
+    }
+}
+
+test "wazuh: la capa de inventario no conoce contención (NoAdapter)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhInventory(cfg_test()),
+    } {
+        let outcome = try {
+            mamori.core.ActionAdapter.execute("isolate_host", "host-01", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.NoAdapter { action_type: t } => t,
+            mamori.core.AdapterError.Failed { .. } => "failed",
+        }
+        // Denegar por defecto: el tipo de contención no existe en el
+        // registro de inventario de esta capa.
+        assert outcome == "isolate_host"
+    }
+}
+
+test "wazuh: sin host configurado la capa deniega la escritura (Failed)" {
+    let cfg = WazuhConfig {
+        host: "",
+        ..WazuhConfig { host: "" }
+    }
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhInventory(cfg),
+    } {
+        let params = std.json.encode(ProbeParams {
+            name: "sonda-04",
+            ip: Option.None,
+        })
+        let outcome = try {
+            mamori.core.ActionAdapter.execute("register_probe", "sonda-04", params)?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("MAMORI_WAZUH_HOST")
+    }
+}

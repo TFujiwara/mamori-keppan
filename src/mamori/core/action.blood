@@ -130,3 +130,109 @@ pub fn all_action_specs() -> Vec<ActionSpec> {
     }
     specs
 }
+// ---------------------------------------------------------------------------
+// Registro explícito de escrituras de inventario Wazuh (segundo registro)
+// ---------------------------------------------------------------------------
+
+/// Spec de una escritura de inventario Wazuh. Registro SEPARADO del de
+/// contención (que sigue cerrado en ocho tipos): toda escritura fuera de
+/// ambas tablas se deniega. Misma disciplina: simetría mutua (la inversa
+/// debe existir y apuntar de vuelta).
+pub struct RegistrationSpec {
+    pub action_type: str
+    pub inverse_type: str
+    /// probe (único tipo de objetivo de este registro)
+    pub target_type: str
+    pub description: str = ""
+}
+
+/// Devuelve la spec de `action_type`, o None si no existe (denegar por
+/// defecto: el registro explícito es la única fuente de verdad).
+pub fn get_registration_spec(action_type: str) -> Option<RegistrationSpec> {
+    if action_type == "register_probe" {
+        Option.Some(RegistrationSpec {
+            action_type: "register_probe",
+            inverse_type: "unregister_probe",
+            target_type: "probe",
+            description: "Registrar una sonda/decoy en el inventario del manager Wazuh (POST /agents; la clave devuelta por el manager nunca se registra)",
+        })
+    } else if action_type == "unregister_probe" {
+        Option.Some(RegistrationSpec {
+            action_type: "unregister_probe",
+            inverse_type: "register_probe",
+            target_type: "probe",
+            description: "Retirar una sonda del inventario del manager Wazuh (DELETE /agents, resuelto por nombre)",
+        })
+    } else {
+        Option.None
+    }
+}
+
+/// ¿Existe `action_type` en el registro de inventario?
+pub fn is_known_registration(action_type: str) -> bool {
+    get_registration_spec(action_type).is_some()
+}
+
+/// Simetría mutua en el registro de inventario (misma disciplina que la
+/// contención: la inversa existe y apunta de vuelta).
+pub fn is_registration_reversible(action_type: str) -> bool {
+    let spec = match get_registration_spec(action_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let inverse = match get_registration_spec(spec.inverse_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    inverse.inverse_type == action_type
+}
+
+/// El registro de inventario completo, en orden de declaración.
+pub fn all_registration_specs() -> Vec<RegistrationSpec> {
+    let types = Vec.new<str>()
+    types.push("register_probe")
+    types.push("unregister_probe")
+    let specs = Vec.new<RegistrationSpec>()
+    for t in types {
+        let .Some(s) = get_registration_spec(t) else { continue }
+        specs.push(s)
+    }
+    specs
+}
+
+// ---------------------------------------------------------------------------
+// Spec unificada para la puerta de aprobación
+// ---------------------------------------------------------------------------
+
+/// Spec unificada que consume la puerta: el registro de contención (ocho
+/// tipos) o el registro de inventario Wazuh (escrituras de sondas). None =
+/// tipo fuera de ambas tablas (denegar por defecto).
+pub struct GateSpec {
+    pub action_type: str
+    pub inverse_type: str
+    pub target_type: str
+    pub description: str
+}
+
+/// Busca `action_type` en el registro de contención y, si no está, en el de
+/// inventario. Las tablas siguen siendo independientes: esto solo unifica
+/// la lectura para la puerta (propose/revert).
+pub fn get_gate_spec(action_type: str) -> Option<GateSpec> {
+    match get_action_spec(action_type) {
+        .Some(s) => Option.Some(GateSpec {
+            action_type: s.action_type,
+            inverse_type: s.inverse_type,
+            target_type: s.target_type,
+            description: s.description,
+        }),
+        .None => match get_registration_spec(action_type) {
+            .Some(r) => Option.Some(GateSpec {
+                action_type: r.action_type,
+                inverse_type: r.inverse_type,
+                target_type: r.target_type,
+                description: r.description,
+            }),
+            .None => Option.None,
+        },
+    }
+}

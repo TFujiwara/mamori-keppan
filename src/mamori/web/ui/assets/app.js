@@ -1116,6 +1116,23 @@ function prevResultHtml(d) {
         ),
     ),
   );
+  // --- Alta de sonda (propuesta al gate; la ejecución es paso humano aparte)
+  out.push(
+    prevSeccion("Alta de sonda en Wazuh (propuesta al gate)", `
+    <div class="field">
+      <label for="reg-name">Nombre de la sonda (agente Wazuh)</label>
+      <input class="input" id="reg-name" type="text" placeholder="p. ej. sonda-admin-01" autocomplete="off">
+    </div>
+    <div class="field" style="margin-top:10px">
+      <label for="reg-ip">IP (opcional; sin ella Wazuh usa "any")</label>
+      <input class="input" id="reg-ip" type="text" placeholder="p. ej. 10.0.0.99" autocomplete="off">
+    </div>
+    <div id="reg-out" style="margin-top:10px"></div>
+    <div style="display:flex;gap:10px;margin-top:12px">
+      <button class="btn btn-warn" id="btn-registro" data-caso="${esc(d.caso)}">Proponer alta de sonda</button>
+    </div>
+    <div class="notice" style="margin-top:12px">La propuesta espera tu aprobación en Aprobaciones; la ejecución (Contain CLI o Ejecutar) hace POST /agents en el manager. La clave devuelta nunca se registra.</div>`),
+  );
   // --- Hechos que vio el modelo (transparencia: telemetría es dato, no orden)
   out.push(
     prevSeccion(
@@ -1131,6 +1148,43 @@ function prevResultHtml(d) {
   );
   return out.join("");
 }
+
+// Alta de sonda: la propuesta pasa por la puerta vía el registro de
+// inventario (register_probe). La ejecución es un paso humano aparte
+// (Contain CLI o Aprobaciones → Ejecutar).
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("#btn-registro");
+  if (!btn) return;
+  const caso = btn.dataset.caso;
+  const nameInput = $("#reg-name");
+  const ipInput = $("#reg-ip");
+  const name = nameInput ? nameInput.value.trim() : "";
+  const ip = ipInput ? ipInput.value.trim() : "";
+  const out = $("#reg-out");
+  if (!name) {
+    out.innerHTML = notice("La sonda necesita un nombre (agente Wazuh).", "warn");
+    return;
+  }
+  btn.disabled = true;
+  const r = await postJson("/api/registros", {
+    caso: caso,
+    name: name,
+    ip: ip || null,
+  });
+  btn.disabled = false;
+  if (!r.ok) {
+    out.innerHTML = errBox(r.error);
+    return;
+  }
+  const d = r.data;
+  out.innerHTML = notice(
+    `Propuesta ${d.id} · ${d.action_type} sobre probe/${d.target} · ${d.mensaje}`,
+    "ok",
+  );
+  // Solo refresca el badge de pendientes: re-renderizar el panel borraría
+  // el formulario con lo que el operador escribió.
+  await refreshEstado();
+});
 
 PANTALLAS.prevencion = async function (view) {
   view.innerHTML = `

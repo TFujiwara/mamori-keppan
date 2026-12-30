@@ -10,7 +10,7 @@ priv fn test_gate(level2: bool) -> ApprovalGate
     needs { std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, StoreError }
 {
-    let policy = PolicyEngine {}
+    let policy = mamori.core.PolicyEngine.new()
     if level2 {
         policy.level = PermissionLevel.ActApproved
     }
@@ -157,7 +157,7 @@ test "approval: alcance explícito obligatorio para nivel 2" {
         })?
         gate.approve(node.id, "ana")?
         // Puerta sin alcance explícito: denegar por defecto.
-        let policy = PolicyEngine {}
+        let policy = mamori.core.PolicyEngine.new()
         policy.level = PermissionLevel.ActApproved
         let gate2 = ApprovalGate {
             graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },

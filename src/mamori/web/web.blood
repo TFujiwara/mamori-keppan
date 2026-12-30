@@ -1,0 +1,1898 @@
+/// Capa web de Mamori (v1.0): API JSON viva sobre el núcleo Blood + servir
+/// la interfaz estática desde `ui/`.
+///
+/// La API es de SOLO LECTURA sobre el grafo/auditoría, salvo las decisiones
+/// humanas de aprobación (aprobar/denegar), que pasan por la misma puerta
+/// firmada que la CLI (`ApprovalGate`): identidad humana obligatoria, denegar
+/// por defecto, decisión en el log firmado. La ejecución de acciones sigue
+/// siendo de Contain (CLI): la web decide, Contain ejecuta con alcance y
+/// límite de ritmo.
+///
+/// Todo dato del grafo es texto de origen externo (telemetría): se sirve tal
+/// cual, marcado como dato; la interfaz lo renderiza inerte (escapado).
+namespace mamori.web
+
+// ---------------------------------------------------------------------------
+// View models (serialización JSON de la API)
+// ---------------------------------------------------------------------------
+
+/// Error de la API con forma estable (la interfaz pinta estados de error).
+@derive(std.Json)
+pub struct ErrorView {
+    pub error: str
+    pub detalle: str
+}
+
+/// Estado de la cadena de auditoría.
+@derive(std.Json)
+pub struct CadenaView {
+    pub intacta: bool
+    pub entradas: u64
+    pub ultimo_sello: Option<str>
+    pub firmada: bool
+}
+
+/// Actividad de un producto en el registro servido.
+@derive(std.Json)
+pub struct AgenteView {
+    pub producto: str
+    pub perfil: str
+    pub nivel: u64
+    pub nivel_nombre: str
+    pub actividad: u64
+    pub resumen: str
+}
+
+/// Estado general de la bandeja.
+@derive(std.Json)
+pub struct EstadoView {
+    pub casos_activos: u64
+    pub esperando_aprobacion: u64
+    pub reglas_borrador: u64
+    pub cadena: CadenaView
+    pub agentes: Vec<AgenteView>
+    pub sincronizado: str
+    /// Marca de tiempo (RFC3339) de los nodos de detección/hallazgo: la
+    /// interfaz agrupa por hora; el servidor no inventa ventanas.
+    pub detecciones: Vec<str>
+}
+
+/// Fila de la bandeja de casos.
+@derive(std.Json)
+pub struct CaseRow {
+    pub case_id: str
+    pub objetivo: str
+    /// Gravedad cuando la telemetría la trae (v1.0: aún no, «Sin
+    /// clasificar» en la interfaz).
+    pub gravedad: Option<str>
+    pub host: Option<str>
+    pub agente: str
+    pub estado: str
+    /// Tono para la interfaz: warn (ámbar) / blue / muted (gris) / ok.
+    pub estado_tono: str
+    pub creado: str
+    pub nodos: u64
+}
+
+/// Nodo del grafo servido a la interfaz (dato íntegro: la UI lo renderiza
+/// como texto inerte).
+@derive(std.Json)
+pub struct NodoView {
+    pub id: str
+    pub tipo: str
+    pub agente: str
+    pub herramienta: Option<str>
+    pub dato: str
+    pub creado: str
+    pub consulta: Option<str>
+    pub modelo: Option<str>
+}
+
+/// Arista servida.
+@derive(std.Json)
+pub struct AristaView {
+    pub source_id: str
+    pub target_id: str
+    pub relation: str
+    pub agente: str
+}
+
+/// Fila de la línea de tiempo del caso.
+@derive(std.Json)
+pub struct TimelineRow {
+    pub hora: str
+    pub tipo: str
+    pub hecho: str
+    pub evidencia: Option<str>
+}
+
+/// Propuesta de acción (nivel 2) tal como la ve la puerta.
+@derive(std.Json)
+pub struct AprobacionView {
+    pub id: str
+    pub case_id: str
+    pub caso_existe: bool
+    pub action_type: str
+    pub descripcion: str
+    pub target_type: str
+    pub target_id: str
+    pub nivel: u64
+    pub reversible: bool
+    pub inverse_type: str
+    /// Estado vivo según el log firmado: proposed/approved/denied/executed.
+    pub status: str
+    pub proposed_at: str
+    pub evidence: Vec<str>
+    pub params: str
+}
+
+/// Detalle de un caso: grafo, línea de tiempo y propuesta viva.
+@derive(std.Json)
+pub struct CasoView {
+    pub case_id: str
+    pub objetivo: str
+    pub scope: Vec<str>
+    pub estado: str
+    pub attack_version: str
+    pub atlas_version: str
+    pub nodos: Vec<NodoView>
+    pub aristas: Vec<AristaView>
+    pub timeline: Vec<TimelineRow>
+    pub propuesta: Option<AprobacionView>
+}
+
+/// Entrada de auditoría presentada (equivalencias al leer; lo firmado no se
+/// reescribe).
+@derive(std.Json)
+pub struct AuditRowView {
+    pub seq: u64
+    pub timestamp: str
+    pub actor: str
+    pub accion: str
+    pub objetivo: Option<str>
+    pub hash: str
+    pub resultado: str
+    pub resultado_tono: str
+}
+
+@derive(std.Json)
+pub struct AuditView {
+    pub entradas: Vec<AuditRowView>
+    pub total: u64
+    pub cadena: CadenaView
+}
+
+/// Cuerpo de las decisiones humanas (identidad de quien decide).
+@derive(std.Json)
+pub struct PeticionDecision {
+    pub approver: str
+}
+
+/// Respuesta de una decisión registrada.
+@derive(std.Json)
+pub struct DecisionView {
+    pub ok: bool
+    pub id: str
+    pub status: str
+    pub approver: Option<str>
+    pub mensaje: str
+}
+
+/// Borrador de regla en la bandeja (Sigma o YARA).
+@derive(std.Json)
+pub struct ReglaBorradorView {
+    pub id: str
+    pub caso: Option<str>
+    /// "Sigma" | "YARA" | "Sin clasificar".
+    pub tipo: str
+    pub titulo: str
+    /// El borrador sale `status: test`: nada se despliega solo.
+    pub status: str
+    pub creado: str
+}
+
+/// Fila de técnicas ejecutadas en el laboratorio.
+@derive(std.Json)
+pub struct CoberturaFila {
+    pub technique_id: str
+    pub nombre: str
+    pub tactica: str
+    pub resultado: str
+    pub resultado_tono: str
+    pub regla: Option<ReglaBorradorView>
+}
+
+/// Cobertura purple: técnicas ejecutadas, detectadas y borradores.
+@derive(std.Json)
+pub struct CoberturaView {
+    pub ejecutadas: u64
+    pub detectadas: u64
+    pub sin_deteccion: u64
+    pub laboratorio: str
+    pub filas: Vec<CoberturaFila>
+    pub borradores: Vec<ReglaBorradorView>
+}
+
+/// Celda pintada de la matriz (verde: regla; ámbar: ejecutada sin regla).
+@derive(std.Json)
+pub struct CeldaMatriz {
+    pub technique_id: str
+    pub nombre: str
+    /// "detectada" (verde) | "sin_deteccion" (ámbar).
+    pub estado: str
+}
+
+@derive(std.Json)
+pub struct TacticaMatriz {
+    pub nombre: str
+    pub celdas: Vec<CeldaMatriz>
+}
+
+/// Fila de la tabla ATLAS (amenazas contra los propios agentes).
+@derive(std.Json)
+pub struct AtlasFila {
+    pub id: str
+    pub tecnica: str
+    pub como_afecta: str
+    pub defensa: str
+    pub prueba: str
+    pub estado: str
+    pub estado_tono: str
+}
+
+@derive(std.Json)
+pub struct MatrizView {
+    pub attack_version: str
+    pub atlas_version: str
+    /// False sin corpus aprovisionado: las celdas no se pintan (nunca se
+    /// dice «cubierto» sin verificación contra el corpus fijado).
+    pub corpus_disponible: bool
+    pub tacticas: Vec<TacticaMatriz>
+    pub atlas: Vec<AtlasFila>
+}
+
+@derive(std.Json)
+pub struct AdaptadorView {
+    pub nombre: str
+    pub version: Option<str>
+    pub estado: str
+    pub estado_tono: str
+    pub descripcion: str
+    pub modo: str
+}
+
+@derive(std.Json)
+pub struct AgenteIntegracionView {
+    pub nombre: str
+    pub perfil: str
+    pub nivel: u64
+    pub modelo: str
+    pub herramientas: str
+    pub nota: str
+}
+
+@derive(std.Json)
+pub struct IntegracionesView {
+    pub adaptadores: Vec<AdaptadorView>
+    pub agentes: Vec<AgenteIntegracionView>
+}
+
+@derive(std.Json)
+pub struct NivelPoliticaView {
+    pub nivel: u64
+    pub nombre: str
+    pub estado: str
+    pub estado_tono: str
+    pub descripcion: str
+}
+
+@derive(std.Json)
+pub struct AccionPoliticaView {
+    pub accion: str
+    pub nivel: str
+    pub aprobacion: str
+    pub aprobacion_tono: str
+    pub reversible: str
+}
+
+@derive(std.Json)
+pub struct LimiteView {
+    pub nombre: str
+    pub val: str
+}
+
+@derive(std.Json)
+pub struct PoliticaView {
+    pub niveles: Vec<NivelPoliticaView>
+    pub acciones: Vec<AccionPoliticaView>
+    pub limites: Vec<LimiteView>
+    pub reglas_fijas: Vec<str>
+    /// Alcance vivo: recursos de los casos abiertos (denegar por defecto
+    /// fuera de él).
+    pub alcance: Vec<str>
+}
+
+/// Informe del caso (markdown generado desde el grafo).
+@derive(std.Json)
+pub struct InformeView {
+    pub case_id: str
+    pub markdown: str
+    pub attack_version: str
+    pub atlas_version: str
+    pub cadena_hasta: Option<u64>
+    pub corpus_disponible: bool
+}
+
+// ---------------------------------------------------------------------------
+// Servicio HTTP (rutas; todas responden `http.Response` directamente)
+// ---------------------------------------------------------------------------
+
+@derive(http.Api)
+pub service MamoriWebApi {
+    @http.get(path: "/api/estado", kind: .Reply, public: true)
+    fn estado() -> http.Response
+
+    @http.get(path: "/api/casos", kind: .Reply, public: true)
+    fn casos() -> http.Response
+
+    @http.get(path: "/api/casos/{id}", kind: .Reply, public: true)
+    fn caso(id: str) -> http.Response
+
+    @http.get(path: "/api/aprobaciones", kind: .Reply, public: true)
+    fn aprobaciones() -> http.Response
+
+    @http.post(path: "/api/aprobaciones/{id}/aprobar", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn aprobar(id: str, peticion: PeticionDecision) -> http.Response
+
+    @http.post(path: "/api/aprobaciones/{id}/denegar", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn denegar(id: str, peticion: PeticionDecision) -> http.Response
+
+    @http.get(path: "/api/auditoria", kind: .Reply, public: true)
+    fn auditoria() -> http.Response
+
+    @http.post(path: "/api/auditoria/verificar", kind: .Reply, public: true)
+    fn verificar() -> http.Response
+
+    @http.get(path: "/api/cobertura", kind: .Reply, public: true)
+    fn cobertura() -> http.Response
+
+    @http.get(path: "/api/matriz", kind: .Reply, public: true)
+    fn matriz() -> http.Response
+
+    @http.get(path: "/api/integraciones", kind: .Reply, public: true)
+    fn integraciones() -> http.Response
+
+    @http.get(path: "/api/politica", kind: .Reply, public: true)
+    fn politica() -> http.Response
+
+    @http.get(path: "/api/informe/{id}", kind: .Reply, public: true)
+    fn informe(id: str) -> http.Response
+
+    @http.get(path: "/api/informe/{id}/markdown", kind: .Reply, public: true)
+    fn informe_markdown(id: str) -> http.Response
+
+    // Interfaz estática (assets con lista blanca: denegar por defecto).
+    @http.get(path: "/", kind: .Reply, public: true)
+    fn index() -> http.Response
+
+    @http.get(path: "/assets/{file}", kind: .Reply, public: true)
+    fn asset(file: str) -> http.Response
+
+    @http.get(path: "/logos/{name}", kind: .Reply, public: true)
+    fn logo(name: str) -> http.Response
+
+    @http.get(path: "/favicon.svg", kind: .Reply, public: true)
+    fn favicon() -> http.Response
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de acceso a datos (misma convención de paths que la CLI)
+// ---------------------------------------------------------------------------
+
+priv fn edges_suffix(db: str) -> str {
+    let p: str = db.clone()
+    p.push(".edges.jsonl")
+    p
+}
+
+priv fn graph_for(db: str) -> mamori.core.CaseGraph {
+    mamori.core.CaseGraph { nodes_path: db.clone(), edges_path: edges_suffix(db) }
+}
+
+priv fn audit_for(db: str, key: Option<Vec<u8>>) -> mamori.core.AuditLog {
+    let p: str = db.clone()
+    p.push(".audit.jsonl")
+    mamori.core.AuditLog { path: p, signing_key: key.clone() }
+}
+
+priv fn gate_for(db: str, key: Option<Vec<u8>>) -> mamori.core.ApprovalGate {
+    mamori.core.ApprovalGate {
+        graph: graph_for(db),
+        audit: audit_for(db, key),
+        policy: mamori.core.PolicyEngine.new(),
+    }
+}
+
+/// JSON 200 con una vista.
+priv fn json_ok<T: std.Json>(value: T) -> http.Response {
+    http.Response.json(200u16, value)
+}
+
+/// JSON de error con forma estable (la interfaz pinta estados de error).
+priv fn json_error(status: u16, error: str, detalle: str) -> http.Response {
+    http.Response.json(status, ErrorView { error: error.clone(), detalle: detalle.clone() })
+}
+
+/// Aristas del grafo (denegar por defecto ante una línea ilegible).
+priv fn edges_of(path: str) -> Vec<mamori.core.CaseEdge>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    if !(std.sys.Fs.exists(path)?) {
+        return Vec.new<mamori.core.CaseEdge>()
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } =>
+            fail mamori.core.StoreError.CorruptLine {
+                detail: "el archivo de aristas no es UTF-8 legible",
+            },
+        _ => ?,
+    }
+    let out: Vec<mamori.core.CaseEdge> = Vec.new<mamori.core.CaseEdge>()
+    for line in text.lines() {
+        if line.trim() == "" {
+            continue
+        }
+        let decoded = try std.json.decode<mamori.core.CaseEdge>(line)
+        let e = match decoded {
+            .Ok(e) => e,
+            .Err(_) => fail mamori.core.StoreError.CorruptLine { detail: "arista del grafo ilegible" },
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// Decodifica datos JSON de nodo (denegar por defecto: ilegible es
+/// CorruptLine, nunca datos vacíos interpretados).
+priv fn decode_node_data<T: std.Json>(data: str) -> Option<T> {
+    let decoded = try std.json.decode<T>(data)
+    match decoded {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Estado vivo de una propuesta según el log firmado (la puerta ya lo hace
+/// así: el nodo guarda el dato original, la decisión vive en el log).
+priv fn live_status(gate: mamori.core.ApprovalGate, proposal_id: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    gate.get_status(proposal_id)?
+}
+
+/// Vista de una propuesta desde su nodo del grafo (None si el dato es
+/// ilegible: denegar por defecto, nunca inventar una propuesta).
+priv fn aprobacion_view(
+    gate: mamori.core.ApprovalGate,
+    node: mamori.core.CaseNode,
+) -> Option<AprobacionView>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let data = match decode_node_data<mamori.core.ProposalData>(node.data) {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    let status = live_status(gate, node.id)?
+    let spec = mamori.core.get_action_spec(data.action_type)
+    let descripcion = match spec {
+        .Some(s) => {
+            if s.description.len() > 0 { s.description } else { s.action_type }
+        },
+        .None => data.action_type,
+    }
+    let caso_existe = gate.graph.get_case(data.case_id)?.is_some()
+    Option.Some(AprobacionView {
+        id: node.id.clone(),
+        case_id: data.case_id.clone(),
+        caso_existe: caso_existe,
+        action_type: data.action_type.clone(),
+        descripcion: descripcion,
+        target_type: data.target_type.clone(),
+        target_id: data.target_id.clone(),
+        nivel: data.level,
+        reversible: data.reversible,
+        inverse_type: data.inverse_type.clone(),
+        status: status,
+        proposed_at: data.proposed_at.clone(),
+        evidence: data.evidence_node_ids.clone(),
+        params: data.params.clone(),
+    })
+}
+
+/// Producto de la interfaz para una entrada de auditoría (agente explícito
+/// o equivalencia al leer; lo firmado no se reescribe).
+priv fn entry_product(e: mamori.core.AuditEntry) -> Option<str> {
+    match e.agent.clone() {
+        .Some(a) => {
+            if a == "watch" || a == "hunt" || a == "harden" || a == "contain" {
+                Option.Some(a)
+            } else {
+                Option.None
+            }
+        },
+        .None => {
+            let equiv = mamori.core.audit_actor_equivalent(e.actor, e.action, e.detail)
+            if equiv == "watch" || equiv == "hunt" || equiv == "harden" || equiv == "contain" {
+                Option.Some(equiv)
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+/// Nombre presentable de una entrada de auditoría (producto · perfil,
+/// humano, política o sistema).
+priv fn audit_actor_display(e: mamori.core.AuditEntry) -> str {
+    match e.agent.clone() {
+        .Some(a) => {
+            let perfil = match e.profile.clone() {
+                .Some(p) => perfil_es(p),
+                .None => "",
+            }
+            if perfil.len() == 0 { a } else { "${a} · ${perfil}" }
+        },
+        .None => {
+            if e.actor == "human" {
+                match e.approver.clone() {
+                    .Some(who) => "Humano · ${who}",
+                    .None => "Humano",
+                }
+            } else if e.actor == "gate" || e.actor == "approval_gate" {
+                "Política"
+            } else if e.actor == "orchestrator" || e.actor == "system" {
+                "Sistema"
+            } else {
+                e.actor.clone()
+            }
+        },
+    }
+}
+
+/// Nombre en español de un perfil histórico.
+priv fn perfil_es(perfil: str) -> str {
+    if perfil == "reader" { "lector" } else {
+    if perfil == "engineer" { "ingeniero" } else {
+    if perfil == "responder" { "responsable" } else { perfil.clone() } } }
+}
+
+/// Resultado presentable de una entrada (con tono para la interfaz).
+priv fn audit_result(e: mamori.core.AuditEntry) -> (str, str) {
+    let decision = e.decision.clone() ?? ""
+    if e.action == "propose_action" { ("Propuesta", "muted") } else {
+    if e.action == "approve_action" && decision == "approved" { ("Aprobada", "ok") } else {
+    if e.action == "deny_action" && decision == "denied" { ("Denegada", "alert") } else {
+    if e.action == "execute_action" && decision == "executed" { ("Ejecutada", "ok") } else {
+    if e.action == "draft_rule" { ("Borrador", "muted") } else {
+    if e.action == "hunt_query" { ("Consulta de solo lectura", "muted") } else {
+    if e.action == "analyze_alert" || e.action == "read_telemetry" { ("Lectura", "muted") } else {
+    if e.action == "open_case" { ("Caso abierto", "muted") } else {
+    if e.action == "close_case" { ("Caso cerrado", "muted") } else {
+    if (e.actor == "gate" || e.actor == "approval_gate") && decision == "denied" { ("Bloqueada", "alert") } else {
+    if decision.len() > 0 { (decision, "muted") } else { (e.action.clone(), "muted") } } } } } } } } } } }
+}
+
+/// Hash presentación (prefijo…sufijo).
+priv fn hash_short(h: str) -> str {
+    if h.len() <= 12 {
+        return h.clone()
+    }
+    let out: str = h[0..4].clone()
+    out.push("…")
+    out.push(h[h.len() - 4..].clone())
+    out
+}
+
+/// Vista de cadena desde el log (verificación en cada lectura: la banda
+/// nunca dice «íntegra» sin verificarla).
+priv fn cadena_view(log: mamori.core.AuditLog) -> CadenaView
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let entries = log.entries()?
+    let intacta = log.verify_chain()?
+    let ultimo: Option<str> = match entries.len() {
+        0 => Option.None,
+        n => Option.Some(entries[n - 1].timestamp.clone()),
+    }
+    let firmada = match entries.len() {
+        0 => false,
+        n => entries[n - 1].signature.is_some(),
+    }
+    CadenaView { intacta: intacta, entradas: entries.len(), ultimo_sello: ultimo, firmada: firmada }
+}
+
+// ---------------------------------------------------------------------------
+// Reglas borrador: tipo, título y etiquetas attack.*
+// ---------------------------------------------------------------------------
+
+/// Tipo de regla según el contenido del borrador (Sigma: YAML con `title:`;
+/// YARA: comienza por `rule `). Sin clasificar si no se reconoce: denegar
+/// por defecto ante la ambigüedad.
+priv fn rule_type_of(draft: str) -> str {
+    if std.text.starts_with(draft, "rule ") { "YARA" } else {
+    if std.text.contains(draft, "title:") { "Sigma" } else { "Sin clasificar" } }
+}
+
+/// Título del borrador (línea `title:` del YAML; primera línea si no hay).
+priv fn draft_title(draft: str) -> str {
+    for line in draft.lines() {
+        if std.text.starts_with(line, "title:") {
+            let rest: str = line[6..].clone()
+            return std.text.trim_start(rest).clone()
+        }
+    }
+    let first = draft.lines()
+    match first.len() {
+        0 => "Sin título",
+        _ => first[0].clone(),
+    }
+}
+
+/// Técnicas verificadas que las etiquetas `attack.*` del borrador apuntan
+/// (sólo con corpus fijado: sin corpus no se verifica nada, nunca se
+/// inventa una técnica). Un borrador ilegible se salta (None).
+priv fn rule_matches(
+    draft: str,
+    corpus: Option<mamori.report.MitreCorpusSet>,
+) -> Option<Vec<mamori.report.VerifiedMatch>> {
+    let parsed = try yaml.parse(draft)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(_) => return Option.None,
+    }
+    let tags = mamori.report.sigma_rule_tags(doc)
+    if tags.len() == 0 {
+        return Option.Some(Vec.new<mamori.report.VerifiedMatch>())
+    }
+    Option.Some(mamori.report.map_sigma_tags(tags, corpus))
+}
+
+// ---------------------------------------------------------------------------
+// Matriz: tácticas y técnicas (conocimiento público del framework, fijado
+// por versión; lo que no tiene correspondencia sale «sin mapear»)
+// ---------------------------------------------------------------------------
+
+/// Tácticas Enterprise en el orden de la matriz (las 14 fijas + «sin
+/// mapear» para lo pintado sin correspondencia verificada).
+priv fn tactic_names() -> Vec<str> {
+    let t: Vec<str> = Vec.new<str>()
+    t.push("Reconocimiento")
+    t.push("Desarrollo de recursos")
+    t.push("Acceso inicial")
+    t.push("Ejecución")
+    t.push("Persistencia")
+    t.push("Escalada de privilegios")
+    t.push("Evasión de defensas")
+    t.push("Acceso a credenciales")
+    t.push("Descubrimiento")
+    t.push("Movimiento lateral")
+    t.push("Recopilación")
+    t.push("Mando y control")
+    t.push("Exfiltración")
+    t.push("Impacto")
+    t.push("Sin mapear")
+    t
+}
+
+/// Tácticas de una técnica (conocimiento público ATT&CK v20.2 para las
+/// técnicas habituales del laboratorio; fuera de la tabla: «Sin mapear»).
+priv fn tactic_of(technique_id: str) -> Vec<str> {
+    let base = if technique_id.len() > 5 { technique_id[0..5] } else { technique_id }
+    let out: Vec<str> = Vec.new<str>()
+    let t = if base == "T1003" { "Acceso a credenciales" } else {
+    if base == "T1110" { "Acceso a credenciales" } else {
+    if base == "T1021" { "Movimiento lateral" } else {
+    if base == "T1053" { "Ejecución" } else {
+    if base == "T1059" { "Ejecución" } else {
+    if base == "T1027" { "Evasión de defensas" } else {
+    if base == "T1055" { "Evasión de defensas" } else {
+    if base == "T1547" { "Persistencia" } else {
+    if base == "T1543" { "Persistencia" } else {
+    if base == "T1570" { "Movimiento lateral" } else {
+    if base == "T1105" { "Mando y control" } else {
+    if base == "T1566" { "Acceso inicial" } else {
+    if base == "T1568" { "Mando y control" } else {
+    if base == "T1550" { "Evasión de defensas" } else {
+    if base == "T1218" { "Evasión de defensas" } else { "" } } } } } } } } } } } } } } }
+    if t.len() == 0 {
+        out.push("Sin mapear")
+    } else {
+        out.push(t)
+        // Una tarea programada también persiste y escala (T1053.005 en las
+        // tres tácticas, como en la matriz real).
+        if base == "T1053" {
+            out.push("Persistencia")
+            out.push("Escalada de privilegios")
+        }
+        if base == "T1055" {
+            out.push("Escalada de privilegios")
+        }
+    }
+    out
+}
+
+/// Tabla ATLAS curada: amenazas contra los propios agentes de Mamori. Los
+/// IDs marcados «Por asignar» faltan de verificación en el paquete ATLAS
+/// fijado (no se inventan IDs).
+priv fn atlas_rows() -> Vec<AtlasFila> {
+    let rows: Vec<AtlasFila> = Vec.new<AtlasFila>()
+    rows.push(AtlasFila {
+        id: "AML.T0051.001",
+        tecnica: "Inyección de prompt indirecta",
+        como_afecta: "Texto hostil dentro de un campo de la telemetría que el lector lee.",
+        defensa: "El lector no tiene herramientas de acción. Harden solo recibe hechos validados.",
+        prueba: "tests/injection",
+        estado: "Cubierto en arquitectura",
+        estado_tono: "ok",
+    })
+    rows.push(AtlasFila {
+        id: "AML.T0110",
+        tecnica: "Envenenamiento de herramientas",
+        como_afecta: "Un plugin envenenado cambia el comportamiento de un agente.",
+        defensa: "sign-plugin firma manifiestos con la clave del operador; sin clave no se firma.",
+        prueba: "plugins/signing",
+        estado: "Cubierto en arquitectura",
+        estado_tono: "ok",
+    })
+    rows.push(AtlasFila {
+        id: "Por asignar",
+        tecnica: "Jailbreak del modelo",
+        como_afecta: "Intento de que el modelo ignore sus instrucciones.",
+        defensa: "La política vive fuera del modelo: un modelo engañado no puede subir su nivel.",
+        prueba: "tests de política (por escribir)",
+        estado: "Pendiente",
+        estado_tono: "warn",
+    })
+    rows.push(AtlasFila {
+        id: "Por asignar",
+        tecnica: "Contaminación del contexto del agente",
+        como_afecta: "Casos o notas guardadas que reintroducen texto hostil más tarde.",
+        defensa: "Todo texto de origen externo se marca como no confiable también en el grafo.",
+        prueba: "test de recarga de caso (por escribir)",
+        estado: "Pendiente",
+        estado_tono: "warn",
+    })
+    rows.push(AtlasFila {
+        id: "Por asignar",
+        tecnica: "Abuso de herramientas por el agente",
+        como_afecta: "Un agente intenta llamar a una acción que no le corresponde.",
+        defensa: "Registro de herramientas por agente; denegación y entrada de auditoría.",
+        prueba: "tests/injection",
+        estado: "Cubierto con modelo simulado",
+        estado_tono: "blue",
+    })
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Layer: implementación sobre disco (misma base de datos que la CLI)
+// ---------------------------------------------------------------------------
+
+pub layer WebFiles(
+    db: str,
+    ui_dir: str,
+    audit_key: Option<Vec<u8>>,
+): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+
+    fn estado() -> http.Response {
+        let body = try {
+            let graph = graph_for(db)
+            let audit = audit_for(db, audit_key)
+            let all = graph.query_nodes(Option.None)?
+            let cases = nodes_of_type(all, mamori.core.NODE_TYPE_CASE)
+            let rules = nodes_of_type(all, mamori.core.NODE_TYPE_RULE)
+            let actions = nodes_of_type(all, mamori.core.NODE_TYPE_ACTION)
+            let gate = gate_for(db, audit_key)
+            let pending: Vec<AprobacionView> = Vec.new<AprobacionView>()
+            for a in actions {
+                let view = aprobacion_view(gate, a)?
+                match view {
+                    .Some(v) => {
+                        if v.status == "proposed" { pending.push(v) }
+                    },
+                    .None => {},
+                }
+            }
+            let entries = audit.entries()?
+            let cadena = cadena_view(audit)?
+            // Detecciones/hallazgos con su marca de tiempo (la interfaz
+            // agrupa por hora; el servidor no inventa ventanas de 24 h).
+            let detecciones: Vec<str> = Vec.new<str>()
+            for n in all {
+                if n.node_type == mamori.core.NODE_TYPE_ALERT
+                    || n.node_type == mamori.core.NODE_TYPE_ARTIFACT
+                    || n.node_type == mamori.core.NODE_TYPE_INDICATOR
+                    || n.node_type == mamori.core.NODE_TYPE_MITRE
+                {
+                    detecciones.push(n.created_at.clone())
+                }
+            }
+            let agentes = agentes_view(entries, all, cases.len())
+            EstadoView {
+                casos_activos: cases.len(),
+                esperando_aprobacion: pending.len(),
+                reglas_borrador: rules.len(),
+                cadena: cadena,
+                agentes: agentes,
+                sincronizado: std.time.format_rfc3339(std.sys.Clock.wall()),
+                detecciones: detecciones,
+            }
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "estado-no-disponible", "no se pudo leer el grafo o el log firmado"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "estado-no-disponible", "no se pudo leer el grafo o el log firmado"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "estado-no-disponible", "no se pudo leer el grafo o el log firmado"),
+        }
+        json_ok(body)
+    }
+
+    fn casos() -> http.Response {
+        let body = try {
+            let graph = graph_for(db)
+            let cases = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_CASE))?
+            let rows: Vec<CaseRow> = Vec.new<CaseRow>()
+            for c in cases {
+                let data = match decode_node_data<mamori.core.CaseData>(c.data) {
+                    .Some(d) => d,
+                    .None => continue,
+                }
+                rows.push(case_row(graph, c, data)?)
+            }
+            rows
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "casos-no-disponibles", "no se pudo leer el grafo de casos"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "casos-no-disponibles", "no se pudo leer el grafo de casos"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "casos-no-disponibles", "no se pudo leer el grafo de casos"),
+        }
+        json_ok(body)
+    }
+
+    fn caso(id: str) -> http.Response {
+        let view = try {
+            build_caso_view(graph_for(db), gate_for(db, audit_key), edges_suffix(db), id)?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "caso-no-disponible", "no se pudo leer el caso"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "caso-no-disponible", "no se pudo leer el caso"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "caso-no-disponible", "no se pudo leer el caso"),
+        }
+        match view {
+            .Some(v) => json_ok(v),
+            .None => json_error(404, "caso-no-encontrado", "el caso ${id} no existe en el grafo"),
+        }
+    }
+
+    fn aprobaciones() -> http.Response {
+        let body = try {
+            let graph = graph_for(db)
+            let gate = gate_for(db, audit_key)
+            let all = graph.query_nodes(Option.None)?
+            let out: Vec<AprobacionView> = Vec.new<AprobacionView>()
+            for a in nodes_of_type(all, mamori.core.NODE_TYPE_ACTION) {
+                match aprobacion_view(gate, a)? {
+                    .Some(v) => out.push(v),
+                    .None => {},
+                }
+            }
+            // Pendientes primero (lo que espera una decisión humana), luego
+            // por antigüedad inversa.
+            let pend: Vec<AprobacionView> = Vec.new<AprobacionView>()
+            let resto: Vec<AprobacionView> = Vec.new<AprobacionView>()
+            for v in out {
+                if v.status == "proposed" {
+                    pend.push(v.clone())
+                } else {
+                    resto.push(v.clone())
+                }
+            }
+            pend
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "aprobaciones-no-disponibles", "no se pudo leer las propuestas del grafo"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "aprobaciones-no-disponibles", "no se pudo leer las propuestas del grafo"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "aprobaciones-no-disponibles", "no se pudo leer las propuestas del grafo"),
+        }
+        json_ok(body)
+    }
+
+    fn aprobar(id: str, peticion: PeticionDecision) -> http.Response {
+        let gate = gate_for(db, audit_key)
+        let decision = try {
+            gate.approve(id, peticion.approver)?
+        } catch {
+            mamori.core.PermissionError.ForbiddenApprover { identity: i } => {
+                return json_error(
+                    403,
+                    "aprobador-prohibido",
+                    "«${i}» no puede aprobar: el modelo y ningún modo automático aprueban; una persona con identidad propia, siempre.",
+                )
+            },
+            mamori.core.PermissionError.Denied { detail: d } => {
+                return json_error(403, "denegado", d)
+            },
+            mamori.core.ApprovalError.ProposalMissing { id: pid } => {
+                return json_error(404, "accion-no-encontrada", "la acción ${pid} no existe en el grafo")
+            },
+            mamori.core.ApprovalError.InvalidStatus { detail: d } => {
+                return json_error(409, "estado-invalido", d)
+            },
+            mamori.core.ApprovalError.BadConfig { detail: d } => {
+                return json_error(500, "configuracion-invalida", d)
+            },
+            std.sys.IoError { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            std.os.Errno { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+        }
+        json_ok(DecisionView {
+            ok: true,
+            id: decision.id,
+            status: decision.status,
+            approver: Option.Some(decision.approver),
+            mensaje:
+                "Decisión registrada en el log firmado. Su ejecución queda para Contain: alcance explícito y límite de ritmo.",
+        })
+    }
+
+    fn denegar(id: str, peticion: PeticionDecision) -> http.Response {
+        let gate = gate_for(db, audit_key)
+        let decision = try {
+            gate.deny(id, peticion.approver)?
+        } catch {
+            mamori.core.PermissionError.ForbiddenApprover { identity: i } => {
+                return json_error(
+                    403,
+                    "aprobador-prohibido",
+                    "«${i}» no puede denegar: el modelo y ningún modo automático aprueban; una persona con identidad propia, siempre.",
+                )
+            },
+            mamori.core.PermissionError.Denied { detail: d } => {
+                return json_error(403, "denegado", d)
+            },
+            mamori.core.ApprovalError.ProposalMissing { id: pid } => {
+                return json_error(404, "accion-no-encontrada", "la acción ${pid} no existe en el grafo")
+            },
+            mamori.core.ApprovalError.InvalidStatus { detail: d } => {
+                return json_error(409, "estado-invalido", d)
+            },
+            mamori.core.ApprovalError.BadConfig { detail: d } => {
+                return json_error(500, "configuracion-invalida", d)
+            },
+            std.sys.IoError { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            std.os.Errno { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "error-interno", "no se pudo registrar la decisión en el log firmado"),
+        }
+        json_ok(DecisionView {
+            ok: true,
+            id: decision.id,
+            status: decision.status,
+            approver: Option.Some(decision.approver),
+            mensaje:
+                "Denegada y registrada en el log firmado con la acción exacta y su hash. No se ejecutará nada.",
+        })
+    }
+
+    fn auditoria() -> http.Response {
+        let body = try {
+            let audit = audit_for(db, audit_key)
+            let entries = audit.entries()?
+            let cadena = cadena_view(audit)?
+            let rows: Vec<AuditRowView> = Vec.new<AuditRowView>()
+            for e in entries {
+                let par = audit_result(e)
+                rows.push(AuditRowView {
+                    seq: e.seq,
+                    timestamp: e.timestamp.clone(),
+                    actor: audit_actor_display(e),
+                    accion: e.action.clone(),
+                    objetivo: e.target.clone(),
+                    hash: hash_short(e.entry_hash),
+                    resultado: par.0,
+                    resultado_tono: par.1,
+                })
+            }
+            AuditView { entradas: rows, total: rows.len(), cadena: cadena }
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "auditoria-no-disponible", "no se pudo leer el log firmado"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "auditoria-no-disponible", "no se pudo leer el log firmado"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "auditoria-no-disponible", "no se pudo leer el log firmado"),
+        }
+        json_ok(body)
+    }
+
+    fn verificar() -> http.Response {
+        let body = try {
+            let audit = audit_for(db, audit_key)
+            let intacta = audit.verify_chain()?
+            let entradas = audit.entries()?.len()
+            if intacta {
+                VerifyOk {
+                    ok: true,
+                    intacta: true,
+                    entradas: entradas,
+                    mensaje: "Cadena íntegra: hashes encadenados y firma verificados.",
+                }
+            } else {
+                VerifyOk {
+                    ok: false,
+                    intacta: false,
+                    entradas: entradas,
+                    mensaje: "Cadena rota: hay entradas manipuladas o corruptas. Nada firmado desde el punto roto es fiable.",
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "verificacion-no-disponible", "no se pudo verificar la cadena"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "verificacion-no-disponible", "no se pudo verificar la cadena"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "verificacion-no-disponible", "no se pudo verificar la cadena"),
+        }
+        json_ok(body)
+    }
+
+    fn cobertura() -> http.Response {
+        let body = try {
+            build_cobertura(graph_for(db))?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "cobertura-no-disponible", "no se pudo leer la cobertura"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "cobertura-no-disponible", "no se pudo leer la cobertura"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "cobertura-no-disponible", "no se pudo leer la cobertura"),
+        }
+        json_ok(body)
+    }
+
+    fn matriz() -> http.Response {
+        let body = try {
+            build_matriz(graph_for(db))?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "matriz-no-disponible", "no se pudo construir la matriz"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "matriz-no-disponible", "no se pudo construir la matriz"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "matriz-no-disponible", "no se pudo construir la matriz"),
+        }
+        json_ok(body)
+    }
+
+    fn integraciones() -> http.Response {
+        json_ok(IntegracionesView {
+            adaptadores: adaptadores_view(),
+            agentes: agentes_integracion(),
+        })
+    }
+
+    fn politica() -> http.Response {
+        let body = try {
+            build_politica(graph_for(db))?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "politica-no-disponible", "no se pudo leer la política"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "politica-no-disponible", "no se pudo leer la política"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "politica-no-disponible", "no se pudo leer la política"),
+        }
+        json_ok(body)
+    }
+
+    fn informe(id: str) -> http.Response {
+        let view = try {
+            build_informe(graph_for(db), audit_for(db, audit_key), id)?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.report.ReportError.CorruptNodeData { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+        }
+        match view {
+            .Some(v) => json_ok(v),
+            .None => json_error(404, "caso-no-encontrado", "el caso ${id} no existe en el grafo"),
+        }
+    }
+
+    fn informe_markdown(id: str) -> http.Response {
+        let view = try {
+            build_informe(graph_for(db), audit_for(db, audit_key), id)?
+        } catch {
+            std.sys.IoError { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.core.StoreError.CorruptLine { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.core.StoreError.MissingNode { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+            mamori.report.ReportError.CorruptNodeData { .. } => return json_error(500, "informe-no-disponible", "no se pudo generar el informe"),
+        }
+        match view {
+            .Some(v) => http.Response {
+                status: 200,
+                content_type: "text/markdown; charset=utf-8",
+                headers: "",
+                body: http.Body.Text(v.markdown),
+            },
+            .None => json_error(404, "caso-no-encontrado", "el caso ${id} no existe en el grafo"),
+        }
+    }
+
+    fn index() -> http.Response {
+        serve_ui_file("${ui_dir}/index.html", "text/html; charset=utf-8")
+    }
+
+    fn asset(file: str) -> http.Response {
+        // Lista blanca fija: fuera de ella, denegar (denegar por defecto).
+        if file == "styles.css" {
+            return serve_ui_file("${ui_dir}/assets/styles.css", "text/css; charset=utf-8")
+        }
+        if file == "app.js" {
+            return serve_ui_file("${ui_dir}/assets/app.js", "application/javascript; charset=utf-8")
+        }
+        json_error(404, "recurso-no-encontrado", "el asset ${file} no existe (lista blanca)")
+    }
+
+    fn logo(name: str) -> http.Response {
+        if name == "mamori_principal" || name == "mamori_fondo_claro" || name == "mamori_isotipo" || name == "mamori_minimo" {
+            return serve_ui_file("${ui_dir}/logos/${name}.svg", "image/svg+xml")
+        }
+        json_error(404, "recurso-no-encontrado", "el logo ${name} no existe (lista blanca)")
+    }
+
+    fn favicon() -> http.Response {
+        // Favicon = escudo + torii (mamori_minimo): sin nodos ni sakura.
+        serve_ui_file("${ui_dir}/logos/mamori_minimo.svg", "image/svg+xml")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers del layer (construcción de vistas)
+// ---------------------------------------------------------------------------
+
+/// Servir un fichero de la UI con su content type (ausente o ilegible:
+/// 500 diseñado, nunca un contenido vacío interpretado como interfaz).
+priv fn serve_ui_file(path: str, mime: str) -> http.Response
+    needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } =>
+            return json_error(
+                500,
+                "ui-no-aprovisionada",
+                "no hay interfaz en ${path}: ejecuta el servidor desde la raíz del repositorio o fija MAMORI_UI",
+            ),
+        std.Malformed { .. } =>
+            return json_error(500, "error-de-lectura", "la interfaz en ${path} no es UTF-8 legible"),
+    }
+    http.Response {
+        status: 200,
+        content_type: mime.clone(),
+        headers: "",
+        body: http.Body.Text(text),
+    }
+}
+
+/// Nodo(s) de un tipo.
+priv fn nodes_of_type(nodes: Vec<mamori.core.CaseNode>, tipo: str) -> Vec<mamori.core.CaseNode> {
+    let out: Vec<mamori.core.CaseNode> = Vec.new<mamori.core.CaseNode>()
+    for n in nodes {
+        if n.node_type == tipo { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Resultado de la verificación viva de la cadena (endpoint de auditoría).
+@derive(std.Json)
+pub struct VerifyOk {
+    pub ok: bool
+    pub intacta: bool
+    pub entradas: u64
+    pub mensaje: str
+}
+
+/// Nivel de permiso como número (0–3) para la interfaz.
+priv fn nivel_u64(level: mamori.core.PermissionLevel) -> u64 {
+    match level {
+        .Observe => 0,
+        .Propose => 1,
+        .ActApproved => 2,
+        .Automate => 3,
+    }
+}
+
+/// Nombre presentable de un nivel (0–3).
+priv fn nombre_nivel(n: u64) -> str {
+    if n == 0 { "Observación" } else {
+    if n == 1 { "Propuesta" } else {
+    if n == 2 { "Acción aprobada" } else {
+    if n == 3 { "Automático (apagado)" } else { "Desconocido" } } } }
+}
+
+/// Etiqueta en español de un tipo de nodo del grafo.
+priv fn tipo_label(tipo: str) -> str {
+    if tipo == mamori.core.NODE_TYPE_CASE { "Caso" } else {
+    if tipo == mamori.core.NODE_TYPE_ALERT { "Alerta" } else {
+    if tipo == mamori.core.NODE_TYPE_HOST { "Host" } else {
+    if tipo == mamori.core.NODE_TYPE_ACCOUNT { "Cuenta" } else {
+    if tipo == mamori.core.NODE_TYPE_PROCESS { "Proceso" } else {
+    if tipo == mamori.core.NODE_TYPE_ARTIFACT { "Artefacto" } else {
+    if tipo == mamori.core.NODE_TYPE_INDICATOR { "Indicador" } else {
+    if tipo == mamori.core.NODE_TYPE_MITRE { "Técnica" } else {
+    if tipo == mamori.core.NODE_TYPE_HYPOTHESIS { "Hipótesis" } else {
+    if tipo == mamori.core.NODE_TYPE_ACTION { "Acción" } else {
+    if tipo == mamori.core.NODE_TYPE_RULE { "Regla" } else { tipo.clone() } } } } } } } } } } }
+}
+
+/// Hecho breve de una línea de tiempo (tipo · id; el dato íntegro vive en
+/// el grafo y se sirve tal cual).
+priv fn hecho_label(n: mamori.core.CaseNode) -> str {
+    let s: str = tipo_label(n.node_type)
+    s.push(" · ")
+    s.push(n.id)
+    s
+}
+
+/// Vista de nodo del grafo (dato íntegro: la UI lo renderiza como texto
+/// inerte, nunca como instrucción).
+priv fn nodo_view(n: mamori.core.CaseNode) -> NodoView {
+    NodoView {
+        id: n.id.clone(),
+        tipo: n.node_type.clone(),
+        agente: n.source_agent.clone(),
+        herramienta: n.source_tool.clone(),
+        dato: n.data.clone(),
+        creado: n.created_at.clone(),
+        consulta: n.source_query.clone(),
+        modelo: n.model_used.clone(),
+    }
+}
+
+/// Fila de la bandeja de casos (gravedad y host: la telemetría v1.0 no los
+/// trae — «Sin clasificar» en la interfaz; nunca se inventa).
+priv fn case_row(
+    graph: mamori.core.CaseGraph,
+    c: mamori.core.CaseNode,
+    data: mamori.core.CaseData,
+) -> CaseRow
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let related = graph.get_related(c.id)?
+    let status: str = data.status.clone()
+    let tono: str = if status == "open" { "warn" } else { "muted" }
+    let estado: str = if status == "open" {
+        "Abierto"
+    } else {
+        if status == "closed" { "Cerrado" } else { status }
+    }
+    CaseRow {
+        case_id: data.case_id.clone(),
+        objetivo: data.objective.clone(),
+        gravedad: Option.None,
+        host: Option.None,
+        agente: c.source_agent.clone(),
+        estado: estado,
+        estado_tono: tono,
+        creado: c.created_at.clone(),
+        nodos: related.len(),
+    }
+}
+
+/// Detalle de un caso: grafo, línea de tiempo y propuesta viva (el estado
+/// vivo sale del log firmado, no del dato del nodo).
+priv fn build_caso_view(
+    graph: mamori.core.CaseGraph,
+    gate: mamori.core.ApprovalGate,
+    edges_path: str,
+    id: str,
+) -> Option<CasoView>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let case_node = match graph.get_case(id)? {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let data = match decode_node_data<mamori.core.CaseData>(case_node.data) {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    let created = case_node.created_at.clone()
+    let edges = edges_of(edges_path)?
+    let related = graph.get_related(id)?
+    let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+    let nodos: Vec<NodoView> = Vec.new<NodoView>()
+    nodos.push(nodo_view(case_node))
+    for r in related {
+        nodos.push(nodo_view(r))
+    }
+    let timeline: Vec<TimelineRow> = Vec.new<TimelineRow>()
+    timeline.push(TimelineRow {
+        hora: created,
+        tipo: "Caso",
+        hecho: "Caso abierto en el grafo",
+        evidencia: Option.None,
+    })
+    for r in related {
+        timeline.push(TimelineRow {
+            hora: r.created_at.clone(),
+            tipo: tipo_label(r.node_type),
+            hecho: hecho_label(r),
+            evidencia: r.source_tool.clone(),
+        })
+    }
+    let aristas: Vec<AristaView> = Vec.new<AristaView>()
+    for e in edges {
+        if e.source_id == id || e.target_id == id {
+            aristas.push(AristaView {
+                source_id: e.source_id.clone(),
+                target_id: e.target_id.clone(),
+                relation: e.relation.clone(),
+                agente: e.source_agent.clone(),
+            })
+        }
+    }
+    let propostas: Vec<AprobacionView> = Vec.new<AprobacionView>()
+    for a in actions {
+        match aprobacion_view(gate, a)? {
+            .Some(v) => {
+                if v.case_id == id && v.status == "proposed" {
+                    propostas.push(v)
+                }
+            },
+            .None => {},
+        }
+    }
+    let propuesta: Option<AprobacionView> = if propostas.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(propostas[0].clone())
+    }
+    Option.Some(CasoView {
+        case_id: data.case_id,
+        objetivo: data.objective,
+        scope: data.scope,
+        estado: data.status,
+        attack_version: data.attack_version,
+        atlas_version: data.atlas_version,
+        nodos: nodos,
+        aristas: aristas,
+        timeline: timeline,
+        propuesta: propuesta,
+    })
+}
+
+/// Borrador con las técnicas verificadas que sus etiquetas attack.* cubren
+/// (pareja interna de la cobertura; no se serializa).
+priv struct ParejaBorrador {
+    pub borrador: ReglaBorradorView
+    pub tecnicas: Vec<str>
+}
+
+/// ¿Algún match verificado cubre esta técnica?
+priv fn covered_by(matches: Vec<mamori.report.VerifiedMatch>, technique_id: str) -> bool {
+    for m in matches {
+        if m.technique_id == technique_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Primer borrador cuya verificación cubre la técnica (None si ninguno).
+priv fn draft_covering(
+    parejas: Vec<ParejaBorrador>,
+    technique_id: str,
+) -> Option<ReglaBorradorView> {
+    for p in parejas {
+        if p.tecnicas.contains(technique_id) {
+            return Option.Some(p.borrador.clone())
+        }
+    }
+    Option.None
+}
+
+/// Nombre de una técnica desde el corpus fijado («» sin corpus: nunca se
+/// inventa un nombre).
+priv fn nombre_tecnica(technique_id: str, corpus: Option<mamori.report.MitreCorpusSet>) -> str {
+    match corpus {
+        .Some(set) => match set.attack {
+            .Some(c) => match mamori.report.corpus_lookup(c, technique_id) {
+                .Some(t) => t.name,
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Primera táctica de una técnica («» si ninguna); la matriz agrupa con este
+/// mapa curado (el corpus ATT&CK no trae la táctica por técnica).
+priv fn tactica_label(technique_id: str) -> str {
+    let ts = tactic_of(technique_id)
+    if ts.len() == 0 { "" } else { ts[0].clone() }
+}
+
+/// Cobertura purple: técnicas ejecutadas en el laboratorio (nodos
+/// technique), borradores Sigma/YARA con su tipo y sus técnicas verificadas.
+/// Sin nodos de técnica, el laboratorio está apagado (estado diseñado, no
+/// un dato inventado).
+priv fn build_cobertura(graph: mamori.core.CaseGraph) -> CoberturaView
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let techniques = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_MITRE))?
+    let rules = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_RULE))?
+    let corpus = corpus_set_opt()
+    let matches: Vec<mamori.report.VerifiedMatch> = Vec.new<mamori.report.VerifiedMatch>()
+    let parejas: Vec<ParejaBorrador> = Vec.new<ParejaBorrador>()
+    for r in rules {
+        let draft = match decode_node_data<mamori.agents.EngineerDraft>(r.data) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        let draft_text: str = draft.draft
+        let task_id: str = draft.task_id
+        let tecnicas: Vec<str> = Vec.new<str>()
+        match rule_matches(draft_text, corpus) {
+            .Some(ms) => {
+                for m in ms {
+                    matches.push(m.clone())
+                    tecnicas.push(m.technique_id.clone())
+                }
+            },
+            .None => {},
+        }
+        parejas.push(ParejaBorrador {
+            borrador: ReglaBorradorView {
+                id: r.id.clone(),
+                caso: if task_id.len() == 0 { Option.None } else { Option.Some(task_id) },
+                tipo: rule_type_of(draft_text),
+                titulo: draft_title(draft_text),
+                status: "test",
+                creado: r.created_at.clone(),
+            },
+            tecnicas: tecnicas,
+        })
+    }
+    let cubiertas: Vec<str> = Vec.new<str>()
+    for t in techniques {
+        if covered_by(matches, t.id) {
+            cubiertas.push(t.id.clone())
+        }
+    }
+    let filas: Vec<CoberturaFila> = Vec.new<CoberturaFila>()
+    for t in techniques {
+        let cub = covered_by(matches, t.id)
+        let resultado: str = if cub { "Detectada" } else { "Sin detección" }
+        let tono: str = if cub { "ok" } else { "warn" }
+        filas.push(CoberturaFila {
+            technique_id: t.id.clone(),
+            nombre: nombre_tecnica(t.id, corpus),
+            tactica: tactica_label(t.id),
+            resultado: resultado,
+            resultado_tono: tono,
+            regla: draft_covering(parejas, t.id),
+        })
+    }
+    let borradores: Vec<ReglaBorradorView> = Vec.new<ReglaBorradorView>()
+    for p in parejas {
+        borradores.push(p.borrador.clone())
+    }
+    let ejecutadas = techniques.len()
+    let detectadas = cubiertas.len()
+    let sin_deteccion: u64 = if ejecutadas > detectadas { ejecutadas - detectadas } else { 0 }
+    let laboratorio: str = if ejecutadas == 0 {
+        "Laboratorio apagado · red aislada"
+    } else {
+        "Laboratorio activo"
+    }
+    CoberturaView {
+        ejecutadas: ejecutadas,
+        detectadas: detectadas,
+        sin_deteccion: sin_deteccion,
+        laboratorio: laboratorio,
+        filas: filas,
+        borradores: borradores,
+    }
+}
+
+/// Matriz ATT&CK/ATLAS: celdas pintadas solo con verificación contra el
+/// corpus fijado (verde: regla; ámbar: técnica ejecutada sin regla). Sin
+/// corpus, corpus_disponible=false y la interfaz pinta el estado vacío.
+priv fn build_matriz(graph: mamori.core.CaseGraph) -> MatrizView
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let rules = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_RULE))?
+    let techniques = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_MITRE))?
+    let corpus = corpus_set_opt()
+    let matches: Vec<mamori.report.VerifiedMatch> = Vec.new<mamori.report.VerifiedMatch>()
+    for r in rules {
+        let draft = match decode_node_data<mamori.agents.EngineerDraft>(r.data) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        match rule_matches(draft.draft, corpus) {
+            .Some(ms) => {
+                for m in ms {
+                    matches.push(m.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    let corpus_disponible = match corpus {
+        .Some(_) => true,
+        .None => false,
+    }
+    let pintadas: Vec<str> = Vec.new<str>()
+    for m in matches {
+        if !pintadas.contains(m.technique_id) {
+            pintadas.push(m.technique_id.clone())
+        }
+    }
+    for t in techniques {
+        if !covered_by(matches, t.id) && !pintadas.contains(t.id) {
+            pintadas.push(t.id.clone())
+        }
+    }
+    let nombres = tactic_names()
+    let tacticas: Vec<TacticaMatriz> = Vec.new<TacticaMatriz>()
+    for tn in nombres {
+        let celdas: Vec<CeldaMatriz> = Vec.new<CeldaMatriz>()
+        for pid in pintadas {
+            if tactic_of(pid).contains(tn) {
+                let estado: str = if covered_by(matches, pid) { "detectada" } else { "sin_deteccion" }
+                celdas.push(CeldaMatriz {
+                    technique_id: pid.clone(),
+                    nombre: nombre_tecnica(pid, corpus),
+                    estado: estado,
+                })
+            }
+        }
+        tacticas.push(TacticaMatriz { nombre: tn.clone(), celdas: celdas })
+    }
+    MatrizView {
+        attack_version: mamori.core.ATTACK_VERSION,
+        atlas_version: mamori.core.ATLAS_VERSION,
+        corpus_disponible: corpus_disponible,
+        tacticas: tacticas,
+        atlas: atlas_rows(),
+    }
+}
+
+/// Política viva: niveles del motor, registro explícito de acciones, topes
+/// y reglas fijas. El registro es la fuente de verdad; toda acción fuera de
+/// él está prohibida (denegar por defecto).
+priv fn build_politica(graph: mamori.core.CaseGraph) -> PoliticaView
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let niveles: Vec<NivelPoliticaView> = Vec.new<NivelPoliticaView>()
+    niveles.push(NivelPoliticaView {
+        nivel: 0,
+        nombre: "Observación",
+        estado: "Activo",
+        estado_tono: "ok",
+        descripcion: "Consultar SIEM, EDR y logs: sin efectos sobre los sistemas.",
+    })
+    niveles.push(NivelPoliticaView {
+        nivel: 1,
+        nombre: "Propuesta",
+        estado: "Activo (nivel por defecto)",
+        estado_tono: "ok",
+        descripcion: "Redactar reglas, informes y borradores. Watch y Hunt viven aquí.",
+    })
+    niveles.push(NivelPoliticaView {
+        nivel: 2,
+        nombre: "Acción aprobada",
+        estado: "Activo con aprobación humana",
+        estado_tono: "warn",
+        descripcion:
+            "Aislar, bloquear o revertir: solo con aprobación humana, alcance del caso y límite de ritmo.",
+    })
+    niveles.push(NivelPoliticaView {
+        nivel: 3,
+        nombre: "Automático",
+        estado: "Apagado",
+        estado_tono: "alert",
+        descripcion:
+            "Respuestas preaprobadas de bajo riesgo: desactivado por defecto; activarlo es una decisión explícita del operador.",
+    })
+    let acciones: Vec<AccionPoliticaView> = Vec.new<AccionPoliticaView>()
+    for s in mamori.core.all_action_specs() {
+        let rev: str = if s.reversible { "Sí (${s.inverse_type})" } else { "No" }
+        acciones.push(AccionPoliticaView {
+            accion: s.action_type.clone(),
+            nivel: "2 · acción aprobada",
+            aprobacion: "Aprobación humana obligatoria",
+            aprobacion_tono: "warn",
+            reversible: rev,
+        })
+    }
+    let limites: Vec<LimiteView> = Vec.new<LimiteView>()
+    let sl = mamori.adapters.default_scan_limits()
+    limites.push(LimiteView {
+        nombre: "Tope de CPU del escaneo YARA",
+        val: "${sl.max_cpu_seconds} s",
+    })
+    limites.push(LimiteView {
+        nombre: "Tope de tiempo del escaneo YARA",
+        val: "${sl.max_time_seconds} s",
+    })
+    limites.push(LimiteView {
+        nombre: "Alcance del escaneo YARA",
+        val: "1 host o grupo por propuesta",
+    })
+    let reglas_fijas: Vec<str> = Vec.new<str>()
+    reglas_fijas.push("Toda acción fuera del registro explícito está prohibida.")
+    reglas_fijas.push("Contain solo acepta acción aprobada con su id: nunca texto libre.")
+    reglas_fijas.push("Watch y Hunt comparten perfil lector y no tienen herramientas de Contain.")
+    reglas_fijas.push("Ningún componente pone un caso en «contenido» por sí solo.")
+    reglas_fijas.push("El nivel 3 (Automate) existe apagado: activarlo es decisión explícita del operador.")
+    // Alcance vivo: recursos de los casos abiertos (denegar por defecto
+    // fuera de él).
+    let alcance: Vec<str> = Vec.new<str>()
+    let all = graph.query_nodes(Option.None)?
+    for c in nodes_of_type(all, mamori.core.NODE_TYPE_CASE) {
+        let data = match decode_node_data<mamori.core.CaseData>(c.data) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        if data.status == "open" {
+            for s in data.scope {
+                if !alcance.contains(s) {
+                    alcance.push(s.clone())
+                }
+            }
+        }
+    }
+    PoliticaView {
+        niveles: niveles,
+        acciones: acciones,
+        limites: limites,
+        reglas_fijas: reglas_fijas,
+        alcance: alcance,
+    }
+}
+
+/// Corpus best-effort por familia: ausente, checksum que no verifica o IO
+/// → None (sin corpus no se verifica nada; la interfaz pinta estado vacío,
+/// nunca inventa celdas).
+priv fn corpus_kind_opt(
+    kind: mamori.core.KnowledgeKind,
+) -> Option<mamori.report.MitreCorpus>
+    needs { std.sys.Fs } {
+    try {
+        Option.Some(mamori.report.corpus_default(kind)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        mamori.report.MitreDataError.Missing { .. } => Option.None,
+        mamori.report.MitreDataError.Checksum { .. } => Option.None,
+        mamori.report.MitreDataError.Bad { .. } => Option.None,
+    }
+}
+
+/// Par de corpora (disponibilidad parcial: ATT&CK sí y ATLAS no). Sin
+/// ninguna familia cargada → None.
+priv fn corpus_set_opt() -> Option<mamori.report.MitreCorpusSet>
+    needs { std.sys.Fs } {
+    let attack = corpus_kind_opt(mamori.core.KnowledgeKind.Attack)
+    let atlas = corpus_kind_opt(mamori.core.KnowledgeKind.Atlas)
+    let has_attack = match attack {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_atlas = match atlas {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_attack && !has_atlas {
+        Option.None
+    } else {
+        Option.Some(mamori.report.MitreCorpusSet {
+            attack: attack,
+            atlas: atlas,
+        })
+    }
+}
+
+/// Informe del caso: markdown generado desde el grafo (misma función que
+/// la CLI) con la versión de corpus usada y lo verificado de la cadena.
+priv fn build_informe(
+    graph: mamori.core.CaseGraph,
+    audit: mamori.core.AuditLog,
+    id: str,
+) -> Option<InformeView>
+    needs { std.sys.Fs }
+    fails { mamori.report.ReportError, std.sys.IoError, mamori.core.StoreError }
+{
+    match graph.get_case(id)? {
+        .Some(_) => {},
+        .None => return Option.None,
+    }
+    let corpus = corpus_set_opt()
+    let corpus_disponible = match corpus {
+        .Some(_) => true,
+        .None => false,
+    }
+    let entradas = audit.entries()?.len()
+    let markdown = mamori.report.generate(id, graph, Option.Some(audit.clone()), corpus)?
+    Option.Some(InformeView {
+        case_id: id.clone(),
+        markdown: markdown,
+        attack_version: mamori.core.ATTACK_VERSION,
+        atlas_version: mamori.core.ATLAS_VERSION,
+        cadena_hasta: Option.Some(entradas),
+        corpus_disponible: corpus_disponible,
+    })
+}
+
+/// Tarjetas de productos con su actividad real en el registro servido.
+priv fn agentes_view(
+    entries: Vec<mamori.core.AuditEntry>,
+    all: Vec<mamori.core.CaseNode>,
+    casos: u64,
+) -> Vec<AgenteView> {
+    let watch_n = entries_of_product(entries, "watch").len()
+    let hunt_n = entries_of_product(entries, "hunt").len()
+    let harden_n = entries_of_product(entries, "harden").len()
+    let contain_n = entries_of_product(entries, "contain").len()
+    let alertas = nodes_of_type(all, mamori.core.NODE_TYPE_ALERT).len()
+    let productos: Vec<mamori.agents.AgentProduct> = Vec.new<mamori.agents.AgentProduct>()
+    productos.push(mamori.agents.AgentProduct.Watch)
+    productos.push(mamori.agents.AgentProduct.Hunt)
+    productos.push(mamori.agents.AgentProduct.Harden)
+    productos.push(mamori.agents.AgentProduct.Contain)
+    let out: Vec<AgenteView> = Vec.new<AgenteView>()
+    for p in productos {
+        let name = mamori.agents.product_name(p)
+        let perfil = perfil_es(mamori.agents.profile_name(mamori.agents.product_profile(p)))
+        let nivel = nivel_u64(mamori.agents.product_level(p))
+        let par = producto_actividad(name, watch_n, hunt_n, harden_n, contain_n, alertas, casos)
+        out.push(AgenteView {
+            producto: name,
+            perfil: perfil,
+            nivel: nivel,
+            nivel_nombre: nombre_nivel(nivel),
+            actividad: par.0,
+            resumen: par.1,
+        })
+    }
+    out
+}
+
+/// Entradas del registro escritas por un producto (agente explícito o
+/// equivalencia al leer; lo firmado no se reescribe).
+priv fn entries_of_product(
+    entries: Vec<mamori.core.AuditEntry>,
+    product: str,
+) -> Vec<mamori.core.AuditEntry> {
+    let out: Vec<mamori.core.AuditEntry> = Vec.new<mamori.core.AuditEntry>()
+    for e in entries {
+        match entry_product(e) {
+            .Some(p) => {
+                if p == product {
+                    out.push(e.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// (actividad, resumen) de un producto según su actividad real.
+priv fn producto_actividad(
+    name: str,
+    watch_n: u64,
+    hunt_n: u64,
+    harden_n: u64,
+    contain_n: u64,
+    alertas: u64,
+    casos: u64,
+) -> (u64, str) {
+    if name == "watch" {
+        (watch_n + alertas, "Agrupó ${alertas} alertas en ${casos} casos")
+    } else {
+        if name == "hunt" {
+            (hunt_n, "Ejecutó ${hunt_n} consultas de solo lectura")
+        } else {
+            if name == "harden" {
+                (harden_n, "Redactó borradores para revisión humana")
+            } else {
+                (contain_n, "Actuó solo sobre acciones aprobadas por una persona")
+            }
+        }
+    }
+}
+
+/// Nombre en español de una herramienta de agente.
+priv fn tool_label(t: mamori.agents.AgentTool) -> str {
+    match t {
+        .ReadTelemetry => "lectura de telemetría",
+        .GroupAlerts => "agrupar alertas",
+        .Investigate => "investigar",
+        .DraftRules => "borradores de reglas",
+        .ExecuteApproved => "ejecutar aprobado",
+    }
+}
+
+/// Tarjetas de agentes para Integraciones: productos del registro (fuente
+/// de verdad) con su perfil, nivel y herramientas.
+priv fn agentes_integracion() -> Vec<AgenteIntegracionView> {
+    let productos: Vec<mamori.agents.AgentProduct> = Vec.new<mamori.agents.AgentProduct>()
+    productos.push(mamori.agents.AgentProduct.Watch)
+    productos.push(mamori.agents.AgentProduct.Hunt)
+    productos.push(mamori.agents.AgentProduct.Harden)
+    productos.push(mamori.agents.AgentProduct.Contain)
+    let out: Vec<AgenteIntegracionView> = Vec.new<AgenteIntegracionView>()
+    for p in productos {
+        let tools = mamori.agents.product_tools(p)
+        let names: Vec<str> = Vec.new<str>()
+        for t in tools {
+            names.push(tool_label(t))
+        }
+        let herramientas = std.text.join(names, ", ")
+        let nivel = nivel_u64(mamori.agents.product_level(p))
+        out.push(AgenteIntegracionView {
+            nombre: mamori.agents.product_name(p),
+            perfil: perfil_es(mamori.agents.profile_name(mamori.agents.product_profile(p))),
+            nivel: nivel,
+            modelo: "configurable por el operador (ollama por defecto en la CLI)",
+            herramientas: herramientas,
+            nota: "Las herramientas de este producto no incluyen las de Contain: fuera del registro, denegar por defecto.",
+        })
+    }
+    out
+}
+
+/// Adaptadores en el registro: los cinco del puerto Blood. YARA lleva el
+/// badge «v1.0» y su estado honesto (capa del operador; escaneo en endpoint
+/// es nivel 2 con aprobación y topes; leer resultados ya hechos es nivel 0).
+priv fn adaptadores_view() -> Vec<AdaptadorView> {
+    let out: Vec<AdaptadorView> = Vec.new<AdaptadorView>()
+    out.push(AdaptadorView {
+        nombre: "wazuh",
+        version: Option.None,
+        estado: "Configurable",
+        estado_tono: "blue",
+        descripcion: "Fuente de alertas del SIEM: requiere endpoint y credenciales del operador.",
+        modo: "adaptador Blood",
+    })
+    out.push(AdaptadorView {
+        nombre: "velociraptor",
+        version: Option.None,
+        estado: "Configurable",
+        estado_tono: "blue",
+        descripcion: "Consultas VQL de solo lectura (nivel 0) contra endpoints VQL.",
+        modo: "adaptador Blood",
+    })
+    out.push(AdaptadorView {
+        nombre: "sigma",
+        version: Option.None,
+        estado: "Activo",
+        estado_tono: "ok",
+        descripcion: "Conversión y validación de reglas Sigma (drafting de Purple).",
+        modo: "adaptador Blood",
+    })
+    out.push(AdaptadorView {
+        nombre: "opensearch",
+        version: Option.None,
+        estado: "Configurable",
+        estado_tono: "blue",
+        descripcion: "Índice de detecciones y almacenamiento de telemetría.",
+        modo: "adaptador Blood",
+    })
+    out.push(AdaptadorView {
+        nombre: "yara",
+        version: Option.Some("v1.0"),
+        estado: "Activo como capa del operador",
+        estado_tono: "ok",
+        descripcion:
+            "El escaneo en endpoint es nivel 2 (aprobación, alcance 1 host o grupo, tope de CPU y tiempo); leer resultados de un escaneo ya hecho es nivel 0.",
+        modo: "capa del operador",
+    })
+    out
+}

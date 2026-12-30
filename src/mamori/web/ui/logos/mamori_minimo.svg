@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" role="img" aria-label="Mamori logo">
+    <path d="M160 18 L268 58 V150 C268 228 224 278 160 304 C96 278 52 228 52 150 V58 Z" fill="#0B1F44" stroke="#00A3FF" stroke-width="10" stroke-linejoin="round"/>
+    <path d="M160 43 L243 74 V150 C243 213 208 255 160 277 C112 255 77 213 77 150 V74 Z" fill="none" stroke="#00A3FF" stroke-opacity="0.35" stroke-width="3"/>
+    <g fill="#F3E9F0">
+      <path d="M76 94 Q160 72 244 94 L237 115 Q160 97 83 115 Z"/>
+      <rect x="92" y="133" width="136" height="14" rx="3"/>
+      <path d="M111 115 H130 L126 240 H107 Z"/>
+      <path d="M190 115 H209 L213 240 H194 Z"/>
+      <rect x="154" y="147" width="12" height="34"/>
+    </g></svg>

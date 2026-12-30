@@ -1,0 +1,333 @@
+/// Tests de la API web: API viva sobre el núcleo con MemFs + TestServer
+/// (sin disco, sin red, deterministas). La interfaz se siembra en MemFs y
+/// cada endpoint se prueba con su forma JSON estable, incluidos los estados
+/// vacíos y de error diseñados.
+namespace mamori.web
+
+/// Siembra un caso (con alcance), dos propuestas (aislar host, bloquear
+/// indicador) y un borrador Sigma en un nodo de regla. Devuelve el id de la
+/// primera propuesta.
+priv fn seed(db: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.core.ApprovalError,
+        mamori.core.PermissionError,
+    }
+{
+    let edges: str = db.clone()
+    edges.push(".edges.jsonl")
+    let audit_path: str = db.clone()
+    audit_path.push(".audit.jsonl")
+    let graph = mamori.core.CaseGraph { nodes_path: db.clone(), edges_path: edges }
+    graph.create_case("MAM-0137", "persistencia en host-01", ["host:host-01"])?
+    // Evidencia saliente del caso: una alerta enlazada (lo que pinta el
+    // grafo del caso y la columna «nodos» de la bandeja). El dato del nodo
+    // es JSON válido: el generador de informes lo parsea.
+    let alerta = graph.add_node(
+        mamori.core.NODE_TYPE_ALERT,
+        "{\"rule\": \"run_keys\", \"host\": \"host-01\"}",
+        "watch",
+    )?
+    graph.add_edge(mamori.core.EdgeSpec {
+        source_id: "MAM-0137",
+        target_id: alerta.id.clone(),
+        relation: "tiene evidencia",
+        agent: "watch",
+    })?
+    let gate = mamori.core.ApprovalGate {
+        graph: graph,
+        audit: mamori.core.AuditLog { path: audit_path },
+        policy: mamori.core.PolicyEngine.new(),
+    }
+    let iso = gate.propose(
+        mamori.core.ProposalSpec {
+            case_id: "MAM-0137",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        },
+        Option.None,
+        Option.None,
+        "contain",
+    )?
+    gate.propose(
+        mamori.core.ProposalSpec {
+            case_id: "MAM-0137",
+            action_type: "block_indicator",
+            target_type: "indicator",
+            target_id: "indicator-01",
+        },
+        Option.None,
+        Option.None,
+        "contain",
+    )?
+    // Borrador Sigma como EngineerDraft en nodo de regla (lo que consume
+    // Cobertura purple): tipo por contenido del texto de la regla.
+    let sigma = "title: persistencia vía Run Keys\nstatus: test\nlogsource:\n  category: process_creation\n"
+    gate.graph.add_node(
+        mamori.core.NODE_TYPE_RULE,
+        std.json.encode(mamori.agents.EngineerDraft {
+            task_id: "tarea-1",
+            draft: sigma,
+            findings: "Run Keys sin orden",
+        }),
+        "harden",
+    )?
+    iso.id.clone()
+}
+
+/// Siembra la interfaz mínima en MemFs (lo que sirve la lista blanca).
+priv fn seed_ui() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("ui/assets")?
+    std.sys.Fs.make_dir_all("ui/logos")?
+    std.sys.write_text("ui/index.html", "<!doctype html><html><body>Mamori</body></html>")?
+    std.sys.write_text("ui/assets/styles.css", "body { margin: 0 }")?
+    std.sys.write_text("ui/assets/app.js", "// interfaz")?
+    std.sys.write_text(
+        "ui/logos/mamori_isotipo.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 320\"></svg>",
+    )?
+    std.sys.write_text(
+        "ui/logos/mamori_minimo.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 320\"></svg>",
+    )?
+}
+
+test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría, cobertura, matriz, integraciones, política, informe)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let iso_id = seed("web.db")?
+        seed_ui()?
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // --- estado: KPIs honestos (nunca se dice «íntegra» sin verificar)
+        let r = srv.get("/api/estado")
+        assert r.status == 200u16
+        let est: mamori.web.EstadoView = r.json()?
+        assert est.casos_activos == 1u64
+        assert est.esperando_aprobacion == 2u64
+        assert est.reglas_borrador == 1u64
+        assert est.cadena.intacta
+        assert est.cadena.entradas == 2u64
+        assert est.agentes.len() >= 1u64
+        assert est.detecciones.len() == 1u64
+        assert est.sincronizado.len() > 0
+
+        // --- casos: fila con estado vivo y gravedad «Sin clasificar» (None)
+        let r2 = srv.get("/api/casos")
+        assert r2.status == 200u16
+        let rows: Vec<mamori.web.CaseRow> = r2.json()?
+        assert rows.len() == 1u64
+        assert rows[0].case_id == "MAM-0137"
+        assert rows[0].estado == "Abierto"
+        assert rows[0].estado_tono == "warn"
+        assert rows[0].gravedad == Option.None
+        assert rows[0].nodos == 1u64
+
+        // --- detalle del caso: grafo, timeline y propuesta viva
+        let r3 = srv.get("/api/casos/MAM-0137")
+        assert r3.status == 200u16
+        let caso: mamori.web.CasoView = r3.json()?
+        assert caso.case_id == "MAM-0137"
+        assert caso.attack_version == "v20.2"
+        assert caso.atlas_version == "v2026.12"
+        assert caso.nodos.len() == 2u64
+        assert caso.propuesta.is_some()
+        assert caso.timeline.len() == 2u64
+
+        // --- caso inexistente: 404 con forma estable {error, detalle}
+        let r4 = srv.get("/api/casos/NOPE")
+        assert r4.status == 404u16
+        let e4: mamori.web.ErrorView = r4.json()?
+        assert e4.error == "caso-no-encontrado"
+
+        // --- aprobaciones: pendientes primero, estado vivo desde el log
+        let r5 = srv.get("/api/aprobaciones")
+        assert r5.status == 200u16
+        let ap: Vec<mamori.web.AprobacionView> = r5.json()?
+        assert ap.len() == 2u64
+        assert ap[0].status == "proposed"
+        assert ap[0].action_type == "isolate_host"
+        assert ap[0].nivel == 2u64
+        assert ap[0].reversible
+        assert ap[0].caso_existe
+        assert ap[0].target_id == "host-01"
+        assert ap[0].id == iso_id
+
+        // --- aprobador prohibido: 403 (ni modelos ni modos automáticos)
+        let r6 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/aprobar",
+            mamori.web.PeticionDecision { approver: "watch" },
+        )
+        assert r6.status == 403u16
+        let e6: mamori.web.ErrorView = r6.json()?
+        assert e6.error == "aprobador-prohibido"
+
+        // --- aprobación humana: decisión registrada en el log firmado
+        let r7 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/aprobar",
+            mamori.web.PeticionDecision { approver: "ana" },
+        )
+        assert r7.status == 200u16
+        let d7: mamori.web.DecisionView = r7.json()?
+        assert d7.ok
+        assert d7.status == "approved"
+        assert d7.approver == Option.Some("ana")
+
+        // --- re-aprobar: estado inválido (409)
+        let r8 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/aprobar",
+            mamori.web.PeticionDecision { approver: "ana" },
+        )
+        assert r8.status == 409u16
+        let e8: mamori.web.ErrorView = r8.json()?
+        assert e8.error == "estado-invalido"
+
+        // --- denegar la segunda propuesta
+        let r9 = srv.get("/api/aprobaciones")
+        let ap2: Vec<mamori.web.AprobacionView> = r9.json()?
+        assert ap2.len() == 1u64
+        let r10 = srv.post_json(
+            "/api/aprobaciones/${ap2[0].id}/denegar",
+            mamori.web.PeticionDecision { approver: "ana" },
+        )
+        assert r10.status == 200u16
+        let d10: mamori.web.DecisionView = r10.json()?
+        assert d10.status == "denied"
+
+        // --- sin pendientes: la web solo pinta lo que espera decisión
+        let r11 = srv.get("/api/aprobaciones")
+        let ap3: Vec<mamori.web.AprobacionView> = r11.json()?
+        assert ap3.len() == 0u64
+
+        // --- auditoría: cadena íntegra, sin firmar, actor con equivalencia
+        let r12 = srv.get("/api/auditoria")
+        assert r12.status == 200u16
+        let au: mamori.web.AuditView = r12.json()?
+        assert au.total == 4u64
+        assert au.cadena.intacta
+        assert !au.cadena.firmada
+        assert au.entradas[0].actor == "contain"
+        assert au.entradas[2].actor == "ana"
+
+        // --- verificación viva de la cadena (POST sin cuerpo)
+        let r13 = srv.call(http.TestReq.post("/api/auditoria/verificar"))
+        assert r13.status == 200u16
+        let v13: mamori.web.VerifyOk = r13.json()?
+        assert v13.ok
+        assert v13.intacta
+        assert v13.entradas == 4u64
+
+        // --- cobertura purple: laboratorio apagado, borrador inerte
+        let r14 = srv.get("/api/cobertura")
+        assert r14.status == 200u16
+        let cob: mamori.web.CoberturaView = r14.json()?
+        assert cob.ejecutadas == 0u64
+        assert cob.borradores.len() == 1u64
+        assert cob.borradores[0].tipo == "Sigma"
+        assert cob.borradores[0].status == "test"
+        assert cob.laboratorio.len() > 0
+
+        // --- matriz: sin corpus aprovisionado las celdas no se pintan
+        let r15 = srv.get("/api/matriz")
+        assert r15.status == 200u16
+        let mx: mamori.web.MatrizView = r15.json()?
+        assert !mx.corpus_disponible
+        assert mx.attack_version == "v20.2"
+        assert mx.atlas_version == "v2026.12"
+
+        // --- integraciones: 5 adaptadores (YARA v1.0) y 4 productos
+        let r16 = srv.get("/api/integraciones")
+        assert r16.status == 200u16
+        let intg: mamori.web.IntegracionesView = r16.json()?
+        assert intg.adaptadores.len() == 5u64
+        let yara_ver: Option<str> = Option.None
+        for a in intg.adaptadores {
+            if a.nombre == "yara" {
+                yara_ver = a.version.clone()
+            }
+        }
+        assert yara_ver == Option.Some("v1.0")
+        assert intg.agentes.len() == 4u64
+
+        // --- política: 4 niveles, nivel 3 apagado, registro como fuente
+        let r17 = srv.get("/api/politica")
+        assert r17.status == 200u16
+        let pol: mamori.web.PoliticaView = r17.json()?
+        assert pol.niveles.len() == 4u64
+        assert pol.niveles[3].estado == "Apagado"
+        assert pol.niveles[3].estado_tono == "alert"
+        assert pol.acciones.len() == mamori.core.all_action_specs().len()
+        assert pol.limites.len() == 3u64
+        assert pol.reglas_fijas.len() >= 4u64
+        assert pol.alcance.len() == 1u64
+        assert pol.alcance[0] == "host:host-01"
+
+        // --- informe: markdown desde el grafo, pie con versiones
+        let r18 = srv.get("/api/informe/MAM-0137")
+        assert r18.status == 200u16
+        let inf: mamori.web.InformeView = r18.json()?
+        assert inf.case_id == "MAM-0137"
+        assert inf.markdown.len() > 0
+        assert inf.attack_version == "v20.2"
+        assert inf.cadena_hasta == Option.Some(4u64)
+        assert !inf.corpus_disponible
+
+        let r19 = srv.get("/api/informe/NOPE")
+        assert r19.status == 404u16
+
+        let r20 = srv.get("/api/informe/MAM-0137/markdown")
+        assert r20.status == 200u16
+        let md = r20.body_text()?
+        assert md.len() > 0
+
+        // --- interfaz estática: lista blanca y 404 fuera de ella
+        let r21 = srv.get("/")
+        assert r21.status == 200u16
+        assert r21.body_text()?.contains("Mamori")
+        let r22 = srv.get("/assets/styles.css")
+        assert r22.status == 200u16
+        let r23 = srv.get("/assets/evil.exe")
+        assert r23.status == 404u16
+        let r24 = srv.get("/logos/mamori_isotipo")
+        assert r24.status == 200u16
+        let r25 = srv.get("/logos/evil")
+        assert r25.status == 404u16
+        let r26 = srv.get("/favicon.svg")
+        assert r26.status == 200u16
+    }
+}
+
+test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado vacío honesto" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.web.WebFiles("vacio.db", "ui-falta", Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let r = srv.get("/")
+        assert r.status == 500u16
+        let e: mamori.web.ErrorView = r.json()?
+        assert e.error == "ui-no-aprovisionada"
+        // Grafo inexistente: ceros honestos, no un error (denegar por
+        // defecto se aplica a las acciones, no a la lectura vacía).
+        let r2 = srv.get("/api/estado")
+        assert r2.status == 200u16
+        let est: mamori.web.EstadoView = r2.json()?
+        assert est.casos_activos == 0u64
+        assert est.cadena.entradas == 0u64
+        assert est.cadena.intacta
+    }
+}

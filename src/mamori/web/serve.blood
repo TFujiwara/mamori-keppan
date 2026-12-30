@@ -1,0 +1,65 @@
+// =============================================================================
+// Servidor web de Mamori — blood run mamori.web.serve.main
+//
+// Sirve la interfaz (SPA estática) y la API JSON sobre el mismo puerto,
+// bind a 127.0.0.1 (la interfaz nunca se expone a la red sin decisión
+// explícita del operador).
+//
+// Variables de entorno (todas opcionales, con defaults sensatos):
+//   MAMORI_DB         ruta del grafo JSONL (default: ./mamori.db)
+//   MAMORI_AUDIT_KEY  clave de firma en texto (default: sin firma)
+//   MAMORI_PORT       puerto local (default: 8765)
+//   MAMORI_UI         directorio de la interfaz (default: ./src/mamori/web/ui)
+// =============================================================================
+
+namespace mamori.web
+
+/// Fallos de arranque (configuración inválida).
+pub enum ServeConfigError {
+    /// Una variable de entorno no tiene el valor esperado.
+    Bad { detail: str }
+}
+
+pub fn main() -> u8
+needs {
+    std.sys.Host,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+}
+fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
+    let db = std.sys.Env.var_non_empty("MAMORI_DB") ?? "mamori.db"
+    let audit_key_str = std.sys.Env.var_non_empty("MAMORI_AUDIT_KEY") ?? ""
+    // Igual que el CLI: la clave llega como texto crudo del operador.
+    let signing_key: Option<Vec<u8>> = if audit_key_str.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(std.bytes.of_str(audit_key_str))
+    }
+    let ui_dir = std.sys.Env.var_non_empty("MAMORI_UI") ?? "./src/mamori/web/ui"
+    let port_str = std.sys.Env.var_non_empty("MAMORI_PORT") ?? "8765"
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+        std.Malformed { .. } =>
+            fail ServeConfigError.Bad { detail: "MAMORI_PORT no es un puerto válido" },
+        std.Overflow { .. } => fail ServeConfigError.Bad { detail: "MAMORI_PORT demasiado grande" },
+    }
+    let port: u16 = if port_u64 > 65535u64 {
+        fail ServeConfigError.Bad { detail: "MAMORI_PORT fuera de rango (1-65535)" }
+    } else {
+        port_u64.to_u16()
+    }
+
+    // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
+    provide {
+        mamori.web.WebFiles(db, ui_dir, signing_key),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        std.sys.Stdio.write_out(
+            "Mamori · http://127.0.0.1:${port} · grafo ${db} · Ctrl-C para salir\n",
+        )?
+        http.serve(port)?
+    }
+    0u8
+}

@@ -1,0 +1,120 @@
+/// Adaptador Sigma — validación y borradores (puerto parcial de
+/// src/mamori/adapters/sigma/client.py; la fase 4 del puerto añade lectura y
+/// listado de ficheros en rules/).
+///
+/// Mamori nunca despliega reglas en el SIEM: los borradores salen con
+/// `status: test` para revisión humana (documento de diseño, fase 3:
+/// ingeniería de detecciones). Las funciones de este fichero son puras sobre
+/// el Doc del paquete yaml: testeables sin disco.
+namespace mamori.adapters.sigma
+
+/// Campos exigidos por la especificación Sigma más los que exige
+/// CONTRIBUTING.md (author, date, description).
+pub fn required_fields() -> Vec<str> {
+    let f = Vec.new<str>()
+    f.push("title")
+    f.push("logsource")
+    f.push("detection")
+    f.push("author")
+    f.push("date")
+    f.push("description")
+    f
+}
+
+/// Devuelve la lista de problemas de la regla en `root` de `doc`; vacía
+/// significa válida (puerto fiel de SigmaAdapter.validate).
+///
+/// El chequeo de "ausente" replica el `not rule.get(field)` de Python: una
+/// clave que falta, una colección vacía o una cadena vacía cuentan como
+/// ausentes.
+pub fn validate_rule(doc: yaml.Doc, root: yaml.NodeId) -> Vec<str> {
+    let problems: Vec<str> = Vec.new<str>()
+    for field in required_fields() {
+        match yaml.Doc.get(doc, root, field) {
+            .Some(id) => match yaml.Doc.kind(doc, id) {
+                .Map => {
+                    if yaml.Doc.child_count(doc, id) == 0 {
+                        problems.push("falta el campo '${field}'")
+                    }
+                }
+                .Seq => {
+                    if yaml.Doc.child_count(doc, id) == 0 {
+                        problems.push("falta el campo '${field}'")
+                    }
+                }
+                .Scalar => match yaml.Doc.as_str(doc, id) {
+                    .Some(s) => {
+                        if s.is_empty() {
+                            problems.push("falta el campo '${field}'")
+                        }
+                    }
+                    .None => problems.push("falta el campo '${field}'"),
+                },
+                _ => (),
+            },
+            .None => problems.push("falta el campo '${field}'"),
+        }
+    }
+    // logsource debe ser un diccionario.
+    match yaml.Doc.get(doc, root, "logsource") {
+        .Some(id) => {
+            if yaml.Doc.kind(doc, id) != .Map {
+                problems.push("'logsource' debe ser un diccionario")
+            }
+        }
+        .None => (),
+    }
+    // detection debe ser un diccionario no vacío.
+    match yaml.Doc.get(doc, root, "detection") {
+        .Some(id) => match yaml.Doc.kind(doc, id) {
+            .Map => {
+                if yaml.Doc.child_count(doc, id) == 0 {
+                    problems.push("'detection' está vacío")
+                }
+            }
+            _ => problems.push("'detection' debe ser un diccionario"),
+        },
+        .None => (),
+    }
+    // level (opcional) debe ser uno de los válidos.
+    match yaml.Doc.get(doc, root, "level") {
+        .Some(id) => {
+            let valid = match yaml.Doc.as_str(doc, id) {
+                .Some(s) => s == "low" || s == "medium" || s == "high" || s == "critical",
+                .None => false,
+            }
+            if !valid {
+                problems.push("'level' inválido (usa low, medium, high, critical)")
+            }
+        }
+        .None => (),
+    }
+    problems
+}
+
+/// Fuerza `status: test` en el YAML ya normalizado del emisor: sustituye la
+/// línea de nivel superior si existe o la añade al final. Un borrador nunca
+/// se despliega solo — revisión humana — venga del modelo que venga.
+///
+/// Función pura sobre texto emitido: las claves de nivel superior van en
+/// columna 0 y los escalares planos ocupan una línea, así que la sustitución
+/// por línea es exacta.
+pub fn force_status_test(yaml_text: str) -> str {
+    let lines = yaml_text.lines()
+    let out: Vec<str> = Vec.new<str>()
+    let done: bool = false
+    for line in lines {
+        if !done && line.starts_with("status:") {
+            out.push("status: test")
+            done = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !done {
+        out.push("status: test")
+    }
+    let text = std.text.join(out, "\n")
+    text.push("\n")
+    text
+}

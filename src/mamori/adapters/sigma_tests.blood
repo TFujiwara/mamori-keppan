@@ -1,0 +1,73 @@
+/// Tests de la validación Sigma y del force de status (puerto parcial de la
+/// suite del adaptador Sigma). Lógicos puros: parsean YAML con el paquete
+/// yaml, sin disco ni red.
+namespace mamori.adapters.sigma
+
+/// Regla mínima real: los seis campos exigidos.
+const SIGMA_OK: str = "title: Acceso a LSASS\ndescription: detecta acceso directo\nauthor: mamori\ndate: 2026-12-30\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine|contains: 'sekurlsa'\n  condition: selection\n"
+
+/// Parsea y valida; devuelve los problemas (yaml.Error se propaga al test).
+priv fn problems_of(yaml_text: str) -> Vec<str> fails { yaml.Error } {
+    let doc = yaml.parse(yaml_text)?
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(id) => id,
+        .None => return Vec.new<str>(),
+    }
+    validate_rule(doc, root)
+}
+
+test "sigma: la regla mínima válida no tiene problemas" {
+    assert problems_of(SIGMA_OK)?.is_empty()
+}
+
+test "sigma: faltan los campos exigidos" {
+    let problems = problems_of("title: solo titulo\n")?
+    // title presente; faltan los otros cinco (logsource, detection, author,
+    // date, description).
+    assert problems.len() == 5
+    assert problems.contains("falta el campo 'logsource'")
+    assert problems.contains("falta el campo 'detection'")
+    assert problems.contains("falta el campo 'author'")
+}
+
+test "sigma: logsource que no es diccionario" {
+    let text = SIGMA_OK.replace("logsource:\n  category: process_creation", "logsource: plano")
+    let problems = problems_of(text)?
+    assert problems.contains("'logsource' debe ser un diccionario")
+}
+
+test "sigma: detection vacío" {
+    let text = SIGMA_OK.replace(
+        "detection:\n  selection:\n    CommandLine|contains: 'sekurlsa'\n  condition: selection",
+        "detection: {}",
+    )
+    let problems = problems_of(text)?
+    // El chequeo de campos exigidos y el de "no vacío" son independientes
+    // (fiel al original: ambos problemas salen).
+    assert problems.contains("'detection' está vacío")
+    assert problems.contains("falta el campo 'detection'")
+}
+
+test "sigma: level inválido" {
+    let problems = problems_of(SIGMA_OK.replace("condition: selection", "condition: selection\nlevel: ultraviolet"))?
+    assert problems.contains("'level' inválido (usa low, medium, high, critical)")
+}
+
+test "sigma: force_status_test sustituye el status existente" {
+    let out = force_status_test("title: t\nstatus: stable\nlevel: high\n")
+    assert out.contains("status: test")
+    assert !out.contains("status: stable")
+}
+
+test "sigma: force_status_test añade el status ausente" {
+    let out = force_status_test("title: t\n")
+    assert out.contains("status: test")
+    assert out.ends_with("\n")
+}
+
+test "sigma: force_status_test no toca claves anidadas" {
+    let out = force_status_test("detection:\n  status: x\ntitle: t\n")
+    // El status anidado (indentado) no es clave de nivel superior: se conserva.
+    assert out.contains("  status: x")
+    assert out.contains("status: test")
+}

@@ -1,0 +1,50 @@
+/// Tests del agente lector (puerto de la sección reader de la suite Python).
+/// LLM.Mock con palabra clave (mimikatz → análisis de credenciales):
+/// deterministas, sin red.
+namespace mamori.agents
+
+test "reader: tarea de lectura registra hallazgo con procedencia" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Mock } {
+        let graph = mamori.core.CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        graph.create_case("case-001", "objeto de prueba", Vec.new<str>())?
+        let agent = ReaderAgent { graph: graph.clone(), case_id: Option.Some("case-001") }
+        let data = Vec.new<TelemetryDatum>()
+        data.push(TelemetryDatum {
+            key: "alerta",
+            value: "mimikatz detectado en prod-web-server",
+        })
+        let text = agent.execute_task("task-1", "Triaje de alerta", data)?
+        // El mock enruta por palabra clave: mimikatz → análisis de lsass.
+        assert text.contains("lsass")
+        // Hallazgo en el grafo con procedencia completa.
+        let nodes = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ALERT), Option.None)?
+        assert nodes.len() == 1
+        assert nodes[0].source_agent == "reader"
+        assert nodes[0].source_tool == Option.Some("llm")
+        let model = nodes[0].model_used ?? ""
+        assert model == "mock-model"
+        assert graph.verify_chain(nodes[0].id)?
+        // El hallazgo queda unido al caso como evidencia.
+        let related = graph.get_related(nodes[0].id, Option.Some("evidencia de"))?
+        assert related.len() == 1
+        assert related[0].node_type == mamori.core.NODE_TYPE_CASE
+        // data del nodo: task_id, analysis y resumen de claves.
+        let finding = std.json.decode<ReaderFinding>(nodes[0].data)?
+        assert finding.task_id == "task-1"
+        assert finding.analysis == text
+        assert finding.adapter_data_summary.len() == 1
+        assert finding.adapter_data_summary[0] == "alerta"
+    }
+}
+
+test "reader: sin caso no hay arista de evidencia" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Mock } {
+        let graph = mamori.core.CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        let agent = ReaderAgent { graph: graph, case_id: Option.None }
+        let text = agent.execute_task("task-1", "triaje", Vec.new<TelemetryDatum>())?
+        // Sin palabra clave: respuesta limpia del mock.
+        assert text.contains("Análisis completado")
+        // El grafo guarda el hallazgo pero no escribe aristas (no hay caso).
+        assert !std.sys.Fs.exists("edges.jsonl")?
+    }
+}

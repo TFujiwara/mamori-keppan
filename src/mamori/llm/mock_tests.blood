@@ -1,0 +1,47 @@
+/// Tests de los backends LLM de prueba (puerto de la sección mock de la
+/// suite Python). Sin red, deterministas.
+namespace mamori.llm
+
+test "mock: LLM.Mock enruta por palabras clave (plegado de mayúsculas)" {
+    provide { LLM.Mock } {
+        // "SSH" en mayúsculas: el plegado ASCII lo casa.
+        let msgs = Vec.new<Message>()
+        msgs.push(Message { role: "user", content: "intento de SSH contra el servidor" })
+        let r = LLM.chat(msgs)?
+        assert r.text.contains("fuerza bruta")
+        assert r.tokens_used == 50
+        let msgs2 = Vec.new<Message>()
+        msgs2.push(Message { role: "user", content: "MIMIKATZ en prod-web-server" })
+        let r2 = LLM.chat(msgs2)?
+        assert r2.text.contains("lsass")
+        let msgs3 = Vec.new<Message>()
+        msgs3.push(Message { role: "user", content: "telemetría limpia" })
+        let r3 = LLM.chat(msgs3)?
+        assert r3.text.contains("No se detectan indicadores")
+        assert LLM.model_name() == "mock-model"
+    }
+}
+
+test "mock: chat sin mensajes es BadReply (denegar por defecto)" {
+    provide { LLM.Mock } {
+        let outcome = try {
+            let r = LLM.chat(Vec.new<Message>())?
+            r.text
+        } catch {
+            LLMError.BadReply { .. } => "bad",
+            _ => ?,
+        }
+        assert outcome == "bad"
+    }
+}
+
+test "mock: LLM.Fixed devuelve la respuesta proveída" {
+    provide { LLM.Fixed("respuesta concreta", "stub-v1") } {
+        let msgs = Vec.new<Message>()
+        msgs.push(Message { role: "user", content: "cualquier cosa" })
+        let r = LLM.chat(msgs)?
+        assert r.text == "respuesta concreta"
+        assert r.tokens_used == 10
+        assert LLM.model_name() == "stub-v1"
+    }
+}

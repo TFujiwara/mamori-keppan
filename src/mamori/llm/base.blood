@@ -20,6 +20,24 @@ pub struct LLMResult {
     pub tokens_used: u64 = 0
 }
 
+/// Servicio común de backends LLM (puerto del ABC BaseLLM).
+///
+/// Blood no tiene clases abstractas: el servicio + capas es el equivalente
+/// idiomático — los agentes piden `LLM` vía `needs` y quien construye el caso
+/// provee la capa del backend (LLM.Ollama en producción; LLM.Fixed/LLM.Mock
+/// en pruebas). `model_name` da la procedencia del modelo para el grafo del
+/// caso (el equivalente al atributo `model` que Python lee con hasattr).
+///
+/// `chat_stream` queda como característica de transporte (Ollama
+/// stream=true): los agentes del framework son síncronos y nunca transmiten,
+/// así que el contrato del servicio es `chat`.
+pub shareable service LLM {
+    /// Envía un chat y devuelve la respuesta del modelo.
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError }
+    /// Nombre del modelo que responde (procedencia para el grafo del caso).
+    fn model_name() -> str
+}
+
 /// Errores del subsistema LLM, mapeados desde el transporte y el parseo.
 /// Denegar por defecto: una respuesta que no se puede leer es un error, no
 /// texto vacío que el agente podría interpretar.

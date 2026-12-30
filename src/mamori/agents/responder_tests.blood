@@ -1,0 +1,97 @@
+/// Tests del agente de respuesta (puerto de TestResponderAgent de
+/// tests/test_response.py). LLM.Fixed con la propuesta JSON de la suite
+/// Python: deterministas, sin red.
+namespace mamori.agents
+
+/// Propuesta válida del modelo (isolate_host sobre host-01).
+const RESPONDER_VALID_PROPOSAL: str = "\n```json\n{\n  \"action_type\": \"isolate_host\",\n  \"target_type\": \"host\",\n  \"target_id\": \"host-01\",\n  \"params\": {\"reason\": \"actividad maliciosa\"},\n  \"reasoning\": \"el host presenta comportamiento de movimiento lateral\"\n}\n```\n"
+
+/// Puerta con nivel ActApproved y alcance host-01 (como la suite Python),
+/// con el caso ya creado (add_edge valida claves foráneas).
+priv fn responder_gate() -> mamori.core.ApprovalGate
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let policy = mamori.core.PolicyEngine.new()
+    policy.level = mamori.core.PermissionLevel.ActApproved
+    policy.add_scope(mamori.core.ScopeRule { resource_type: "host", resource_id: "host-01" })
+    let gate = mamori.core.ApprovalGate {
+        graph: mamori.core.CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+        audit: mamori.core.AuditLog { path: "audit.jsonl" },
+        policy: policy,
+    }
+    gate.graph.create_case("case-r", "Objetivo de prueba", Vec.new<str>())?
+    gate
+}
+
+test "responder: propuesta válida queda pendiente (ni ejecuta ni aprueba)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(RESPONDER_VALID_PROPOSAL, "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "mimikatz detectado en host-01")?
+        assert proposal.is_some()
+        let node = std.Option.get(proposal)?
+        // Pendiente: el agente NO la ejecuta ni la aprueba — no tiene métodos
+        // para eso (estructural, fiel al original).
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<mamori.core.ProposalData>(node.data)?
+        assert data.action_type == "isolate_host"
+        assert data.target_type == "host"
+        assert data.target_id == "host-01"
+        assert data.status == "proposed"
+        // Evidencia del caso.
+        let related = gate.graph.get_related(node.id, Option.Some("evidencia de"))?
+        assert related.len() == 1
+        assert related[0].node_type == mamori.core.NODE_TYPE_CASE
+    }
+}
+
+test "responder: acción null del modelo devuelve None" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed("```json\n{\"action_type\": null, \"reasoning\": \"nada grave\"}\n```", "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "telemetría limpia")?
+        assert proposal.is_none()
+    }
+}
+
+test "responder: tipo fuera del registro se descarta (denegar por defecto)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed("```json\n{\"action_type\": \"borrar_ledger\", \"target_type\": \"host\", \"target_id\": \"host-01\"}\n```", "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "hallazgos")?
+        assert proposal.is_none()
+    }
+}
+
+test "responder: basura del modelo devuelve None" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed("lo siento, no puedo ayudarte con eso", "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "hallazgos")?
+        assert proposal.is_none()
+    }
+}
+
+test "responder: parse_proposal aísla el JSON entre prosa" {
+    let reply = parse_proposal("prosa ```json\n{\"action_type\": \"isolate_host\", \"target_id\": \"host-01\"}\ncoda")
+    assert reply.is_some()
+    let r = std.Option.get(reply)?
+    let action = r.action_type ?? ""
+    assert action == "isolate_host"
+    let target = r.target_id ?? ""
+    assert target == "host-01"
+    assert r.reasoning.is_none()
+}
+
+test "responder: parse_proposal conserva params como JSON crudo" {
+    let reply = parse_proposal("{\"action_type\": \"block_indicator\", \"params\": {\"ip\": \"10.0.0.1\"}}")
+    let r = std.Option.get(reply)?
+    let params = r.params ?? ""
+    assert params.contains("10.0.0.1")
+}
+
+test "responder: parse_proposal de basura es None" {
+    assert parse_proposal("sin JSON ninguno").is_none()
+    assert parse_proposal("{\"action_type\": ").is_none()
+}

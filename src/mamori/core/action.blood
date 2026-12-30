@@ -92,3 +92,22 @@ pub fn is_reversible(action_type: str) -> bool {
     }
     inverse.inverse_type == action_type
 }
+
+/// El registro explícito completo, en orden de declaración (puerto de
+/// ACTION_REGISTRY.values() de Python): alimenta el prompt del responder y
+/// cualquier iteración sobre el registro.
+pub fn all_action_specs() -> Vec<ActionSpec> {
+    let types = Vec.new<str>()
+    types.push("isolate_host")
+    types.push("unisolate_host")
+    types.push("block_indicator")
+    types.push("unblock_indicator")
+    types.push("disable_account")
+    types.push("enable_account")
+    let specs = Vec.new<ActionSpec>()
+    for t in types {
+        let .Some(s) = get_action_spec(t) else { continue }
+        specs.push(s)
+    }
+    specs
+}

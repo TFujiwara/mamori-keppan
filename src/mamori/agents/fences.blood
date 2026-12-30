@@ -1,0 +1,52 @@
+/// Extracción de bloques cercados (```lang ... ```): utilidad de texto puro
+/// compartida por engineer (yaml) y responder (json).
+///
+/// Puerto sin regex de _extract_yaml (Blood no trae regex): reproduce el
+/// re.search del original — primera cerca con idioma permitido y su cierre;
+/// si no hay ninguna, el texto entero (el original devolvía el texto entero
+/// cuando el regex no casaba).
+namespace mamori.agents
+
+/// Idiomas de cerca aceptados: lang "yaml" admite "", "yaml" y "yml";
+/// lang "json" admite "" y "json" (el grupo opcional del regex original).
+priv fn lang_allowed(lang: str, info: str) -> bool {
+    if info.is_empty() {
+        return true
+    }
+    if lang == "yaml" {
+        return info == "yaml" || info == "yml"
+    }
+    info == "json"
+}
+
+/// Devuelve el contenido de la primera cerca ```lang ... ``` de `text` con
+/// idioma permitido, o `text` entero si no hay ninguna cerca válida.
+pub fn extract_fenced(text: str, lang: str) -> str {
+    let fence: str = "```"
+    loop (p: u64 = 0) {
+        // ¿Hay otra cerca de apertura a partir de p?
+        let open = match try text.find_from(fence, p) {
+            .Ok(i) => i,
+            .Err(_) => break, // no hay más cercas: el texto entero
+        }
+        // Idioma: de después de la cerca hasta el fin de línea (el regex exige
+        // el salto; sin él, esta apertura no casa).
+        let after = open + 3
+        let nl = match try text.find_from("\n", after) {
+            .Ok(i) => i,
+            .Err(_) => continue(after),
+        }
+        let info = text[after..nl].trim()
+        if lang_allowed(lang, info) {
+            // Contenido: desde el salto hasta la primera cerca de cierre.
+            let content_start = nl + 1
+            let close = match try text.find_from(fence, content_start) {
+                .Ok(i) => i,
+                .Err(_) => continue(after), // cerca sin cierre: no casa
+            }
+            return text[content_start..close]
+        }
+        continue(after)
+    }
+    text.clone()
+}

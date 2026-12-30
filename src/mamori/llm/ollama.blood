@@ -77,3 +77,30 @@ pub fn ollama_chat(cfg: OllamaConfig, messages: Vec<Message>) -> LLMResult
     // BadReply (denegar por defecto, sin inventar contenido).
     parse_chat_reply(resp.body.to_str() ?? "")?
 }
+
+/// Capa de producción del servicio LLM: el servicio hablándole a Ollama.
+///
+/// En pruebas se provee LLM.Fixed/LLM.Mock; en producción,
+/// `provide { LLM.Ollama(cfg) }` junto a un http.Client real. El agente no
+/// sabe qué backend hay detrás: solo ve el servicio.
+pub layer LLM.Ollama(move cfg: OllamaConfig): LLM needs { http.Client } {
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError } {
+        // El contrato del servicio es LLMError: el error de transporte se
+        // mapea en la frontera de la capa (denegar por defecto: un fallo de
+        // red es un error, nunca texto vacío que el agente interprete).
+        try {
+            ollama_chat(cfg, messages)?
+        } catch {
+            http.ClientError.Request { .. } => fail LLMError.Network {
+                detail: "fallo de red hacia Ollama"
+            },
+            http.ClientError.Response { .. } => fail LLMError.Network {
+                detail: "la respuesta de Ollama no se pudo leer"
+            },
+            _ => ?,
+        }
+    }
+    fn model_name() -> str {
+        cfg.model.clone()
+    }
+}

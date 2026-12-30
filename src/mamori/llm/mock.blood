@@ -1,0 +1,75 @@
+/// Backends LLM de prueba (puerto de src/mamori/llm/mock.py).
+///
+/// En Python los tests definían stubs con respuesta fija inline en cada
+/// fichero; Blood no permite capas en ficheros de test, así que el stub
+/// parametrizado (LLM.Fixed) vive aquí y los tests lo proveen con su
+/// respuesta. LLM.Mock es el port fiel de MockLLM: determinista por
+/// palabras clave, sin red.
+namespace mamori.llm
+
+/// Plegado ASCII a minúsculas (Blood no trae .lower(); las palabras clave
+/// del mock son ASCII).
+priv fn fold_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        continue(i + 1)
+    }
+    // El plegado solo toca A-Z: la validez UTF-8 se conserva; ?? es tipado.
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Contención sin distinción de mayúsculas (ASCII).
+priv fn contains_folded(haystack: str, needle: str) -> bool {
+    fold_lower(haystack).contains(fold_lower(needle))
+}
+
+/// LLM de pruebas determinista por palabras clave (puerto fiel de MockLLM):
+/// la respuesta depende del contenido del último mensaje.
+pub layer LLM.Mock: LLM {
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError } {
+        if messages.is_empty() {
+            // Denegar por defecto: sin mensaje que analizar no hay respuesta.
+            fail LLMError.BadReply { detail: "chat sin mensajes" }
+        }
+        let last = messages[messages.len() - 1].clone()
+        let text = last.content
+        if contains_folded(text, "brute force") || contains_folded(text, "ssh") {
+            LLMResult {
+                text: "Se ha detectado un intento de fuerza bruta contra el servicio SSH. El origen es 192.168.1.100. Se observan múltiples fallos de autenticación en un periodo corto. Esto coincide con la técnica T1110 de MITRE ATT&CK.",
+                tokens_used: 50,
+            }
+        } else if contains_folded(text, "mimikatz") || contains_folded(text, "lsass") {
+            LLMResult {
+                text: "Se observa actividad sospechosa en la memoria del proceso lsass.exe. Posible intento de volcado de credenciales (Credential Dumping, T1003). El artefacto detectado es un comando de PowerShell no firmado.",
+                tokens_used: 50,
+            }
+        } else {
+            LLMResult {
+                text: "Análisis completado. No se detectan indicadores críticos de compromiso en la telemetría proporcionada.",
+                tokens_used: 50,
+            }
+        }
+    }
+    fn model_name() -> str {
+        "mock-model"
+    }
+}
+
+/// LLM de pruebas con respuesta fija (sustituye a los _StubLLM inline de la
+/// suite Python): el test provee la respuesta y el nombre del modelo.
+pub layer LLM.Fixed(reply: str, model: str): LLM {
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError } {
+        LLMResult {
+            text: reply.clone(),
+            tokens_used: 10,
+        }
+    }
+    fn model_name() -> str {
+        model.clone()
+    }
+}

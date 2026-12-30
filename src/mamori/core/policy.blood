@@ -46,6 +46,12 @@ pub struct PolicyEngine {
     priv action_timestamps: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
 }
 
+/// Constructor: PolicyEngine solo se construye dentro de su namespace (tiene
+/// un campo priv); quien venga de otro namespace usa esta función.
+pub fn PolicyEngine.new() -> PolicyEngine {
+    PolicyEngine {}
+}
+
 /// ¿El nivel actual del caso permite la acción requerida?
 /// Automate con `automate_disabled` se niega siempre, por alto que sea el nivel.
 pub fn PolicyEngine.check_level(e: PolicyEngine, required: PermissionLevel) -> bool {

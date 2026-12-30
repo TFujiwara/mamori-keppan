@@ -1,0 +1,177 @@
+/// Tests del adaptador Wazuh (puerto del contrato de WazuhAdapter en
+/// src/mamori/adapters/cliente.py).
+///
+/// Sin red: Client.Stub determinista. Cubre el contrato que el puerto hereda
+/// del Python: autenticación con credenciales JSON y token en data.token,
+/// GET con Authorization Bearer y params, get_alert sobre alerts/<id>,
+/// denegación de escritura y errores tipados de status/cuerpo.
+namespace mamori.adapters.wazuh
+
+/// Config de prueba (usuario/contraseña propios, puerto por defecto).
+priv fn cfg_test() -> WazuhConfig {
+    WazuhConfig {
+        host: "wazuh.local",
+        user: "analyst",
+        password: "s3cret",
+        ..WazuhConfig {
+            host: "wazuh.local",
+            user: "analyst",
+            password: "s3cret",
+        }
+    }
+}
+
+/// Devuelve el header Authorization de una petición registrada.
+priv fn auth_of(reqs: Vec<http.ClientRequest>) -> str {
+    if reqs.is_empty() {
+        return ""
+    }
+    let req = reqs[0].clone()
+    match http.ClientHeaders.get(req.headers, "Authorization") {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+}
+
+test "wazuh: authenticate hace POST con credenciales y devuelve el token" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"TOKEN123\"}}",
+                ),
+            ],
+        })
+    } {
+        let token = authenticate(cfg_test())?
+        assert token == "TOKEN123"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].clone().url == "https://wazuh.local:55000/security/user/auth"
+        // El cuerpo lleva las credenciales JSON (fiel al json= de httpx).
+        let body = match reqs[0].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<AuthRequest>(body) {
+            .Ok(r) => r,
+            .Err(_) => AuthRequest { username: "", password: "" },
+        }
+        assert sent.username == "analyst"
+        assert sent.password == "s3cret"
+    }
+}
+
+test "wazuh: read hace GET con Bearer y params" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/alerts/001" },
+                    200,
+                    "{\"id\": \"001\"}",
+                ),
+            ],
+        })
+    } {
+        let params = Vec.new<(str, str)>()
+        params.push(("size", "5"))
+        let out = read(cfg_test(), "TOKEN123", "alerts/001", params)?
+        assert out == "{\"id\": \"001\"}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert auth_of(reqs) == "Bearer TOKEN123"
+        assert reqs[0].clone().url == "https://wazuh.local:55000/alerts/001?size=5"
+    }
+}
+
+test "wazuh: get_alert consulta alerts/<id>" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/alerts/42" },
+                    200,
+                    "{\"id\": \"42\"}",
+                ),
+            ],
+        })
+    } {
+        let out = get_alert(cfg_test(), "TOKEN123", "42")?
+        assert out == "{\"id\": \"42\"}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].clone().url == "https://wazuh.local:55000/alerts/42"
+    }
+}
+
+test "wazuh: la configuración trae los defaults del original" {
+    let cfg = WazuhConfig { host: "wazuh.local", ..WazuhConfig { host: "wazuh.local" } }
+    assert cfg.user == "mamori"
+    assert cfg.password == ""
+    assert cfg.port == 55_000
+}
+
+test "wazuh: status no-2xx es WazuhError.Http" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    401,
+                    "unauthorized",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            authenticate(cfg_test())?
+            "ok"
+        } catch {
+            WazuhError.Http { .. } => "http",
+            _ => ?,
+        }
+        assert outcome == "http"
+    }
+}
+
+test "wazuh: respuesta de auth ilegible es BadResponse" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "no-es-json",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            authenticate(cfg_test())?
+            "ok"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            _ => ?,
+        }
+        assert outcome == "bad"
+    }
+}
+
+test "wazuh: la escritura está denegada por defecto" {
+    let outcome = try {
+        write()?
+        "ok"
+    } catch {
+        WazuhError.WriteDenied { .. } => "denegado",
+        _ => ?,
+    }
+    assert outcome == "denegado"
+}

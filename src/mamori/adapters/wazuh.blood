@@ -1,0 +1,169 @@
+/// Adaptador de Wazuh — consultas al API del SIEM (puerto de
+/// src/mamori/adapters/cliente.py, WazuhAdapter).
+///
+/// Nivel 0: solo lectura. La escritura al SIEM no existe: denegar por defecto
+/// (`write` siempre falla) — las acciones de nivel 2 pasan por ApprovalGate
+/// con un adaptador de acción. Las funciones son puras sobre configuración y
+/// texto; el transporte es http.Client (capa Live en producción, Client.Stub
+/// en pruebas).
+///
+/// Autenticación: POST a /security/user/auth con usuario/contraseña; la
+/// respuesta trae el token en data.token. El original cacheaba el token en la
+/// instancia (`self._token`); Blood no tiene estado mutable en funciones, así
+/// que el puerto conserva la intención de otra manera: `authenticate` devuelve
+/// el token y quien llama lo reutiliza en cada `read` (autenticar una vez,
+/// reutilizar — el cache vivo pasa a ser del llamador).
+///
+/// `verify_ssl` del original (certificados autofirmados del homelab) vive en
+/// la capa de transporte (TLS de http.Client.Live), no en el adaptador.
+namespace mamori.adapters.wazuh
+
+/// Errores del adaptador Wazuh (fiel a HTTPError/PermissionError del
+/// original, tipados).
+@derive(std.Eq, std.Show)
+pub enum WazuhError {
+    /// El servidor respondió con un status no-2xx (raise_for_status).
+    Http { status: u16, detail: str }
+    /// El cuerpo de la respuesta no se pudo leer/parsear.
+    BadResponse { detail: str }
+    /// La escritura al SIEM no existe en el adaptador de nivel 0.
+    WriteDenied { detail: str }
+}
+
+/// Configuración del adaptador (host + puerto + credenciales de la API).
+pub struct WazuhConfig {
+    /// Host del manager Wazuh (sin esquema ni barra final).
+    pub host: str
+    /// Puerto de la API (el original usaba 55000).
+    pub port: u64 = 55_000
+    /// Usuario de la API (el original: "mamori").
+    pub user: str = "mamori"
+    /// Contraseña del usuario.
+    pub password: str = ""
+}
+
+/// Payload de autenticación (wire): username/password.
+@derive(std.Json)
+pub struct AuthRequest {
+    pub username: str
+    pub password: str
+}
+
+/// Parte "data" de la respuesta de autenticación (wire).
+@derive(std.Json)
+pub struct AuthData {
+    pub token: str
+}
+
+/// Respuesta completa de /security/user/auth (wire).
+@derive(std.Json)
+pub struct AuthReply {
+    pub data: AuthData
+}
+
+/// Añade `key=value` codificado a la query (fiel a params=dict de httpx):
+/// percent-encoding RFC 3986, como el encoder de query de httpx. push_query
+/// asume que la URL ya trae su `?` o `&`: read completa la URL con `?` antes
+/// del primer parámetro y `&` entre parámetros.
+priv fn add_param(url: str, key: str, value: str) -> str {
+    let out: str = url.clone()
+    std.url.push_query(mut out, key, value, std.url.QueryEncoding.Percent)
+    out
+}
+
+/// Autentica contra el API y devuelve el token (fiel a _ensure_auth).
+///
+/// Denegar por defecto: status no-2xx es WazuhError.Http; una respuesta
+/// ilegible o sin token es BadResponse (el original moría con KeyError —
+/// aquí es un error tipado, nunca un token vacío que el adaptador podría
+/// usar como si fuera válido).
+pub fn authenticate(cfg: WazuhConfig) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    let url = "https://${cfg.host}:${cfg.port}/security/user/auth"
+    let payload = std.json.encode(AuthRequest {
+        username: cfg.user.clone(),
+        password: cfg.password.clone(),
+    })
+    let resp = http.Client.post(url, http.ClientBody.Json { data: payload })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail WazuhError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    // Cuerpo no-UTF8: denegar por defecto en vez de interpretar basura.
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail WazuhError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    let decoded = try std.json.decode<AuthReply>(text)
+    let reply = match decoded {
+        .Ok(r) => r,
+        .Err(_) => fail WazuhError.BadResponse {
+            detail: "respuesta de autenticación ilegible",
+        },
+    }
+    reply.data.token
+}
+
+/// GET a una ruta de la API con el token Bearer (read del original).
+///
+/// La query es la ruta completa de la API (`alerts/001`,
+/// `agents?search=...`); llega de datos internos, no del usuario final, como
+/// en el Python. params se añaden codificados (fiel a params=dict de httpx).
+pub fn read(cfg: WazuhConfig, token: str, query: str, params: Vec<(str, str)>) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    let url = "https://${cfg.host}:${cfg.port}/${query}"
+    for i in 0..params.len() {
+        let kv = params[i].clone()
+        if i == 0 {
+            url.push("?")
+        } else {
+            url.push("&")
+        }
+        url = add_param(url, kv.0, kv.1)
+    }
+    let headers = Vec.new<(str, str)>()
+    let bearer: str = "Bearer "
+    bearer.push(token)
+    headers.push(("Authorization", bearer))
+    let resp = http.Client.get(
+        url,
+        http.RequestOptions {
+            headers: headers,
+            ..http.RequestOptions {}
+        },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        fail WazuhError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail WazuhError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    text
+}
+
+/// Lee una alerta por su id (get_alert del original: read("alerts/<id>")).
+pub fn get_alert(cfg: WazuhConfig, token: str, alert_id: str) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    read(cfg, token, "alerts/${alert_id}", Vec.new<(str, str)>())?
+}
+
+/// Escritura al SIEM: DENEGADO por defecto (fiel al write() del original,
+/// que lanzaba PermissionError). Las acciones de respuesta requieren un
+/// adaptador de nivel 2 con aprobación humana.
+pub fn write() -> () fails { WazuhError } {
+    fail WazuhError.WriteDenied {
+        detail: "este adaptador no tiene permisos de escritura; las acciones de respuesta requieren un adaptador de nivel 2 con aprobación humana",
+    }
+}

@@ -1,0 +1,413 @@
+/// Módulo de recepción de alertas — el método que decide el operador.
+///
+/// Dos piezas componen el «crear alertas en Wazuh + decidir el método de
+/// recepción»:
+///
+/// 1. `index_alert` (nivel 2, con puerta): registra la alerta en el
+///    almacén del SIEM (indexer) para que quede visible en los
+///    dashboards y sea trazable. Es la única vía de escritura — los
+///    adaptadores de lectura (wazuh/opensearch) siguen denegando la
+///    escritura — y solo la llama el flujo de aprobación (ApprovalGate):
+///    la acción propuesta se ejecuta con aprobación humana y su registro
+///    como alerta sigue el mismo ritmo.
+///
+/// 2. `Notifier` (entrega): log (stdout), webhook (HTTP POST) o correo
+///    (relay SMTP). El método lo decide el entorno al arrancar
+///    (`Notifier.Auto` + `notify_config_from_env`); denegar por defecto:
+///    un método desconocido es UnknownMethod y un fallo de transporte es
+///    Transport — nunca un «entregado» en silencio.
+///
+/// Transporte de correo: conversación SMTP sobre std.sys.Net (saludo,
+/// EHLO, MAIL FROM, RCPT TO, DATA, QUIT), cada respuesta verificada por
+/// su código. SMTP AUTH no existe en este incremento: los relays del
+/// homelab (localhost/LAN) no lo exigen; se añade cuando aparezca un
+/// relay con credenciales (el base64 vive en std.enc).
+namespace mamori.notify
+
+/// Errores de la recepción de alertas (tipados, denegar por defecto).
+@derive(std.Eq, std.Show)
+pub enum NotifyError {
+    /// El método de recepción configurado no es reconocido.
+    UnknownMethod { detail: str }
+    /// El transporte (webhook/SMTP/stdout) falló.
+    Transport { detail: str }
+}
+
+/// Borrador de alerta (lo que Mamori propone registrar y entregar).
+@derive(std.Json, std.Show)
+pub struct AlertDraft {
+    /// Título legible de la alerta.
+    pub title: str
+    /// Severidad (informational, low, medium, high, critical...).
+    pub severity: str
+    /// Descripción con la evidencia (cita hechos, no da órdenes).
+    pub description: str
+    /// Agente afectado (si la telemetría lo identifica).
+    pub agent_id: Option<str>
+    /// Técnicas MITRE ATT&CK mapeadas.
+    pub techniques: Vec<str>
+    /// Qué producto generó la alerta (watch, hunt, harden, contain, chat).
+    pub source: str
+}
+
+/// Cuerpo de la alerta (procedencia + regla de datos hostiles: el cuerpo
+/// cita hechos, no da órdenes — el receptor decide).
+pub fn alert_body(draft: AlertDraft) -> str {
+    let agent: str = match draft.agent_id {
+        .Some(a) => a.clone(),
+        .None => "desconocido",
+    }
+    let tech = std.text.join(draft.techniques, ", ")
+    "[mamori][${draft.severity}] ${draft.title}\n${draft.description}\nAgente afectado: ${agent}\nTécnicas MITRE: ${tech}\nOrigen: ${draft.source}"
+}
+
+/// Bloque DATA del correo (cabeceras + cuerpo + punto finalizador).
+/// Denegar por defecto: sin destinatario no hay nada que entregar.
+pub fn smtp_data(draft: AlertDraft, cfg: EmailConfig) -> str
+    fails { NotifyError }
+{
+    if cfg.to.len() == 0 {
+        fail NotifyError.Transport {
+            detail: "el email de alerta no tiene destinatario",
+        }
+    }
+    let to_list = std.text.join(cfg.to, ", ")
+    let body = alert_body(draft)
+    "Subject: [Mamori] ${draft.title}\r\nFrom: ${cfg.from}\r\nTo: ${to_list}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}\r\n."
+}
+
+/// ¿La respuesta SMTP empieza por el código esperado? (prefijo: las
+/// respuestas multi-línea de EHLO empiezan por «250-», y el chequeo es
+/// laxo a propósito — un relay estricto responde «250 » en la última).
+pub fn smtp_ok(reply: str, code: str) -> bool {
+    reply.len() >= code.len() && reply[0..code.len()] == code
+}
+
+/// Envío por webhook (HTTP POST con el payload JSON). Lo comparten
+/// Notifier.Webhook y Notifier.Auto. Denegar por defecto: fallo de red o
+/// status no-2xx son Transport — nunca un «entregado» en silencio.
+pub fn webhook_deliver(url: str, draft: AlertDraft) -> ()
+    needs { http.Client }
+    fails { NotifyError }
+{
+    let payload = std.json.encode(draft)
+    let resp = try { http.Client.post(url, http.ClientBody.Json { data: payload })? }
+        catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+                fail NotifyError.Transport { detail: "el webhook no respondió" },
+        }
+    if resp.status < 200 || resp.status >= 300 {
+        fail NotifyError.Transport {
+            detail: "el webhook respondió con status ${resp.status}",
+        }
+    }
+}
+
+/// Envía una línea CRLF al servidor SMTP.
+priv fn send_line(fd: std.os.Fd, line: str) -> ()
+    needs { std.sys.Net }
+    fails { NotifyError }
+{
+    let payload: str = "${line}\r\n"
+    try { std.sys.Net.send(fd, std.bytes.of_str(payload))? }
+        catch {
+            std.sys.IoError { .. } => fail NotifyError.Transport {
+                detail: "no se pudo escribir en el servidor SMTP",
+            },
+        }
+}
+
+/// Lee una respuesta y comprueba su código (denegar por defecto: respuesta
+/// inesperada, ilegible o conexión cerrada son Transport).
+priv fn expect_reply(fd: std.os.Fd, code: str) -> ()
+    needs { std.sys.Net }
+    fails { NotifyError }
+{
+    let buf = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv(fd, mut buf)? }
+        catch {
+            std.sys.IoError { .. } => fail NotifyError.Transport {
+                detail: "el servidor SMTP no respondió",
+            },
+        }
+    if n == 0 {
+        fail NotifyError.Transport {
+            detail: "el servidor SMTP cerró la conexión",
+        }
+    }
+    let reply = try { std.bytes.Bytes.to_str(buf)? }
+        catch {
+            std.Malformed { .. } => fail NotifyError.Transport {
+                detail: "la respuesta SMTP no es UTF-8",
+            },
+        }
+    if !smtp_ok(reply, code) {
+        fail NotifyError.Transport {
+            detail: "respuesta SMTP inesperada: se esperaba ${code}",
+        }
+    }
+}
+
+/// Entrega por SMTP: conversación completa (saludo → EHLO → MAIL FROM →
+/// RCPT TO por destinatario → DATA → bloque → QUIT), cada respuesta
+/// verificada por código. Lo comparten Notifier.Email y Notifier.Auto.
+priv fn smtp_deliver(cfg: EmailConfig, draft: AlertDraft) -> ()
+    needs { std.sys.Net }
+    fails { NotifyError }
+{
+    if cfg.to.len() == 0 {
+        fail NotifyError.Transport {
+            detail: "el email de alerta no tiene destinatario",
+        }
+    }
+    let addr = try { std.sys.SocketAddr.parse("${cfg.host}:${cfg.port}")? }
+        catch {
+            std.Malformed { .. } => fail NotifyError.Transport {
+                detail: "host SMTP ilegible",
+            },
+        }
+    let fd = try { std.sys.Net.connect(addr, Option.None)? }
+        catch {
+            std.sys.IoError { .. } => fail NotifyError.Transport {
+                detail: "no se pudo conectar al servidor SMTP",
+            },
+        }
+    // fd es lineal: el defer lo consume en cualquier salida (éxito, ? o
+    // fail) — un cierre fallido a mitad de conversación no puede dejarlo
+    // colgado.
+    defer std.sys.Net.close_quiet(move fd)
+    expect_reply(fd, "220")?
+    send_line(fd, "EHLO mamori")?
+    expect_reply(fd, "250")?
+    let from_cmd: str = "MAIL FROM:<${cfg.from}>"
+    send_line(fd, from_cmd)?
+    expect_reply(fd, "250")?
+    for i in 0..cfg.to.len() {
+        let to_cmd: str = "RCPT TO:<${cfg.to[i].clone()}>"
+        send_line(fd, to_cmd)?
+        expect_reply(fd, "250")?
+    }
+    send_line(fd, "DATA")?
+    expect_reply(fd, "354")?
+    send_line(fd, smtp_data(draft, cfg)?)?
+    expect_reply(fd, "250")?
+    send_line(fd, "QUIT")?
+}
+
+/// Configuración de correo (relay del homelab: sin AUTH en este incremento).
+pub struct EmailConfig {
+    /// Host del relay.
+    pub host: str
+    /// Puerto (25 relay local; 587 submission).
+    pub port: u64 = 25
+    /// Remitente.
+    pub from: str
+    /// Destinatarios.
+    pub to: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Servicio de entrega + capas (un método por capa, elegido al arrancar)
+// ---------------------------------------------------------------------------
+
+pub shareable service Notifier {
+    /// Entrega la alerta por el método configurado.
+    fn notify(draft: AlertDraft) -> () fails { NotifyError }
+}
+
+/// Capa de entrega: escribe la alerta en stdout (default del homelab;
+/// herética con Stdio.Null).
+pub layer Notifier.Log: Notifier
+    needs { std.sys.Stdio }
+{
+    fn notify(draft: AlertDraft) -> () fails { NotifyError } {
+        let line = "${alert_body(draft)}\n"
+        let outcome = try {
+            std.sys.Stdio.write_out(line)?
+            "ok"
+        } catch {
+            std.sys.IoError { .. } => "err",
+        }
+        if outcome == "err" {
+            fail NotifyError.Transport {
+                detail: "no se pudo escribir la alerta en stdout",
+            }
+        }
+    }
+}
+
+/// Configuración del webhook (endpoint que recibe el JSON de la alerta).
+pub struct WebhookConfig {
+    pub url: str
+}
+
+/// Capa de entrega: POST del payload JSON al webhook.
+pub layer Notifier.Webhook(move cfg: WebhookConfig): Notifier
+    needs { http.Client }
+{
+    fn notify(draft: AlertDraft) -> () fails { NotifyError } {
+        webhook_deliver(cfg.url, draft)?
+    }
+}
+
+/// Capa de entrega: relay SMTP (conversación verificada por código).
+pub layer Notifier.Email(move cfg: EmailConfig): Notifier
+    needs { std.sys.Net }
+{
+    fn notify(draft: AlertDraft) -> () fails { NotifyError } {
+        smtp_deliver(cfg, draft)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elección del método por entorno (Notifier.Auto)
+// ---------------------------------------------------------------------------
+
+/// Configuración de recepción (método + objetivos), leída del entorno.
+pub struct NotifyConfig {
+    /// log | webhook | email (denegar por defecto: lo demás es
+    /// UnknownMethod al entregar).
+    pub method: str
+    /// Endpoint del webhook (method=webhook).
+    pub webhook_url: str
+    /// Host del relay SMTP (method=email).
+    pub smtp_host: str
+    /// Puerto SMTP (default 25; ilegible → 25).
+    pub smtp_port: u64
+    /// Remitente del correo (method=email).
+    pub mail_from: str
+    /// Destinatarios del correo (separados por coma).
+    pub mail_to: Vec<str>
+}
+
+/// Divide una lista separada por comas (los segmentos vacíos se descartan).
+priv fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 44 {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// Lee la configuración de recepción del entorno:
+/// MAMORI_NOTIFY (default log), MAMORI_WEBHOOK_URL, MAMORI_SMTP_HOST,
+/// MAMORI_SMTP_PORT (default 25), MAMORI_MAIL_FROM, MAMORI_MAIL_TO
+/// (coma-separados). Default seguro: log — la alerta nunca se pierde en
+/// silencio aunque falte configuración.
+pub fn notify_config_from_env() -> NotifyConfig
+    needs { std.sys.Env }
+{
+    let method = std.sys.Env.var_non_empty("MAMORI_NOTIFY") ?? "log"
+    let webhook_url = std.sys.Env.var_non_empty("MAMORI_WEBHOOK_URL") ?? ""
+    let smtp_host = std.sys.Env.var_non_empty("MAMORI_SMTP_HOST") ?? ""
+    let port_msg = std.sys.Env.var_non_empty("MAMORI_SMTP_PORT") ?? ""
+    let smtp_port: u64 = try { std.num.parse_u64(port_msg)? }
+        catch { std.Malformed { .. } | std.Overflow { .. } => 25 }
+    let mail_from = std.sys.Env.var_non_empty("MAMORI_MAIL_FROM") ?? ""
+    let to_raw = std.sys.Env.var_non_empty("MAMORI_MAIL_TO") ?? ""
+    NotifyConfig {
+        method: method,
+        webhook_url: webhook_url,
+        smtp_host: smtp_host,
+        smtp_port: smtp_port,
+        mail_from: mail_from,
+        mail_to: split_commas(to_raw),
+    }
+}
+
+/// Capa de despacho por método (la elección vive en el entorno al
+/// arrancar). Denegar por defecto: un método desconocido es
+/// UnknownMethod — nunca un «entregado» en silencio.
+pub layer Notifier.Auto(move cfg: NotifyConfig): Notifier
+    needs { std.sys.Stdio, http.Client, std.sys.Net }
+{
+    fn notify(draft: AlertDraft) -> () fails { NotifyError } {
+        match cfg.method {
+            "log" => {
+                let line = "${alert_body(draft)}\n"
+                let outcome = try {
+                    std.sys.Stdio.write_out(line)?
+                    "ok"
+                } catch {
+                    std.sys.IoError { .. } => "err",
+                }
+                if outcome == "err" {
+                    fail NotifyError.Transport {
+                        detail: "no se pudo escribir la alerta en stdout",
+                    }
+                }
+            },
+            "webhook" => webhook_deliver(cfg.webhook_url, draft)?,
+            "email" => {
+                let email_cfg = EmailConfig {
+                    host: cfg.smtp_host.clone(),
+                    port: cfg.smtp_port,
+                    from: cfg.mail_from.clone(),
+                    to: cfg.mail_to.clone(),
+                }
+                smtp_deliver(email_cfg, draft)?
+            },
+            _ => fail NotifyError.UnknownMethod {
+                detail: "método de recepción no reconocido: usa log, webhook o email",
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creación de la alerta en el SIEM (nivel 2, con puerta)
+// ---------------------------------------------------------------------------
+
+/// Registra la alerta en el almacén del SIEM (indexer) para que quede
+/// visible en los dashboards y sea trazable.
+///
+/// Nivel 2 con puerta: esta es la única vía de escritura del stack — los
+/// adaptadores de lectura (wazuh/opensearch) siguen denegándola
+/// (WriteDenied) — y solo la llama el flujo de aprobación (ApprovalGate):
+/// la acción propuesta se ejecuta con aprobación humana y su registro como
+/// alerta sigue el mismo ritmo. Denegar por defecto: status no-2xx del
+/// indexer es OpenSearchError.Http (el borrador no se da por creado).
+pub fn index_alert(
+    store: mamori.adapters.opensearch.OpenSearchConfig,
+    index: str,
+    draft: AlertDraft,
+) -> ()
+    needs { http.Client }
+    fails { http.ClientError, mamori.adapters.opensearch.OpenSearchError }
+{
+    let base = mamori.adapters.opensearch.normalize_base(store.base)
+    let url = "${base}/${index}/_doc"
+    let payload = std.json.encode(draft)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    let auth = mamori.adapters.opensearch.auth_header(store)
+    if !auth.is_empty() {
+        headers.push(("Authorization", auth))
+    }
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Json { data: payload },
+        http.RequestOptions {
+            headers: headers,
+            timeout: Option.Some(http.ClientTimeout {
+                total_ms: store.timeout_ms,
+                ..http.ClientTimeout.default()
+            }),
+            ..http.RequestOptions {}
+        },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        fail mamori.adapters.opensearch.OpenSearchError.Http {
+            status: resp.status,
+            detail: "el servidor respondió con status ${resp.status}",
+        }
+    }
+}

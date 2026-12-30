@@ -1,0 +1,235 @@
+/// Tests de la recepción de alertas. Sin red: Client.Stub determinista
+/// para webhook e index_alert, Env.Fixed/Empty para la configuración.
+/// Denegar por defecto: status no-2xx, destinatario vacío y método
+/// desconocido son errores tipados — nunca un «entregado» en silencio.
+namespace mamori.notify
+
+/// Borrador de prueba (procedencia completa).
+priv fn draft_test() -> AlertDraft {
+    let techs: Vec<str> = Vec.new<str>()
+    techs.push("T1003")
+    techs.push("T1204")
+    AlertDraft {
+        title: "mimikatz en prod-web-server",
+        severity: "critical",
+        description: "lsass accesado de forma anómala",
+        agent_id: Option.Some("001"),
+        techniques: techs,
+        source: "watch",
+    }
+}
+
+test "notify: el cuerpo de la alerta lleva la procedencia completa" {
+    let body = alert_body(draft_test())
+    assert body.contains("[critical]")
+    assert body.contains("mimikatz en prod-web-server")
+    assert body.contains("Agente afectado: 001")
+    assert body.contains("T1003")
+    assert body.contains("Origen: watch")
+    // Sin agente identificado: «desconocido» (nunca se inventa).
+    let anon = AlertDraft {
+        title: "t",
+        severity: "low",
+        description: "d",
+        agent_id: Option.None,
+        techniques: Vec.new<str>(),
+        source: "hunt",
+    }
+    assert alert_body(anon).contains("Agente afectado: desconocido")
+}
+
+test "notify: smtp_data arma cabeceras + cuerpo + punto finalizador" {
+    let tos: Vec<str> = Vec.new<str>()
+    tos.push("op@localhost")
+    tos.push("soc@localhost")
+    let cfg = EmailConfig {
+        host: "smtp.local",
+        port: 25,
+        from: "mamori@localhost",
+        to: tos,
+    }
+    let block = smtp_data(draft_test(), cfg)?
+    assert block.contains("Subject: [Mamori] mimikatz en prod-web-server")
+    assert block.contains("From: mamori@localhost")
+    assert block.contains("To: op@localhost, soc@localhost")
+    assert block.ends_with("\r\n.")
+    // Sin destinatario: denegar por defecto.
+    let empty = EmailConfig {
+        host: "smtp.local",
+        port: 25,
+        from: "x@y",
+        to: Vec.new<str>(),
+    }
+    let outcome = try {
+        smtp_data(draft_test(), empty)?
+        "NO_FALLÓ"
+    } catch {
+        NotifyError.Transport { .. } => "bad",
+        NotifyError.UnknownMethod { .. } => "method",
+    }
+    assert outcome == "bad"
+}
+
+test "notify: smtp_ok reconoce el código de respuesta por prefijo" {
+    assert smtp_ok("220 smtp.local ESMTP", "220")
+    // Respuesta multi-línea de EHLO: el primer tramo ya lleva el código.
+    assert smtp_ok("250-mamori", "250")
+    assert !smtp_ok("250 ok", "220")
+    // Respuesta corta: no se puede verificar el código.
+    assert !smtp_ok("22", "220")
+}
+
+test "notify: webhook_deliver POSTea el payload y deniega status no-2xx" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/hooks/abc" },
+                    200,
+                    "{\"ok\":true}",
+                ),
+            ],
+        })
+    } {
+        webhook_deliver("https://hooks.local/hooks/abc", draft_test())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "https://hooks.local/hooks/abc"
+        let body = match reqs[0].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        assert body.contains("mimikatz en prod-web-server")
+        assert body.contains("critical")
+    }
+    // status 500: Transport (nunca un «entregado» en silencio).
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/hooks/abc" },
+                    500,
+                    "boom",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            webhook_deliver("https://hooks.local/hooks/abc", draft_test())?
+            "NO_FALLÓ"
+        } catch {
+            NotifyError.Transport { .. } => "transport",
+            NotifyError.UnknownMethod { .. } => "method",
+        }
+        assert outcome == "transport"
+    }
+}
+
+test "notify: la configuración de recepción se lee del entorno (defaults seguros)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("MAMORI_NOTIFY", "webhook"),
+            ("MAMORI_WEBHOOK_URL", "https://hooks.local/abc"),
+            ("MAMORI_SMTP_HOST", "smtp.local"),
+            ("MAMORI_SMTP_PORT", "587"),
+            ("MAMORI_MAIL_FROM", "mamori@localhost"),
+            ("MAMORI_MAIL_TO", "op@localhost,soc@localhost"),
+        ])?),
+    } {
+        let cfg = notify_config_from_env()
+        assert cfg.method == "webhook"
+        assert cfg.webhook_url == "https://hooks.local/abc"
+        assert cfg.smtp_host == "smtp.local"
+        assert cfg.smtp_port == 587u64
+        assert cfg.mail_from == "mamori@localhost"
+        assert cfg.mail_to.len() == 2u64
+        assert cfg.mail_to[0] == "op@localhost"
+        assert cfg.mail_to[1] == "soc@localhost"
+    }
+    // Sin entorno: log por defecto (la alerta nunca se pierde en silencio).
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let cfg = notify_config_from_env()
+        assert cfg.method == "log"
+        assert cfg.smtp_port == 25u64
+        assert cfg.mail_to.len() == 0u64
+    }
+    // Puerto ilegible: fallback 25 (no se rompe la configuración).
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(std.sys.EnvMap.from([("MAMORI_SMTP_PORT", "abc")])?),
+    } {
+        let cfg = notify_config_from_env()
+        assert cfg.smtp_port == 25u64
+    }
+}
+
+test "notify: index_alert registra la alerta en el índice del SIEM" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/mamori-alerts/_doc" },
+                    201,
+                    "{\"result\":\"created\"}",
+                ),
+            ],
+        })
+    } {
+        let store = mamori.adapters.opensearch.OpenSearchConfig {
+            base: "https://search.local:9200",
+            api_key: Option.Some("KEY123"),
+            ..mamori.adapters.opensearch.OpenSearchConfig {
+                base: "https://search.local:9200",
+                api_key: Option.Some("KEY123"),
+            },
+        }
+        index_alert(store, "mamori-alerts", draft_test())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "https://search.local:9200/mamori-alerts/_doc"
+        let auth = match http.ClientHeaders.get(reqs[0].clone().headers, "Authorization") {
+            Option.Some(v) => v,
+            Option.None => "",
+        }
+        assert auth == "ApiKey KEY123"
+        let body = match reqs[0].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        assert body.contains("\"title\":\"mimikatz en prod-web-server\"")
+        assert body.contains("\"severity\":\"critical\"")
+    }
+    // status no-2xx: OpenSearchError.Http (el borrador no se da por creado).
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/mamori-alerts/_doc" },
+                    500,
+                    "boom",
+                ),
+            ],
+        })
+    } {
+        let store = mamori.adapters.opensearch.OpenSearchConfig {
+            base: "https://search.local:9200",
+            ..mamori.adapters.opensearch.OpenSearchConfig {
+                base: "https://search.local:9200",
+            },
+        }
+        let outcome = try {
+            index_alert(store, "mamori-alerts", draft_test())?
+            "NO_FALLÓ"
+        } catch {
+            mamori.adapters.opensearch.OpenSearchError.Http { .. } => "http",
+            mamori.adapters.opensearch.OpenSearchError.BadResponse { .. } => "bad",
+            mamori.adapters.opensearch.OpenSearchError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        assert outcome == "http"
+    }
+}

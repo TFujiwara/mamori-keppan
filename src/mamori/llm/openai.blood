@@ -1,0 +1,159 @@
+/// Cliente compatible con OpenAI (puerto de src/mamori/llm/openai.py).
+///
+/// Habla HTTP directo con el endpoint /chat/completions (OpenAI, vLLM, LM
+/// Studio, localai…) a través del servicio http.Client: en producción se
+/// provee la capa Live; en pruebas, Client.Stub (determinista, sin red). La
+/// separación lectura/acción del framework se mantiene: este cliente solo LEE
+/// del modelo; nunca ejecuta nada.
+///
+/// Adaptación del puerto: Python importaba de forma perezosa el paquete
+/// `openai` y armaba kwargs (base_url/api_key solo si venían). En Blood el
+/// transporte es http.Client y el equivalente de ese armado es
+/// RequestOptions: bearer sólo si api_key viene no vacío; base_url vacía
+/// significa la por defecto de la API (https://api.openai.com/v1, igual que
+/// el base_url=None del SDK).
+namespace mamori.llm
+
+/// Configuración de un backend compatible con OpenAI.
+pub struct OpenAIConfig {
+    pub model: str = "gpt-4o"
+    /// Vacía: la por defecto de la API (ver effective_base_url).
+    pub base_url: str = ""
+    /// Clave del operador para el header Authorization (vacía: sin header).
+    pub api_key: str = ""
+}
+
+/// Payload de /chat/completions (wire): modelo y mensajes (sin stream: los
+/// agentes del framework son síncronos, como el contrato del servicio LLM).
+@derive(std.Json)
+pub struct ChatCompletionRequest {
+    pub model: str
+    pub messages: Vec<Message>
+}
+
+/// Parte "message" de una choice.
+@derive(std.Json)
+pub struct ChatCompletionMessage {
+    pub content: str
+}
+
+/// Una choice de la respuesta (la primera es la respuesta del modelo).
+@derive(std.Json)
+pub struct ChatCompletionChoice {
+    pub message: ChatCompletionMessage
+}
+
+/// Contadores de tokens: null/ausente cuenta como 0 (fiel al `or 0` de
+/// Python sobre usage.prompt_tokens/completion_tokens).
+@derive(std.Json, Copy)
+pub struct ChatCompletionUsage {
+    pub prompt_tokens: Option<u64> = Option.None
+    pub completion_tokens: Option<u64> = Option.None
+}
+
+/// Respuesta completa de /chat/completions (wire).
+@derive(std.Json)
+pub struct ChatCompletionReply {
+    pub choices: Vec<ChatCompletionChoice>
+    pub usage: Option<ChatCompletionUsage> = Option.None
+}
+
+/// Construye el payload JSON de la petición (función pura, testeable sin red).
+pub fn chat_completion_payload(model: str, messages: Vec<Message>) -> str {
+    std.json.encode(ChatCompletionRequest {
+        model: model.clone(),
+        messages: messages.clone(),
+    })
+}
+
+/// Base URL efectiva: vacía significa la por defecto de la API (fiel al
+/// base_url=None del SDK openai, que nunca emite un header vacío).
+pub fn effective_base_url(move base_url: str) -> str {
+    if base_url.len() == 0 {
+        "https://api.openai.com/v1"
+    } else {
+        base_url
+    }
+}
+
+/// Parsea el cuerpo de una respuesta 200 de OpenAI (función pura).
+/// Denegar por defecto: JSON ilegible, forma inesperada o sin choices es
+/// BadReply; nunca texto vacío que el agente podría interpretar como
+/// conclusión del modelo.
+pub fn parse_chat_completion_reply(body: str) -> LLMResult fails { LLMError } {
+    let decoded = try std.json.decode<ChatCompletionReply>(body)
+    let reply = match decoded {
+        .Ok(r) => r,
+        .Err(_) => fail LLMError.BadReply {
+            detail: "la respuesta de OpenAI no es JSON válido"
+        },
+    }
+    if reply.choices.is_empty() {
+        fail LLMError.BadReply { detail: "la respuesta de OpenAI no trae choices" }
+    }
+    let usage_tokens: u64 = match reply.usage {
+        .Some(u) => (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0),
+        .None => 0,
+    }
+    LLMResult {
+        text: reply.choices[0].message.content.clone(),
+        tokens_used: usage_tokens,
+    }
+}
+
+/// Conversación con OpenAI: POST /chat/completions y parseo de la respuesta.
+///
+/// Un status no-200 es LLMError.Network (el backend falló); un 200 con cuerpo
+/// ilegible es LLMError.BadReply. El transporte (http.ClientError) se propaga
+/// tal cual: quien llama decide si reintentar.
+pub fn openai_chat(cfg: OpenAIConfig, messages: Vec<Message>) -> LLMResult
+    needs { http.Client }
+    fails { LLMError, http.ClientError }
+{
+    let payload = chat_completion_payload(cfg.model, messages)
+    let base = effective_base_url(cfg.base_url.clone())
+    let url: str = base
+    url.push("/chat/completions")
+    // La api_key sólo viaja en el header si viene (fiel al
+    // `if self.api_key:` del armado de kwargs de Python).
+    let options = if cfg.api_key.len() == 0 {
+        http.RequestOptions {}
+    } else {
+        http.RequestOptions { bearer: Option.Some(cfg.api_key.clone()) }
+    }
+    let resp = http.Client.post(url, http.ClientBody.Json { data: payload }, options)?
+    if resp.status != 200 {
+        fail LLMError.Network { detail: "OpenAI respondió con status ${resp.status}" }
+    }
+    // Cuerpo no-UTF8: ?? lo deja como texto vacío y el decode lo convierte en
+    // BadReply (denegar por defecto, sin inventar contenido).
+    parse_chat_completion_reply(resp.body.to_str() ?? "")?
+}
+
+/// Capa de producción del servicio LLM: el servicio hablándole a OpenAI (o a
+/// cualquier API compatible).
+///
+/// En pruebas se provee LLM.Fixed/LLM.Mock; en producción,
+/// `provide { LLM.OpenAI(cfg) }` junto a un http.Client real. El agente no
+/// sabe qué backend hay detrás: solo ve el servicio.
+pub layer LLM.OpenAI(move cfg: OpenAIConfig): LLM needs { http.Client } {
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError } {
+        // El contrato del servicio es LLMError: el error de transporte se
+        // mapea en la frontera de la capa (denegar por defecto: un fallo de
+        // red es un error, nunca texto vacío que el agente interprete).
+        try {
+            openai_chat(cfg, messages)?
+        } catch {
+            http.ClientError.Request { .. } => fail LLMError.Network {
+                detail: "fallo de red hacia OpenAI"
+            },
+            http.ClientError.Response { .. } => fail LLMError.Network {
+                detail: "la respuesta de OpenAI no se pudo leer"
+            },
+            _ => ?,
+        }
+    }
+    fn model_name() -> str {
+        cfg.model.clone()
+    }
+}

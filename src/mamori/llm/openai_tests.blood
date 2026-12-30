@@ -1,0 +1,214 @@
+/// Tests del cliente compatible con OpenAI con el stub determinista de
+/// http.Client.
+///
+/// Sin red: cada ruta se sirve desde ClientStubConfig. Cubre el contrato que
+/// el puerto hereda del Python (test_openai.py): respuesta 200 parseada con
+/// sus tokens, status no-200 como error de red, cuerpo ilegible o sin
+/// choices como BadReply (denegar por defecto) y api_key sólo en el header
+/// Authorization si viene.
+namespace mamori.llm
+
+/// Ejecuta openai_chat y devuelve un marcador del resultado para aserciones.
+/// Los errores inesperados se re-lanzan (?): el test falla con el error real.
+priv fn openai_outcome(cfg: OpenAIConfig, messages: Vec<Message>) -> str
+    needs { http.Client }
+{
+    try {
+        let r = openai_chat(cfg, messages)?
+        "ok:${r.text}:${r.tokens_used}"
+    } catch {
+        LLMError.Network { .. } => "network",
+        LLMError.BadReply { .. } => "bad_reply",
+        http.ClientError.Request { .. } => "client_request",
+        http.ClientError.Response { .. } => "client_response",
+    }
+}
+
+priv fn openai_test_config() -> OpenAIConfig {
+    OpenAIConfig { model: "gpt-4o", base_url: "https://api.test/v1", api_key: "" }
+}
+
+priv fn openai_test_messages() -> Vec<Message> {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "user", content: "Hola" })
+    messages
+}
+
+test "openai_chat: 200 parsea contenido y tokens" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [{"message": {"content": "Hola desde Blood!"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}"#,
+                ),
+            ],
+        })
+    } {
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "ok:Hola desde Blood!:15"
+    }
+}
+
+test "openai_chat: status no-200 es error de red" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    500,
+                    "{}",
+                ),
+            ],
+        })
+    } {
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "network"
+    }
+}
+
+test "openai_chat: 200 con cuerpo ilegible es BadReply" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    "esto-no-es-json",
+                ),
+            ],
+        })
+    } {
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "bad_reply"
+    }
+}
+
+test "openai_chat: choices vacía es BadReply (denegar por defecto)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}"#,
+                ),
+            ],
+        })
+    } {
+        // El original habría reventado con IndexError; aquí se deniega.
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "bad_reply"
+    }
+}
+
+test "openai_chat: sin usage los tokens cuentan 0" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [{"message": {"content": "x"}}]}"#,
+                ),
+            ],
+        })
+    } {
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "ok:x:0"
+    }
+}
+
+test "openai_chat: contadores nulos cuentan 0 (fiel al `or 0` de Python)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": null, "completion_tokens": null}}"#,
+                ),
+            ],
+        })
+    } {
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "ok:x:0"
+    }
+}
+
+test "openai_chat: sin ruta registrada el stub falla en el transporte" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {})
+    } {
+        // Sin default_reply: RequestError.Transport → ClientError.Request.
+        assert openai_outcome(openai_test_config(), openai_test_messages()) == "client_request"
+    }
+}
+
+test "openai: la api_key viaja en Authorization sólo si viene" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [{"message": {"content": "x"}}]}"#,
+                ),
+            ],
+        })
+    } {
+        let cfg = OpenAIConfig {
+            model: "gpt-4o",
+            base_url: "https://api.test/v1",
+            api_key: "sk-test",
+        }
+        openai_chat(cfg, openai_test_messages())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let req = reqs[0].clone()
+        let auth = req.headers.get("Authorization") ?? ""
+        assert auth == "Bearer sk-test"
+    }
+}
+
+test "openai: sin api_key no hay header Authorization" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/chat/completions" },
+                    200,
+                    r#"{"choices": [{"message": {"content": "x"}}]}"#,
+                ),
+            ],
+        })
+    } {
+        // openai_test_config() trae api_key vacía.
+        openai_chat(openai_test_config(), openai_test_messages())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let req = reqs[0].clone()
+        assert !req.headers.contains("Authorization")
+    }
+}
+
+test "openai: chat_completion_payload viaja con model y messages" {
+    let payload = chat_completion_payload("gpt-4o", openai_test_messages())
+    let decoded = try std.json.decode<ChatCompletionRequest>(payload)
+    let r = match decoded {
+        .Ok(r) => r,
+        .Err(_) => fail LLMError.BadReply { detail: "payload ilegible" },
+    }
+    assert r.model == "gpt-4o"
+    assert r.messages.len() == 1
+    assert r.messages[0].role == "user"
+    assert r.messages[0].content == "Hola"
+}
+
+test "openai: base_url vacía usa la por defecto de la API" {
+    assert effective_base_url("") == "https://api.openai.com/v1"
+    assert effective_base_url("https://local/v1") == "https://local/v1"
+}

@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Herramientas de desarrollo
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Datos en runtime (bases SQLite generadas, informes de simulación)
+*.db
+sim_report.md
+sim_response_report.md
+
+# Corpus STIX de ATT&CK/ATLAS (descargados, ~58 MB; versión fijada por
+# sha256 en src/mamori/core/knowledge.blood — ver mamori.report.corpus_load)
+data/mitre/
+
+# Volúmenes de deploy (datos y modelos descargados)
+deploy/data/
+deploy/ollama-models/

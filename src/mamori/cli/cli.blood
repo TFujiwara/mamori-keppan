@@ -1369,6 +1369,151 @@ pub fn cmd_contain(args: ContainArgs) -> CmdResult
 }
 
 // ---------------------------------------------------------------------------
+// chat (superficie CLI del human-in-the-loop: REPL con los agentes)
+// ---------------------------------------------------------------------------
+
+/// Prompt de chat interactivo (costura de stdin para el REPL).
+/// Mismo patrón que HumanPrompt: capa Scripted para tests herméticos,
+/// capa Tty para producción. `idx` es la posición de la conversación:
+/// Scripted devuelve la línea del guion (None al agotarse); Tty lee el
+/// stdin vivo (la posición es irrelevante; vacío = EOF).
+pub service ChatPrompt {
+    fn line(idx: u64) -> Option<str> fails { CliError }
+}
+
+/// Guion de tests: líneas fijas consumidas en orden.
+pub struct ChatScript {
+    pub lines: Vec<str>
+}
+
+pub layer ChatPrompt.Scripted(move cfg: ChatScript): ChatPrompt {
+    fn line(idx: u64) -> Option<str> fails { CliError } {
+        if idx >= cfg.lines.len() {
+            Option.None
+        } else {
+            Option.Some(cfg.lines[idx].clone())
+        }
+    }
+}
+
+pub layer ChatPrompt.Tty: ChatPrompt
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    fn line(idx: u64) -> Option<str> fails { CliError } {
+        let raw = try {
+            std.sys.Tty.prompt_no_echo("🧑 tú: ", 1024)?
+        } catch {
+            std.sys.IoError { .. } =>
+                fail CliError.ReadFailed { detail: "no se pudo leer el chat" },
+        }
+        let text = trim_ws(try {
+            raw.into_str()?
+        } catch {
+            std.Malformed { .. } =>
+                fail CliError.ReadFailed { detail: "chat con UTF-8 ilegible" },
+        })
+        // Línea vacía: EOF (Ctrl-D) o Enter accidental — ambos terminan la
+        // sesión (documentado; la salida explícita es «salir»).
+        if text.len() == 0 {
+            Option.None
+        } else {
+            Option.Some(text)
+        }
+    }
+}
+
+/// Argumentos del comando chat. El backend (modelo) lo elige el
+/// llamante — mismo patrón que watch/hunt; la capa LLM llega por needs.
+pub struct ChatArgs {
+    /// Objetivo del chat: watch | hunt | harden | contain | all.
+    pub target: str
+    /// Modelo del backend: ollama | openai.
+    pub model: str
+    /// Nombre del modelo Ollama.
+    pub ollama_model: str
+    /// Nombre del modelo OpenAI.
+    pub openai_model: str
+}
+
+/// Palabras de salida del REPL (coincidencia exacta tras trim).
+priv fn is_exit_word(s: str) -> bool {
+    s == "salir" || s == "quit" || s == "exit"
+}
+
+/// REPL de chat (superficie CLI del human-in-the-loop): conversación
+/// multi-turno con un producto o con el orquestador sobre el núcleo
+/// compartido (mamori.chat). El chat es analítico: las acciones de nivel
+/// 2 siguen el flujo de aprobación existente (ApprovalGate) — este
+/// comando no las propone ni las aprueba.
+///
+/// Denegar por defecto: objetivo o modelo desconocidos son error (code
+/// 1), nunca un fallback silencioso; un fallo del backend es un mensaje
+/// tipado y la sesión continúa (el historial no cambia — chat_turn solo
+/// añade en éxito).
+pub fn cmd_chat(args: ChatArgs) -> CmdResult
+    needs { mamori.llm.LLM, ChatPrompt }
+    fails { CliError }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    // Objetivo (denegar por defecto: lo desconocido no es un default).
+    let target = match args.target {
+        "watch" => mamori.chat.ChatTarget.Watch,
+        "hunt" => mamori.chat.ChatTarget.Hunt,
+        "harden" => mamori.chat.ChatTarget.Harden,
+        "contain" => mamori.chat.ChatTarget.Contain,
+        "all" => mamori.chat.ChatTarget.All,
+        _ => {
+            let msg: str = "❌ Objetivo no reconocido: "
+            msg.push(args.target)
+            msg.push(". Usa watch, hunt, harden, contain o all.")
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    // Backend (misma validación que el resto de comandos).
+    if args.model != "ollama" && args.model != "openai" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+        return CmdResult { code: 1, lines: lines }
+    }
+    let header: str = "🧠 Chat con Mamori · objetivo: "
+    header.push(mamori.chat.chat_target_name(target))
+    header.push(" · escribe «salir» para terminar")
+    lines.push(header)
+    let session = mamori.chat.new_session(target)
+    loop (idx: u64 = 0) {
+        let entrada = match ChatPrompt.line(idx)? {
+            .Some(t) => t,
+            .None => break,
+        }
+        let limpio = trim_ws(entrada)
+        if limpio.len() == 0 || is_exit_word(limpio) {
+            break
+        }
+        // Un turno: Result (try sin catch) — el éxito añade al historial;
+        // un fallo del backend es un mensaje tipado y la sesión continúa.
+        let turn = try mamori.chat.chat_turn(mut session, limpio)
+        match turn {
+            .Ok(reply) => {
+                let prefix: str = "🤖 "
+                prefix.push(reply)
+                lines.push(prefix)
+            },
+            .Err(err) => match err {
+                mamori.llm.LLMError.Network { .. } => {
+                    lines.push("❌ El backend LLM no respondió; la sesión continúa.")
+                },
+                mamori.llm.LLMError.BadReply { .. } => {
+                    lines.push("❌ Respuesta del modelo ilegible; la sesión continúa.")
+                },
+            },
+        }
+        continue(idx + 1)
+    }
+    lines.push("👋 Sesión de chat cerrada.")
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
 // audit verify (v1.0 — integridad de la cadena firmada)
 // ---------------------------------------------------------------------------
 

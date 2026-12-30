@@ -963,3 +963,75 @@ test "cli: audit verify con log vacío sale 0 (nada que verificar)" {
         assert lines_contain(r.lines, "Log vacío o inexistente")
     }
 }
+
+// ---------------------------------------------------------------------------
+// chat (REPL de la superficie CLI sobre el núcleo compartido)
+// ---------------------------------------------------------------------------
+
+/// Args de chat (mismo patrón de tests que triage_args: clones).
+priv fn chat_args(target: str, model: str) -> ChatArgs {
+    ChatArgs {
+        target: target.clone(),
+        model: model.clone(),
+        ollama_model: "llama3",
+        openai_model: "gpt-4o-mini",
+    }
+}
+
+/// ¿Alguna línea contiene la subcadena? (helper de tests).
+priv fn lines_have(lines: Vec<str>, needle: str) -> bool {
+    for i in 0..lines.len() {
+        if lines[i].clone().contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "cli: cmd_chat conversa multi-turno y termina con salir" {
+    let script: Vec<str> = Vec.new<str>()
+    script.push("analiza mimikatz en prod-web-server")
+    script.push("salir")
+    provide {
+        mamori.llm.LLM.Mock,
+        ChatPrompt.Scripted(ChatScript { lines: script }),
+    } {
+        let r = cmd_chat(chat_args("watch", "ollama"))?
+        assert r.code == 0
+        // Cabecera con objetivo + respuesta del mock (mimikatz → lsass)
+        // + despedida. El historial vive en la sesión (núcleo chat).
+        assert lines_have(r.lines, "objetivo: watch")
+        assert lines_have(r.lines, "lsass")
+        assert lines_have(r.lines, "Sesión de chat cerrada")
+    }
+}
+
+test "cli: cmd_chat termina cuando el guion se agota (EOF)" {
+    let script: Vec<str> = Vec.new<str>()
+    script.push("¿qué ves en el scope?")
+    provide {
+        mamori.llm.LLM.Mock,
+        ChatPrompt.Scripted(ChatScript { lines: script }),
+    } {
+        let r = cmd_chat(chat_args("all", "ollama"))?
+        assert r.code == 0
+        // Un turno y fin: sin «salir» en el guion, el agotamiento (EOF)
+        // cierra la sesión limpiamente.
+        assert lines_have(r.lines, "Sesión de chat cerrada")
+    }
+}
+
+test "cli: cmd_chat con objetivo o modelo desconocido es error tipado" {
+    provide {
+        mamori.llm.LLM.Mock,
+        ChatPrompt.Scripted(ChatScript { lines: Vec.new<str>() }),
+    } {
+        // Denegar por defecto: lo desconocido no es un fallback silencioso.
+        let r = cmd_chat(chat_args("nope", "ollama"))?
+        assert r.code == 1
+        assert lines_have(r.lines, "Objetivo no reconocido")
+        let r2 = cmd_chat(chat_args("watch", "gpt4o"))?
+        assert r2.code == 1
+        assert lines_have(r2.lines, "Modelo no reconocido")
+    }
+}

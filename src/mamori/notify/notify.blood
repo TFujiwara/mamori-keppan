@@ -22,6 +22,11 @@
 /// su código. SMTP AUTH no existe en este incremento: los relays del
 /// homelab (localhost/LAN) no lo exigen; se añade cuando aparezca un
 /// relay con credenciales (el base64 vive en std.enc).
+///
+/// Indexer del SIEM (registro de alertas): MAMORI_INDEXER_URL (base del
+/// indexer; sin ella no hay escritura al SIEM — denegar por defecto),
+/// MAMORI_INDEXER_API_KEY (opcional, Authorization: ApiKey) y
+/// MAMORI_INDEXER_INDEX (índice de alertas; default mamori-alertas).
 namespace mamori.notify
 
 /// Errores de la recepción de alertas (tipados, denegar por defecto).
@@ -410,4 +415,39 @@ pub fn index_alert(
             detail: "el servidor respondió con status ${resp.status}",
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Configuración del indexer (entorno)
+// ---------------------------------------------------------------------------
+
+/// Lee la configuración del indexer del SIEM del entorno:
+/// MAMORI_INDEXER_URL (base) + MAMORI_INDEXER_API_KEY (opcional).
+///
+/// Denegar por defecto: sin MAMORI_INDEXER_URL no hay escritura al SIEM
+/// (None) — la alerta la entrega el Notifier pero no se registra en el
+/// indexer; nunca se adivina una base.
+pub fn index_config_from_env() -> Option<mamori.adapters.opensearch.OpenSearchConfig>
+    needs { std.sys.Env }
+{
+    let base = std.sys.Env.var_non_empty("MAMORI_INDEXER_URL") ?? ""
+    if base.len() == 0 {
+        return Option.None
+    }
+    let api_key = std.sys.Env.var_non_empty("MAMORI_INDEXER_API_KEY")
+    Option.Some(mamori.adapters.opensearch.OpenSearchConfig {
+        base: base,
+        api_key: api_key,
+        username: Option.None,
+        password: Option.None,
+        timeout_ms: 30_000,
+    })
+}
+
+/// Índice donde se registran las alertas (MAMORI_INDEXER_INDEX;
+/// default mamori-alertas).
+pub fn alert_index_from_env() -> str
+    needs { std.sys.Env }
+{
+    std.sys.Env.var_non_empty("MAMORI_INDEXER_INDEX") ?? "mamori-alertas"
 }

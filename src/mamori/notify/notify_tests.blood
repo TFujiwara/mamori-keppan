@@ -233,3 +233,23 @@ test "notify: index_alert registra la alerta en el índice del SIEM" {
         assert outcome == "http"
     }
 }
+test "notify: la configuración del indexer se lee del entorno (None sin URL)" {
+    provide { std.sys.Env.Empty } {
+        // Denegar por defecto: sin MAMORI_INDEXER_URL no hay escritura al
+        // SIEM (None); el índice default es mamori-alertas.
+        assert index_config_from_env().is_none()
+        assert alert_index_from_env() == "mamori-alertas"
+    }
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("MAMORI_INDEXER_URL", "http://opensearch.local:9200"),
+            ("MAMORI_INDEXER_API_KEY", "clave"),
+            ("MAMORI_INDEXER_INDEX", "alertas-casa"),
+        ])?)
+    } {
+        let cfg = std.Option.get(index_config_from_env())?
+        assert cfg.base == "http://opensearch.local:9200"
+        assert cfg.api_key == Option.Some("clave")
+        assert alert_index_from_env() == "alertas-casa"
+    }
+}

@@ -68,7 +68,7 @@ pub fn snapshot_from_agents(
         let ip = agent.ip.clone()
         let mac = agent.mac.clone()
         // La telemetría rellena los huecos del manager (no los pisa).
-        for asset in assets.clone() {
+        for asset in assets {
             if asset.agent_id != agent.id {
                 continue
             }
@@ -84,7 +84,7 @@ pub fn snapshot_from_agents(
         }
         // Eventos de software atribuidos a este agente (el resto se descartan).
         let events: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
-        for pkg in packages.clone() {
+        for pkg in packages {
             if pkg.agent_id != agent.id {
                 continue
             }
@@ -124,7 +124,7 @@ pub fn render_scope_facts(snapshot: ScopeSnapshot) -> str {
         return out
     }
     for ep in snapshot.endpoints.clone() {
-        let line: str = "- agente ${ep.agent_id} · ${ep.name} · estado=${ep.status} · usuario=${or_none(ep.user.clone())} · ip=${or_none(ep.ip.clone())} · mac=${or_none(ep.mac.clone())} · so=${or_none(ep.os_name.clone())} ${or_none(ep.os_version.clone())}"
+        let line: str = "- agente ${ep.agent_id} · ${ep.name} · estado=${ep.status} · usuario=${or_none(ep.user)} · ip=${or_none(ep.ip)} · mac=${or_none(ep.mac)} · so=${or_none(ep.os_name)} ${or_none(ep.os_version)}"
         out.push(line)
         out.push("\n")
         if ep.packages.len() > 0 {

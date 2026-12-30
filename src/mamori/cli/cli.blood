@@ -1244,6 +1244,8 @@ pub fn cmd_contain(args: ContainArgs) -> CmdResult
         std.sys.Random,
         std.sys.Env,
         mamori.core.ActionAdapter,
+        mamori.notify.Notifier,
+        http.Client,
     }
     fails {
         std.sys.IoError,
@@ -1365,6 +1367,69 @@ pub fn cmd_contain(args: ContainArgs) -> CmdResult
     lines.push(
         "🧾 Registrada en el log de auditoría (agente: contain, perfil: responder).",
     )
+    // Lados de efectos de la ejecución: entrega por el método de recepción
+    // configurado (MAMORI_NOTIFY) y registro en el SIEM si el indexer está
+    // configurado (MAMORI_INDEXER_URL; sin él no hay escritura — denegar
+    // por defecto). Un fallo aquí es una advertencia: la acción ya se
+    // ejecutó y el log ya firmó — el código de salida no cambia y nunca hay
+    // un «entregado/registrado» en silencio.
+    let draft = mamori.notify.AlertDraft {
+        title: "contain: acción ${data.action_type} ejecutada",
+        severity: "medium",
+        description: "Acción ${data.action_type} sobre ${data.target_type}/${data.target_id} ejecutada tras aprobación humana (propuesta ${args.proposal_id}). Resultado: ${exec.result}",
+        agent_id: Option.Some(data.target_id.clone()),
+        techniques: Vec.new<str>(),
+        source: "contain",
+    }
+    try {
+        mamori.notify.Notifier.notify(draft)?
+    } catch {
+        mamori.notify.NotifyError.UnknownMethod { detail: d } => {
+            let msg: str = "⚠️  Método de recepción desconocido ("
+            msg.push(d)
+            msg.push("): la alerta no se entregó.")
+            lines.push(msg)
+        },
+        mamori.notify.NotifyError.Transport { detail: d } => {
+            let msg: str = "⚠️  Entrega de la alerta falló ("
+            msg.push(d)
+            msg.push(").")
+            lines.push(msg)
+        },
+    }
+    match mamori.notify.index_config_from_env() {
+        .Some(cfg) => {
+            try {
+                mamori.notify.index_alert(cfg, mamori.notify.alert_index_from_env(), draft)?
+            } catch {
+                mamori.adapters.opensearch.OpenSearchError.Http { detail: d } => {
+                    let msg: str = "⚠️  El SIEM respondió con error ("
+                    msg.push(d)
+                    msg.push("): la alerta no se registró.")
+                    lines.push(msg)
+                },
+                mamori.adapters.opensearch.OpenSearchError.BadResponse { detail: d } => {
+                    let msg: str = "⚠️  Respuesta ilegible del SIEM ("
+                    msg.push(d)
+                    msg.push("): la alerta no se registró.")
+                    lines.push(msg)
+                },
+                mamori.adapters.opensearch.OpenSearchError.WriteDenied { index: ix } => {
+                    let msg: str = "⚠️  Escritura al índice "
+                    msg.push(ix)
+                    msg.push(" denegada por el adaptador.")
+                    lines.push(msg)
+                },
+                http.ClientError.Request { .. } => {
+                    lines.push("⚠️  No se pudo contactar al indexer: la alerta no se registró.")
+                },
+                http.ClientError.Response { .. } => {
+                    lines.push("⚠️  El indexer respondió con error: la alerta no se registró.")
+                },
+            }
+        },
+        .None => {},
+    }
     CmdResult { code: 0, lines: lines }
 }
 

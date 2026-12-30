@@ -785,6 +785,9 @@ test "cli: contain ejecuta una acción aprobada con su identificador (esquema 2)
         AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
         HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
         mamori.core.ActionAdapter.Stub,
+        std.sys.Stdio.Null,
+        mamori.notify.Notifier.Log,
+        http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         let scope: Vec<str> = Vec.new<str>()
         scope.push("host-01")
@@ -855,6 +858,9 @@ test "cli: contain niega una acción no aprobada (solo se ejecutan aprobadas)" {
         AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
         HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "   ", answer: false }),
         mamori.core.ActionAdapter.Stub,
+        std.sys.Stdio.Null,
+        mamori.notify.Notifier.Log,
+        http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         let scope: Vec<str> = Vec.new<str>()
         scope.push("host-01")
@@ -900,6 +906,9 @@ test "cli: contain con identificador inexistente sale 1" {
         std.sys.Random.Fixed,
         std.sys.Env.Empty,
         mamori.core.ActionAdapter.Stub,
+        std.sys.Stdio.Null,
+        mamori.notify.Notifier.Log,
+        http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         let r = cmd_contain(ContainArgs {
             database: "nodes.jsonl",
@@ -1033,5 +1042,139 @@ test "cli: cmd_chat con objetivo o modelo desconocido es error tipado" {
         let r2 = cmd_chat(chat_args("watch", "gpt4o"))?
         assert r2.code == 1
         assert lines_have(r2.lines, "Modelo no reconocido")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// contain → recepción de alertas (Notifier + registro en el SIEM)
+// ---------------------------------------------------------------------------
+
+test "cli: contain notifica la ejecución; un fallo de entrega es advertencia" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub-contain"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+        std.sys.Stdio.BrokenPipe,
+        mamori.notify.Notifier.Log,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r1 = cmd_respond(RespondArgs {
+            adapter: "wazuh",
+            alert_id: "777",
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            output: Option.None,
+            scope: scope.clone(),
+            enable_response: false,
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r1.code == 0
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        // La ejecución no cambia por el lado de efectos: código 0 y la
+        // acción ejecutada...
+        assert r2.code == 0
+        assert lines_contain(r2.lines, "Ejecutada (dry-run)")
+        // ...el fallo de entrega (BrokenPipe → Transport) es advertencia,
+        // nunca un error que cambie el resultado.
+        assert lines_contain(r2.lines, "Entrega de la alerta falló")
+        // El log firmado conserva la ejecución (execute_action).
+        let audit = mamori.core.AuditLog { path: "audit.jsonl" }
+        let entries = audit.entries()?
+        let exec = entry_with_action(entries, "execute_action")
+        assert exec.is_some()
+    }
+}
+
+test "cli: contain registra la alerta en el SIEM si el indexer está configurado" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("MAMORI_INDEXER_URL", "http://opensearch.local:9200"),
+        ])?),
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub-contain"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+        std.sys.Stdio.Null,
+        mamori.notify.Notifier.Log,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/mamori-alertas/_doc" },
+                    201,
+                    "{\"ok\":true}",
+                ),
+            ],
+        }),
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r1 = cmd_respond(RespondArgs {
+            adapter: "wazuh",
+            alert_id: "777",
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            output: Option.None,
+            scope: scope.clone(),
+            enable_response: false,
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r1.code == 0
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        assert r2.code == 0
+        // La alerta quedó registrada en el índice del indexer (POST _doc
+        // con el borrador: source contain, la acción ejecutada).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "http://opensearch.local:9200/mamori-alertas/_doc"
+        let body = match reqs[0].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        assert body.contains("contain")
+        assert body.contains("isolate_host")
+        // Sin advertencia de registro (el indexer respondió 201).
+        assert !lines_contain(r2.lines, "no se registró")
     }
 }

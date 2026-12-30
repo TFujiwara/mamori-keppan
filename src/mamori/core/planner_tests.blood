@@ -1,0 +1,50 @@
+/// Tests del planificador (puerto de la sección planner de la suite Python).
+/// Lógica pura: sin efectos.
+namespace mamori.core
+
+test "planner: el plan de triaje encadena dependencias" {
+    let p = Planner {}
+    let tasks = p.plan_from_objective("Triaje de alerta", Vec.new<str>())
+    assert tasks.len() == 4
+    // La primera sin dependencias está lista.
+    let first = p.next_task()
+    assert first.is_some()
+    if first is .Some(t) {
+        assert t.id == "task_fetch_alert"
+    }
+    // Con dependencias pendientes: nada lista.
+    p.complete_task("task_fetch_alert", Option.Some("alerta-42"))
+    let second = p.next_task()
+    if second is .Some(t) {
+        assert t.id == "task_host_context"
+    }
+    p.complete_task("task_host_context")
+    p.complete_task("task_mitre_mapping")
+    p.complete_task("task_report")
+    assert p.all_done()
+    let none = p.next_task()
+    assert none.is_none()
+}
+
+test "planner: tarea fallida bloquea la cadena aguas abajo" {
+    let p = Planner {}
+    p.plan_from_objective("triaje", Vec.new<str>())
+    p.complete_task("task_fetch_alert", Option.None, "failed")
+    // La siguiente depende de fetch_alert (no done): sigue bloqueada.
+    let blocked = p.next_task()
+    assert blocked.is_none()
+    // failed es terminal, pero el plan no está completo (quedan pendings).
+    assert !p.all_done()
+}
+
+test "planner: el plan de contención propone, nunca ejecuta" {
+    let p = Planner {}
+    let tasks = p.plan_containment("Contener", Vec.new<str>())
+    assert tasks.len() == 3
+    // La tarea de respuesta la redacta el agente responder…
+    assert tasks[1].agent == "responder"
+    // …y queda pendiente de aprobación humana (nunca ejecución directa).
+    assert tasks[1].description.contains("aprobación")
+    assert tasks[1].dependencies.len() == 1
+    assert tasks[1].dependencies[0] == "task_analyze"
+}

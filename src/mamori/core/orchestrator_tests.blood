@@ -1,0 +1,83 @@
+/// Tests del orquestador (puerto de la sección orchestrator de la suite
+/// Python). MemFs + Clock.Test (+ Random.Fixed para el cierre firmado):
+/// sin disco.
+namespace mamori.core
+
+test "orchestrator: open_case registra caso y alcance" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let o = Orchestrator {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+        }
+        let scope = Vec.new<str>()
+        scope.push("host-01")
+        let state = o.open_case("case-001", "investigar host-01", Option.Some(scope))?
+        assert state.case_id == "case-001"
+        assert state.status == "open"
+        // El caso está en el grafo.
+        let found = o.graph.get_case("case-001")?
+        assert found.is_some()
+        // El alcance pasó a ScopeRules de host en la política.
+        assert o.policy.scope.len() == 1
+        assert o.policy.scope[0].resource_type == "host"
+        assert o.policy.scope[0].resource_id == "host-01"
+    }
+}
+
+test "orchestrator: límites de tokens y vueltas" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let o = Orchestrator {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+        }
+        let state = CaseState {
+            case_id: "case-001",
+            objective: "obj",
+            tokens_limit: 100,
+            turns_limit: 2,
+            cost_tokens: 50,
+            current_turn: 1,
+        }
+        assert o.check_limits(state, 40, 1) // 90 ≤ 100 y 2 ≤ 2
+        assert !o.check_limits(state, 60, 1) // 110 > 100
+        assert !o.check_limits(state, 0, 2) // vuelta 3 > 2
+        // Límite 0 = sin límite.
+        let unlimited = CaseState { case_id: "x", objective: "y" }
+        assert o.check_limits(unlimited, 1_000_000, 1_000_000)
+    }
+}
+
+test "orchestrator: record_cost acumula y mide transcurrido" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let o = Orchestrator {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+        }
+        let state = o.open_case("case-001", "obj")?
+        o.record_cost(mut state, 100)
+        assert state.cost_tokens == 100
+        assert state.current_turn == 1
+        o.record_cost(mut state, 50, 2)
+        assert state.cost_tokens == 150
+        assert state.current_turn == 3
+    }
+}
+
+test "orchestrator: close_case registra el cierre en el log firmado" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let o = Orchestrator {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+        }
+        let state = o.open_case("case-001", "obj")?
+        o.record_cost(mut state, 100)
+        o.close_case(mut state)?
+        assert state.status == "closed"
+        // El cierre quedó en el log (el grafo es inmutable: no se muta el
+        // nodo del caso).
+        let entries = o.audit.entries_for("case-001")?
+        assert entries.len() == 1
+        assert entries[0].action == "close_case"
+        assert o.audit.verify_chain()?
+    }
+}

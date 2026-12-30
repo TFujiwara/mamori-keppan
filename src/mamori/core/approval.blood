@@ -1,0 +1,535 @@
+/// Puerta de aprobación: el único camino hacia una acción de nivel 2 (puerto
+/// de src/mamori/core/approval.py).
+///
+/// Flujo (documento de diseño, "Agente de respuesta → Política y aprobación →
+/// Adaptadores de acción"):
+///
+/// 1. ``propose`` — el agente de respuesta redacta una acción (nivel 1:
+///    proponer). Queda registrada como nodo del grafo (procedencia) y como
+///    entrada "proposed" en el log firmado.
+/// 2. ``approve`` / ``deny`` — decisión **humana**, caso por caso, con
+///    evidencia adjunta. El modelo y los modos automáticos no pueden aprobar
+///    (guarda de identidades prohibidas).
+/// 3. ``execute`` — solo si está aprobada y pasa el motor de políticas
+///    (nivel 2, alcance explícito, límite de ritmo). Ejecuta vía el servicio
+///    ActionAdapter.
+/// 4. ``revert`` — deshace una acción ejecutada mediante su acción inversa.
+///
+/// El estado de cada acción se deriva del log de auditoría firmado (fuente
+/// autoritaria, append-only): la última entrada para una propuesta marca su
+/// estado. El grafo guarda la propuesta inmutable con su procedencia; el log
+/// guarda las decisiones. Separación provenance/decisión a propósito.
+///
+/// El puerto sustituye el ``adapters: dict[str, Any]`` de Python por el
+/// servicio ActionAdapter: Blood no tiene trait objects, y un servicio con
+/// capas es el equivalente idiomático — y sin capa provista no hay camino a
+/// nivel 2 (denegar por defecto).
+namespace mamori.core
+
+/// Transición de estado inválida o acción mal configurada.
+@derive(std.Eq, std.Show)
+pub enum ApprovalError {
+    /// La propuesta referida no existe en el grafo.
+    ProposalMissing { id: str }
+    /// Tipo de acción no registrado, sin inversa, tipo de objetivo que no
+    /// cuadra o datos de propuesta ilegibles (mal configurada).
+    BadConfig { detail: str }
+    /// Transición de estado inválida (solo se aprueban pendientes, etc.).
+    InvalidStatus { detail: str }
+}
+
+/// Denegación de permiso: nivel, alcance, ritmo o identidad del aprobador.
+@derive(std.Eq, std.Show)
+pub enum PermissionError {
+    /// Identidad que nunca puede aprobar ni denegar (modelo o modo automático).
+    ForbiddenApprover { identity: str }
+    /// Nivel insuficiente, alcance vacío/fuera de alcance o ritmo superado.
+    Denied { detail: str }
+}
+
+/// Error del adaptador de acción (nivel 2 hacia sistemas externos).
+@derive(std.Eq, std.Show)
+pub enum AdapterError {
+    /// Tipo de acción sin adaptador registrado (denegar por defecto).
+    NoAdapter { action_type: str }
+    /// El adaptador falló al ejecutar o revertir.
+    Failed { detail: str }
+}
+
+/// Servicio de acciones de nivel 2: el único camino desde la puerta de
+/// aprobación hacia sistemas externos. Cada capa decide qué tipos de acción
+/// sabe ejecutar; sin capa provista no hay camino (denegar por defecto).
+pub shareable service ActionAdapter {
+    /// Ejecuta la acción sobre target_id; devuelve el resultado como dato JSON.
+    fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError }
+    /// Revierte una acción ejecutada mediante su acción inversa.
+    fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError }
+}
+
+/// Capa de prueba determinista: conoce los seis tipos del registro explícito
+/// y responde con un marcador fijo; cualquier otro tipo es NoAdapter.
+pub layer ActionAdapter.Stub: ActionAdapter {
+    fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
+        stub_marker(action_type)?
+    }
+    fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
+        stub_marker(action_type)?
+    }
+}
+
+priv fn stub_marker(action_type: str) -> str fails { AdapterError } {
+    if action_type == "isolate_host" || action_type == "unisolate_host"
+        || action_type == "block_indicator" || action_type == "unblock_indicator"
+        || action_type == "disable_account" || action_type == "enable_account"
+    {
+        "stub-ok"
+    } else {
+        fail AdapterError.NoAdapter { action_type: action_type.clone() }
+    }
+}
+
+/// Datos de una propuesta de acción (serializados como data del nodo).
+@derive(std.Json)
+pub struct ProposalData {
+    pub case_id: str
+    pub action_type: str
+    pub target_type: str
+    pub target_id: str
+    /// Nivel requerido para ejecutar (ACT_APPROVED = 2).
+    pub level: u64
+    pub reversible: bool
+    pub inverse_type: str
+    /// Parámetros de la acción como dato JSON (opaco, como CaseNode.data).
+    pub params: str
+    pub evidence_node_ids: Vec<str>
+    pub status: str
+    pub proposed_at: str
+}
+
+/// Decisión humana registrada (approve/deny).
+pub struct Decision {
+    pub id: str
+    pub status: str
+    pub approver: str
+}
+
+/// Ejecución registrada (execute).
+pub struct Execution {
+    pub id: str
+    pub status: str
+    pub result: str
+}
+
+/// Reversión registrada (revert).
+pub struct Reverted {
+    pub id: str
+    pub status: str
+    pub inverse_type: str
+    pub result: str
+}
+
+/// Detalle de execute/revert registrado en el log.
+@derive(std.Json)
+pub struct ActionDetail {
+    pub action_type: str
+    pub target: str
+    pub result: str
+    pub inverse_type: Option<str> = Option.None
+}
+
+/// Puerta de aprobación: gestiona el ciclo de vida de las acciones de
+/// respuesta (nivel 2).
+pub struct ApprovalGate {
+    pub graph: CaseGraph
+    pub audit: AuditLog
+    pub policy: PolicyEngine
+}
+
+/// Plegado de mayúsculas ASCII a minúsculas (Blood no trae .lower(); las
+/// identidades prohibidas son ASCII).
+priv fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// Igualdad sin distinción de mayúsculas (plegado ASCII byte a byte).
+priv fn eq_folded(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let same: bool = true
+    loop (i: u64 = 0) {
+        if i >= a.len() {
+            break
+        }
+        if fold_byte(a.byte(i)) != fold_byte(b.byte(i)) {
+            same = false
+            break
+        }
+        continue(i + 1)
+    }
+    same
+}
+
+/// Identidades que nunca pueden aprobar ni denegar: el modelo ni ningún modo
+/// automático (diseño: "prohibir que el modelo o un modo automático aprueben
+/// acciones de nivel 2"). Un humano aprueba siempre con su identidad propia.
+pub fn is_forbidden_approver(identity: str) -> bool {
+    let forbidden = Vec.new<str>()
+    forbidden.push("responder")
+    forbidden.push("reader")
+    forbidden.push("engineer")
+    forbidden.push("llm")
+    forbidden.push("model")
+    forbidden.push("auto")
+    forbidden.push("automated")
+    forbidden.push("turbo")
+    forbidden.push("system")
+    forbidden.push("mamori")
+    forbidden.push("orchestrator")
+    forbidden.push("planner")
+    forbidden.push("gate")
+    forbidden.push("approval")
+    forbidden.push("approval_gate")
+    let trimmed = identity.trim()
+    for f in forbidden {
+        if eq_folded(trimmed, f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Valida al aprobador humano: no vacío y no prohibido. Devuelve la identidad
+/// limpia (trim).
+pub fn require_human(approver: str) -> str fails { PermissionError } {
+    let trimmed = approver.trim()
+    if trimmed.is_empty() {
+        fail PermissionError.Denied {
+            detail: "toda acción de nivel 2 requiere un aprobador humano identificado"
+        }
+    }
+    if is_forbidden_approver(trimmed) {
+        fail PermissionError.ForbiddenApprover { identity: trimmed }
+    }
+    trimmed
+}
+
+/// Estado actual de la acción: decisión de la última entrada del log. Sin
+/// entradas: "unknown" (denegar por defecto: estado que no se puede leer, no
+/// hay).
+pub fn ApprovalGate.get_status(gate: ApprovalGate, proposal_id: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let entries = gate.audit.entries_for(proposal_id)?
+    if entries.is_empty() {
+        return "unknown"
+    }
+    let last = entries[entries.len() - 1].clone()
+    match last.decision {
+        .Some(d) => d.clone(),
+        .None => "unknown",
+    }
+}
+
+/// Carga los datos de una propuesta desde el nodo del grafo. Denegar por
+/// defecto: propuesta inexistente es ProposalMissing; datos ilegibles,
+/// BadConfig.
+priv fn proposal_data(gate: ApprovalGate, proposal_id: str) -> ProposalData
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError, ApprovalError }
+{
+    let node = match gate.graph.get_node(proposal_id)? {
+        .Some(n) => n,
+        .None => fail ApprovalError.ProposalMissing { id: proposal_id.clone() },
+    }
+    let decoded = try std.json.decode<ProposalData>(node.data)
+    match decoded {
+        .Ok(d) => d,
+        .Err(_) => fail ApprovalError.BadConfig { detail: "datos de propuesta ilegibles" },
+    }
+}
+
+/// Especificación de una propuesta: agrupa los cuatro strings relacionados
+/// (lint swappable_str_params). Transponer action_type/target_type la
+/// pillaría la validación, pero transponer case_id enlazaría la evidencia al
+/// caso equivocado en silencio.
+pub struct ProposalSpec {
+    pub case_id: str
+    pub action_type: str
+    pub target_type: str
+    pub target_id: str
+}
+
+/// Redacta una acción de respuesta y la deja pendiente de aprobación.
+///
+/// Denegar por defecto: el tipo debe estar en el registro explícito, ser
+/// reversible y coincidir con su tipo de objetivo. Proponer es actividad de
+/// nivel 1 (PROPOSE).
+pub fn ApprovalGate.propose(
+    gate: ApprovalGate,
+    spec: ProposalSpec,
+    params: Option<str> = Option.None,
+    evidence_node_ids: Option<Vec<str>> = Option.None,
+    agent: str = "responder",
+    model: Option<str> = Option.None,
+    query: Option<str> = Option.None,
+) -> CaseNode
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        StoreError,
+        ApprovalError,
+        PermissionError,
+    }
+{
+    let action_spec = match get_action_spec(spec.action_type) {
+        .Some(s) => s,
+        .None => fail ApprovalError.BadConfig {
+            detail: "tipo de acción no registrado (denegar por defecto)"
+        },
+    }
+    if !is_reversible(spec.action_type) {
+        fail ApprovalError.BadConfig { detail: "la acción no tiene inversa definida" }
+    }
+    if spec.target_type != action_spec.target_type {
+        fail ApprovalError.BadConfig {
+            detail: "${spec.action_type} actúa sobre ${action_spec.target_type}, no sobre ${spec.target_type}"
+        }
+    }
+    if !gate.policy.check_level(PermissionLevel.Propose) {
+        fail PermissionError.Denied { detail: "nivel insuficiente para proponer acciones" }
+    }
+    let data = ProposalData {
+        case_id: spec.case_id.clone(),
+        action_type: spec.action_type.clone(),
+        target_type: spec.target_type.clone(),
+        target_id: spec.target_id.clone(),
+        level: 2,
+        reversible: true,
+        inverse_type: action_spec.inverse_type.clone(),
+        params: (params ?? "{}").clone(),
+        evidence_node_ids: (evidence_node_ids ?? Vec.new<str>()).clone(),
+        status: "proposed",
+        proposed_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+    let data_json = std.json.encode(data)
+    let node = gate.graph.add_node(
+        NODE_TYPE_ACTION,
+        data_json,
+        agent,
+        Option.Some("approval_gate"),
+        query,
+        Option.None,
+        model,
+    )?
+    if !spec.case_id.is_empty() {
+        gate.graph.add_edge(EdgeSpec {
+            source_id: node.id.clone(),
+            target_id: spec.case_id.clone(),
+            relation: "evidencia de",
+            agent: agent.clone(),
+            tool: Option.Some("approval_gate"),
+        })?
+    }
+    gate.audit.record(
+        agent,
+        "propose_action",
+        Option.Some(node.id.clone()),
+        Option.Some(data_json),
+        Option.Some("proposed"),
+        Option.None,
+    )?
+    node
+}
+
+/// Aprueba una propuesta pendiente. Solo un humano identificado.
+pub fn ApprovalGate.approve(gate: ApprovalGate, proposal_id: str, approver: str) -> Decision
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError, ApprovalError, PermissionError }
+{
+    let human = require_human(approver)?
+    let status = gate.get_status(proposal_id)?
+    if status != "proposed" {
+        fail ApprovalError.InvalidStatus {
+            detail: "solo se aprueban propuestas pendientes (estado actual: ${status})"
+        }
+    }
+    let data = proposal_data(gate, proposal_id)?
+    gate.audit.record(
+        human,
+        "approve_action",
+        Option.Some(proposal_id.clone()),
+        Option.Some(data.action_type.clone()),
+        Option.Some("approved"),
+        Option.Some(human.clone()),
+    )?
+    Decision { id: proposal_id.clone(), status: "approved", approver: human }
+}
+
+/// Deniega una propuesta pendiente. Solo un humano identificado.
+pub fn ApprovalGate.deny(
+    gate: ApprovalGate,
+    proposal_id: str,
+    approver: str,
+    reason: str = "",
+) -> Decision
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError, ApprovalError, PermissionError }
+{
+    let human = require_human(approver)?
+    let status = gate.get_status(proposal_id)?
+    if status != "proposed" {
+        fail ApprovalError.InvalidStatus {
+            detail: "solo se deniegan propuestas pendientes (estado actual: ${status})"
+        }
+    }
+    let data = proposal_data(gate, proposal_id)?
+    let detail = if reason.is_empty() {
+        data.action_type.clone()
+    } else {
+        reason.clone()
+    }
+    gate.audit.record(
+        human,
+        "deny_action",
+        Option.Some(proposal_id.clone()),
+        Option.Some(detail),
+        Option.Some("denied"),
+        Option.Some(human.clone()),
+    )?
+    Decision { id: proposal_id.clone(), status: "denied", approver: human }
+}
+
+/// Ejecuta una acción aprobada si pasa el motor de políticas.
+///
+/// El orden importa (fiel al original): estado → nivel → alcance explícito →
+/// alcance → ritmo → adaptador. Cada denegación es tipada; denegar por
+/// defecto. La ejecución queda registrada y el ritmo se marca.
+pub fn ApprovalGate.execute(
+    mut gate: ApprovalGate,
+    proposal_id: str,
+) -> Execution
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ActionAdapter }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        StoreError,
+        ApprovalError,
+        PermissionError,
+        AdapterError,
+    }
+{
+    let status = gate.get_status(proposal_id)?
+    if status != "approved" {
+        fail ApprovalError.InvalidStatus {
+            detail: "solo se ejecutan acciones aprobadas (estado actual: ${status})"
+        }
+    }
+    if !gate.policy.check_level(PermissionLevel.ActApproved) {
+        fail PermissionError.Denied {
+            detail: "nivel 2 (ACT_APPROVED) desactivado: las acciones de respuesta están desactivadas por defecto"
+        }
+    }
+    let data = proposal_data(gate, proposal_id)?
+    // Alcance explícito: denegar por defecto para operaciones peligrosas.
+    if gate.policy.scope.is_empty() {
+        fail PermissionError.Denied {
+            detail: "el caso no tiene alcance explícito: las acciones de nivel 2 requieren una lista explícita de recursos (denegar por defecto)"
+        }
+    }
+    if !gate.policy.check_scope(data.target_type, data.target_id) {
+        fail PermissionError.Denied {
+            detail: "fuera de alcance: ${data.target_type}/${data.target_id}"
+        }
+    }
+    // Límite de ritmo: corte automático si se supera.
+    if !gate.policy.check_rate(data.action_type) {
+        fail PermissionError.Denied {
+            detail: "límite de ritmo superado para ${data.action_type}"
+        }
+    }
+    let result = ActionAdapter.execute(data.action_type, data.target_id, data.params)?
+    gate.policy.record_action(data.action_type)
+    let detail = std.json.encode(ActionDetail {
+        action_type: data.action_type.clone(),
+        target: data.target_id.clone(),
+        result: result.clone(),
+        inverse_type: Option.None,
+    })
+    gate.audit.record(
+        "approval_gate",
+        "execute_action",
+        Option.Some(proposal_id.clone()),
+        Option.Some(detail),
+        Option.Some("executed"),
+        Option.None,
+    )?
+    Execution { id: proposal_id.clone(), status: "executed", result: result }
+}
+
+/// Deshace una acción ejecutada mediante su acción inversa.
+///
+/// Revertir también cambia sistemas, así que exige aprobación humana y nivel
+/// 2, igual que ejecutar. (Fiel al original: revert no marca el límite de
+/// ritmo — el original tampoco lo limita.)
+pub fn ApprovalGate.revert(
+    gate: ApprovalGate,
+    proposal_id: str,
+    approver: str,
+) -> Reverted
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ActionAdapter }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        StoreError,
+        ApprovalError,
+        PermissionError,
+        AdapterError,
+    }
+{
+    let human = require_human(approver)?
+    let status = gate.get_status(proposal_id)?
+    if status != "executed" {
+        fail ApprovalError.InvalidStatus {
+            detail: "solo se revierten acciones ejecutadas (estado actual: ${status})"
+        }
+    }
+    if !gate.policy.check_level(PermissionLevel.ActApproved) {
+        fail PermissionError.Denied { detail: "nivel 2 desactivado: no se pueden revertir acciones" }
+    }
+    let data = proposal_data(gate, proposal_id)?
+    let spec = match get_action_spec(data.action_type) {
+        .Some(s) => s,
+        .None => fail ApprovalError.BadConfig { detail: "la acción no es reversible" },
+    }
+    if !is_reversible(data.action_type) {
+        fail ApprovalError.BadConfig { detail: "la acción no es reversible" }
+    }
+    let result = ActionAdapter.reverse(data.action_type, data.target_id, data.params)?
+    let detail = std.json.encode(ActionDetail {
+        action_type: data.action_type.clone(),
+        target: data.target_id.clone(),
+        result: result.clone(),
+        inverse_type: Option.Some(spec.inverse_type.clone()),
+    })
+    gate.audit.record(
+        human,
+        "revert_action",
+        Option.Some(proposal_id.clone()),
+        Option.Some(detail),
+        Option.Some("reverted"),
+        Option.Some(human.clone()),
+    )?
+    Reverted {
+        id: proposal_id.clone(),
+        status: "reverted",
+        inverse_type: spec.inverse_type,
+        result: result,
+    }
+}

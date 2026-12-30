@@ -1,0 +1,42 @@
+/// Tests del registro explícito de acciones (puerto de la sección action de
+/// la suite Python). Lógica pura: sin efectos, sin provides.
+namespace mamori.core
+
+test "action: el registro explícito deniega por defecto" {
+    assert is_known_action("isolate_host")
+    assert !is_known_action("delete_everything")
+    assert !is_known_action("")
+    let spec = get_action_spec("delete_everything")
+    assert spec.is_none()
+    assert !is_reversible("delete_everything")
+}
+
+test "action: involución mutua reversible en los seis tipos" {
+    // Cada acción declara su inversa y la inversa apunta de vuelta.
+    assert is_reversible("isolate_host")
+    assert is_reversible("unisolate_host")
+    assert is_reversible("block_indicator")
+    assert is_reversible("unblock_indicator")
+    assert is_reversible("disable_account")
+    assert is_reversible("enable_account")
+}
+
+test "action: specs con tipo de objetivo y descripción" {
+    match get_action_spec("isolate_host") {
+        .Some(s) => {
+            assert s.inverse_type == "unisolate_host"
+            assert s.target_type == "host"
+            assert !s.description.is_empty()
+            assert s.reversible
+        },
+        .None => assert false,
+    }
+    match get_action_spec("block_indicator") {
+        .Some(s) => assert s.target_type == "indicator",
+        .None => assert false,
+    }
+    match get_action_spec("disable_account") {
+        .Some(s) => assert s.target_type == "account",
+        .None => assert false,
+    }
+}

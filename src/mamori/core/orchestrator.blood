@@ -1,0 +1,131 @@
+/// Orquestador: recibe el objetivo, abre el caso, vigila límites (puerto de
+/// src/mamori/core/orchestrator.py).
+///
+/// El puerto NO muta el nodo del grafo al cerrar (JSONL es append-only): el
+/// cierre se registra en el log firmado — la fuente autoritaria del estado
+/// vivo, fiel al diseño v0.4 ("el estado vivo se deriva del log firmado").
+namespace mamori.core
+
+/// Estado de un caso en ejecución (estado vivo; el grafo y el log guardan la
+/// historia inmutable).
+pub struct CaseState {
+    pub case_id: str
+    pub objective: str
+    pub scope: Vec<str> = []
+    pub status: str = "open"
+    /// Marca de inicio monotónica (Clock.now(), ns): el transcurrido no se
+    /// engaña con saltos del reloj de pared (misma mejora que policy).
+    pub started_ns: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub cost_tokens: u64 = 0
+    /// 0 = sin límite.
+    pub tokens_limit: u64 = 0
+    pub turns_limit: u64 = 0
+    pub current_turn: u64 = 0
+}
+
+/// Detalle del cierre registrado en el log.
+@derive(std.Json)
+pub struct CaseClosure {
+    pub status: str
+    pub elapsed_ns: u64
+    pub total_tokens: u64
+}
+
+/// Coordina un caso: abre, vigila límites, cierra.
+pub struct Orchestrator {
+    pub graph: CaseGraph
+    pub audit: AuditLog
+    pub policy: PolicyEngine = PolicyEngine {}
+}
+
+/// Abre un nuevo caso y lo registra en el grafo; cada elemento del alcance
+/// pasa a ser una ScopeRule de host en la política (denegar por defecto: el
+/// nivel 2 exige alcance explícito).
+pub fn Orchestrator.open_case(
+    mut o: Orchestrator,
+    case_id: str,
+    objective: str,
+    scope: Option<Vec<str>> = Option.None,
+) -> CaseState
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, StoreError }
+{
+    let items = (scope ?? Vec.new<str>()).clone()
+    o.graph.create_case(case_id, objective, items)?
+    for item in items {
+        o.policy.add_scope(ScopeRule {
+            resource_type: "host",
+            resource_id: item.clone(),
+        })
+    }
+    CaseState {
+        case_id: case_id.clone(),
+        objective: objective.clone(),
+        scope: items,
+        status: "open",
+        started_ns: std.sys.Clock.now(),
+        elapsed_ns: 0,
+        cost_tokens: 0,
+        tokens_limit: 0,
+        turns_limit: 0,
+        current_turn: 0,
+    }
+}
+
+/// ¿Se han superado los límites del caso? (límite 0 = sin límite)
+pub fn Orchestrator.check_limits(
+    o: Orchestrator,
+    state: CaseState,
+    tokens: u64 = 0,
+    turns: u64 = 1,
+) -> bool {
+    if state.tokens_limit > 0 && state.cost_tokens + tokens > state.tokens_limit {
+        return false
+    }
+    if state.turns_limit > 0 && state.current_turn + turns > state.turns_limit {
+        return false
+    }
+    true
+}
+
+/// Registra el coste de un turno in place: tokens, vueltas y tiempo
+/// transcurrido (monotónico).
+pub fn Orchestrator.record_cost(
+    o: Orchestrator,
+    mut state: CaseState,
+    tokens: u64,
+    turns: u64 = 1,
+) -> ()
+    needs { std.sys.Clock }
+{
+    state.cost_tokens = state.cost_tokens + tokens
+    state.current_turn = state.current_turn + turns
+    state.elapsed_ns = std.sys.Clock.now() - state.started_ns
+}
+
+/// Cierra el caso in place: actualiza el estado vivo y registra el cierre en
+/// el log firmado (el grafo es inmutable: no se muta el nodo).
+pub fn Orchestrator.close_case(
+    o: Orchestrator,
+    mut state: CaseState,
+    final_status: str = "closed",
+) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError }
+{
+    state.status = final_status.clone()
+    let detail = std.json.encode(CaseClosure {
+        status: state.status.clone(),
+        elapsed_ns: state.elapsed_ns,
+        total_tokens: state.cost_tokens,
+    })
+    let _ = o.audit.record(
+        "orchestrator",
+        "close_case",
+        Option.Some(state.case_id.clone()),
+        Option.Some(detail),
+        Option.Some(state.status.clone()),
+        Option.None,
+    )?
+}

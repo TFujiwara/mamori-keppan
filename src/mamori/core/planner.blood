@@ -1,0 +1,152 @@
+/// Planificador: descompone el objetivo en tareas y elige la siguiente
+/// (puerto de src/mamori/core/planner.py).
+///
+/// El planificador nunca planifica la ejecución directa de una acción: la
+/// tarea de respuesta PROPONE (nivel 1); ejecutar exige aprobación humana
+/// explícita vía ApprovalGate.
+namespace mamori.core
+
+/// Una tarea a ejecutar por un agente worker.
+pub struct Task {
+    pub id: str
+    pub description: str
+    /// reader, engineer, responder
+    pub agent: str
+    /// IDs de tareas previas
+    pub dependencies: Vec<str> = []
+    /// pending, running, done, failed
+    pub status: str = "pending"
+    pub result: Option<str> = Option.None
+}
+
+/// Descompone el objetivo en tareas y decide la siguiente a ejecutar.
+pub struct Planner {
+    pub tasks: Vec<Task> = []
+}
+
+/// Plan inicial basado en la fase del roadmap (v0.1: triaje de alertas):
+/// detalles de la alerta → contexto del host → MITRE ATT&CK → informe.
+pub fn Planner.plan_from_objective(mut p: Planner, objective: str, scope: Vec<str>) -> Vec<Task> {
+    let tasks = Vec.new<Task>()
+    tasks.push(Task {
+        id: "task_fetch_alert",
+        description: "Obtener y analizar la alerta del SIEM",
+        agent: "reader",
+        dependencies: [],
+        status: "pending",
+        result: Option.None,
+    })
+    tasks.push(Task {
+        id: "task_host_context",
+        description: "Obtener contexto del host afectado (logs, procesos)",
+        agent: "reader",
+        dependencies: ["task_fetch_alert"],
+        status: "pending",
+        result: Option.None,
+    })
+    tasks.push(Task {
+        id: "task_mitre_mapping",
+        description: "Mapear técnicas observadas a MITRE ATT&CK",
+        agent: "reader",
+        dependencies: ["task_fetch_alert", "task_host_context"],
+        status: "pending",
+        result: Option.None,
+    })
+    tasks.push(Task {
+        id: "task_report",
+        description: "Generar informe Markdown con evidencias",
+        agent: "reader",
+        dependencies: ["task_mitre_mapping"],
+        status: "pending",
+        result: Option.None,
+    })
+    p.tasks = tasks.clone()
+    tasks
+}
+
+/// Plan de contención (v0.4): analizar → proponer respuesta → informe.
+///
+/// La tarea de respuesta PROPONE (nivel 1); ejecutar exige aprobación humana
+/// explícita vía ApprovalGate — el planificador nunca planifica la ejecución
+/// directa de una acción.
+pub fn Planner.plan_containment(mut p: Planner, objective: str, scope: Vec<str>) -> Vec<Task> {
+    let tasks = Vec.new<Task>()
+    tasks.push(Task {
+        id: "task_analyze",
+        description: "Analizar la evidencia del caso (alerta, host, indicadores)",
+        agent: "reader",
+        dependencies: [],
+        status: "pending",
+        result: Option.None,
+    })
+    tasks.push(Task {
+        id: "task_propose_response",
+        description: "Proponer acción de respuesta con evidencia; queda pendiente de aprobación humana",
+        agent: "responder",
+        dependencies: ["task_analyze"],
+        status: "pending",
+        result: Option.None,
+    })
+    tasks.push(Task {
+        id: "task_report",
+        description: "Generar informe Markdown con evidencias y acciones",
+        agent: "reader",
+        dependencies: ["task_propose_response"],
+        status: "pending",
+        result: Option.None,
+    })
+    p.tasks = tasks.clone()
+    tasks
+}
+
+/// Devuelve la siguiente tarea lista para ejecutar: pendiente con todas sus
+/// dependencias done (en orden de planificación).
+pub fn Planner.next_task(p: Planner) -> Option<Task> {
+    for t in p.tasks {
+        if t.status != "pending" {
+            continue
+        }
+        let deps_met: bool = true
+        for dep in t.dependencies {
+            let dep_done: bool = false
+            for other in p.tasks {
+                if other.id == dep && other.status == "done" {
+                    dep_done = true
+                }
+            }
+            if !dep_done {
+                deps_met = false
+            }
+        }
+        if deps_met {
+            return Option.Some(t.clone())
+        }
+    }
+    Option.None
+}
+
+/// Marca una tarea como completada (o failed) con su resultado.
+pub fn Planner.complete_task(
+    mut p: Planner,
+    task_id: str,
+    result: Option<str> = Option.None,
+    status: str = "done",
+) -> () {
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].id == task_id {
+            p.tasks[i].status = status.clone()
+            p.tasks[i].result = result.clone()
+        }
+    }
+}
+
+/// ¿Todas las tareas alcanzaron estado terminal (done o failed)?
+pub fn Planner.all_done(p: Planner) -> bool {
+    let all: bool = true
+    for t in p.tasks {
+        if t.status != "done" && t.status != "failed" {
+            all = false
+        }
+    }
+    all
+}

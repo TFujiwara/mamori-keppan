@@ -146,7 +146,7 @@ pub fn chain_hash_of(parent: str, node_hash: str) -> str {
 
 /// Crea el nodo-raiz del caso (id = case_id, como el original).
 pub fn CaseGraph.create_case(
-    mut g: CaseGraph,
+    g: CaseGraph,
     case_id: str,
     objective: str,
     scope: Vec<str>,
@@ -202,10 +202,26 @@ pub fn CaseGraph.get_case(g: CaseGraph, case_id: str) -> Option<CaseNode>
     out
 }
 
+/// Busca un nodo del grafo por id (None si no existe).
+pub fn CaseGraph.get_node(g: CaseGraph, node_id: str) -> Option<CaseNode>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let out: Option<CaseNode> = Option.None
+    for n in nodes {
+        if n.id == node_id {
+            out = Option.Some(n.clone())
+            break
+        }
+    }
+    out
+}
+
 /// Añade un nodo con procedencia completa: lo encadena con el chain_hash del
 /// último nodo y lo añade al JSONL de nodos.
 pub fn CaseGraph.add_node(
-    mut g: CaseGraph,
+    g: CaseGraph,
     node_type: str,
     data: str,
     agent: str,
@@ -283,7 +299,7 @@ pub struct EdgeSpec {
 
 /// Añade una arista con relación y procedencia. Claves foráneas: ambos
 /// extremos deben existir (denegar por defecto: MissingNode).
-pub fn CaseGraph.add_edge(mut g: CaseGraph, spec: EdgeSpec) -> CaseEdge
+pub fn CaseGraph.add_edge(g: CaseGraph, spec: EdgeSpec) -> CaseEdge
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno, StoreError }
 {

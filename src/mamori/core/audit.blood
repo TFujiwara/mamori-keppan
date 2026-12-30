@@ -67,7 +67,7 @@ priv fn decode_entry(line: str) -> AuditEntry fails { StoreError } {
 /// Registra una entrada: la encadena con la anterior, la firma si hay clave y
 /// la añade al final del JSONL. Solo añadir.
 pub fn AuditLog.record(
-    mut log: AuditLog,
+    log: AuditLog,
     actor: str,
     action: str,
     target: Option<str> = Option.None,

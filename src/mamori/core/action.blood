@@ -1,0 +1,94 @@
+/// Modelo de acciones de respuesta (nivel 2) y registro explícito (puerto de
+/// src/mamori/core/action.py).
+///
+/// Diseño (documento de diseño, "Niveles de permisos"): toda acción de nivel 2
+/// o superior tiene una acción inversa definida (aislar/desaislar,
+/// bloquear/desbloquear). El registro es una **lista explícita**: denegar por
+/// defecto. Una acción cuyo tipo no esté aquí no existe para el framework.
+///
+/// El puerto sustituye el dict de módulo de Python por funciones puras: el
+/// registro es dato, y get_action_spec construye la spec bajo demanda (sin
+/// estado global mutable).
+namespace mamori.core
+
+/// Especificación inmutable de un tipo de acción de respuesta.
+pub struct ActionSpec {
+    pub action_type: str
+    pub inverse_type: str
+    /// host, account, indicator, network
+    pub target_type: str
+    pub description: str = ""
+    pub reversible: bool = true
+}
+
+/// Devuelve la especificación de `action_type`, o None si no existe (denegar
+/// por defecto: el registro explícito es la única fuente de verdad).
+pub fn get_action_spec(action_type: str) -> Option<ActionSpec> {
+    if action_type == "isolate_host" {
+        Option.Some(ActionSpec {
+            action_type: "isolate_host",
+            inverse_type: "unisolate_host",
+            target_type: "host",
+            description: "Aislar un host del EDR / red (corte de conexiones entrantes y salientes)",
+        })
+    } else if action_type == "unisolate_host" {
+        Option.Some(ActionSpec {
+            action_type: "unisolate_host",
+            inverse_type: "isolate_host",
+            target_type: "host",
+            description: "Restaurar la conectividad de un host aislado",
+        })
+    } else if action_type == "block_indicator" {
+        Option.Some(ActionSpec {
+            action_type: "block_indicator",
+            inverse_type: "unblock_indicator",
+            target_type: "indicator",
+            description: "Bloquear un indicador (IP, dominio o hash) en el firewall/perímetro",
+        })
+    } else if action_type == "unblock_indicator" {
+        Option.Some(ActionSpec {
+            action_type: "unblock_indicator",
+            inverse_type: "block_indicator",
+            target_type: "indicator",
+            description: "Retirar un bloqueo de indicador del perímetro",
+        })
+    } else if action_type == "disable_account" {
+        Option.Some(ActionSpec {
+            action_type: "disable_account",
+            inverse_type: "enable_account",
+            target_type: "account",
+            description: "Deshabilitar una cuenta de usuario en el directorio de identidad",
+        })
+    } else if action_type == "enable_account" {
+        Option.Some(ActionSpec {
+            action_type: "enable_account",
+            inverse_type: "disable_account",
+            target_type: "account",
+            description: "Habilitar de nuevo una cuenta deshabilitada",
+        })
+    } else {
+        Option.None
+    }
+}
+
+/// ¿Existe `action_type` en el registro explícito?
+pub fn is_known_action(action_type: str) -> bool {
+    get_action_spec(action_type).is_some()
+}
+
+/// True si la acción existe, es reversible y su inversa está registrada en
+/// dirección contraria (involución mutua — fiel al original).
+pub fn is_reversible(action_type: str) -> bool {
+    let spec = match get_action_spec(action_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if !spec.reversible {
+        return false
+    }
+    let inverse = match get_action_spec(spec.inverse_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    inverse.inverse_type == action_type
+}

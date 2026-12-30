@@ -1,0 +1,256 @@
+/// Tests de la puerta de aprobación (puerto de la sección approval de la
+/// suite Python). MemFs + Clock.Test + Random.Fixed + ActionAdapter.Stub:
+/// sin disco, sin red, deterministas.
+namespace mamori.core
+
+/// Construye una puerta con alcance explícito (host-01) y, si level2, el
+/// nivel ActApproved activado. El caso del que dependen las propuestas se
+/// crea aquí: add_edge valida claves foráneas (denegar por defecto).
+priv fn test_gate(level2: bool) -> ApprovalGate
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, StoreError }
+{
+    let policy = PolicyEngine {}
+    if level2 {
+        policy.level = PermissionLevel.ActApproved
+    }
+    policy.add_scope(ScopeRule { resource_type: "host", resource_id: "host-01" })
+    let gate = ApprovalGate {
+        graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+        audit: AuditLog { path: "audit.jsonl" },
+        policy: policy,
+    }
+    gate.graph.create_case("case-001", "obj", Vec.new<str>())?
+    gate
+}
+
+test "approval: ciclo completo proponer → aprobar → ejecutar → revertir" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        // 1. Proponer (nivel 1).
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        assert node.node_type == NODE_TYPE_ACTION
+        assert gate.get_status(node.id)? == "proposed"
+        // 2. Aprobar (humano identificado).
+        let decision = gate.approve(node.id, "ana")?
+        assert decision.status == "approved"
+        assert gate.get_status(node.id)? == "approved"
+        // 3. Ejecutar (nivel 2, vía adaptador stub).
+        let exec = gate.execute(node.id)?
+        assert exec.status == "executed"
+        assert exec.result == "stub-ok"
+        // 4. Revertir mediante la acción inversa.
+        let reverted = gate.revert(node.id, "ana")?
+        assert reverted.status == "reverted"
+        assert reverted.inverse_type == "unisolate_host"
+        // El log firmado registró todo y la cadena verifica.
+        assert gate.audit.verify_chain()?
+    }
+}
+
+test "approval: identidad prohibida no puede aprobar (plegado de mayúsculas)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        // El modelo y los modos automáticos quedan excluidos, con o sin
+        // mayúsculas y con espacios alrededor.
+        for identity in ["model", "AUTO", "responder", "system", "  turbo  ", "llm"] {
+            let outcome = try {
+                let d = gate.approve(node.id, identity)?
+                d.status
+            } catch {
+                PermissionError.ForbiddenApprover { .. } => "forbidden",
+                _ => ?,
+            }
+            assert outcome == "forbidden"
+        }
+        // Un humano con identidad propia pasa la guarda.
+        let d = gate.approve(node.id, "ana")?
+        assert d.status == "approved"
+    }
+}
+
+test "approval: deny registra la decisión humana" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        let d = gate.deny(node.id, "ana", "falta evidencia")?
+        assert d.status == "denied"
+        assert gate.get_status(node.id)? == "denied"
+        // Denegada: no se ejecuta (transición inválida).
+        let outcome = try {
+            let e = gate.execute(node.id)?
+            e.status
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert outcome == "invalid"
+    }
+}
+
+test "approval: ejecutar sin aprobación es transición inválida" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "block_indicator",
+            target_type: "indicator",
+            target_id: "10.0.0.1",
+        })?
+        let outcome = try {
+            let e = gate.execute(node.id)?
+            e.status
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert outcome == "invalid"
+    }
+}
+
+test "approval: nivel 2 desactivado bloquea ejecutar (denegar por defecto)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(false)? // nivel Propose por defecto
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        let d = gate.approve(node.id, "ana")?
+        assert d.status == "approved"
+        let outcome = try {
+            let e = gate.execute(node.id)?
+            e.status
+        } catch {
+            PermissionError.Denied { .. } => "denied",
+            _ => ?,
+        }
+        assert outcome == "denied"
+    }
+}
+
+test "approval: alcance explícito obligatorio para nivel 2" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        gate.approve(node.id, "ana")?
+        // Puerta sin alcance explícito: denegar por defecto.
+        let policy = PolicyEngine {}
+        policy.level = PermissionLevel.ActApproved
+        let gate2 = ApprovalGate {
+            graph: CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" },
+            audit: AuditLog { path: "audit.jsonl" },
+            policy: policy,
+        }
+        let outcome = try {
+            let e = gate2.execute(node.id)?
+            e.status
+        } catch {
+            PermissionError.Denied { .. } => "denied",
+            _ => ?,
+        }
+        assert outcome == "denied"
+    }
+}
+
+test "approval: límite de ritmo corta la segunda ejecución" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        gate.policy.add_rate_limit(RateLimit { max_actions_per_hour: 1, action_type: "isolate_host" })
+        let a = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        let b = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        gate.approve(a.id, "ana")?
+        gate.approve(b.id, "ana")?
+        let exec_a = gate.execute(a.id)?
+        assert exec_a.status == "executed"
+        // Segunda ejecución del mismo tipo en la hora: corte automático.
+        let outcome = try {
+            let e = gate.execute(b.id)?
+            e.status
+        } catch {
+            PermissionError.Denied { .. } => "denied",
+            _ => ?,
+        }
+        assert outcome == "denied"
+    }
+}
+
+test "approval: tipo no registrado y objetivo que no cuadra se deniegan" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        let outcome = try {
+            let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "delete_everything",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+            n.id
+        } catch {
+            ApprovalError.BadConfig { .. } => "bad_config",
+            _ => ?,
+        }
+        assert outcome == "bad_config"
+        // isolate_host actúa sobre hosts, no sobre cuentas.
+        let outcome2 = try {
+            let n = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "account",
+            target_id: "ana",
+        })?
+            n.id
+        } catch {
+            ApprovalError.BadConfig { .. } => "bad_config",
+            _ => ?,
+        }
+        assert outcome2 == "bad_config"
+    }
+}
+
+test "approval: propuesta inexistente es estado unknown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        assert gate.get_status("fantasma")? == "unknown"
+        let outcome = try {
+            let d = gate.approve("fantasma", "ana")?
+            d.status
+        } catch {
+            ApprovalError.InvalidStatus { .. } => "invalid",
+            _ => ?,
+        }
+        assert outcome == "invalid"
+    }
+}

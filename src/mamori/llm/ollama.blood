@@ -1,0 +1,37 @@
+pub struct OllamaLLM {
+    pub model: str
+    pub base_url: str
+}
+
+impl mamori.llm.LLM for OllamaLLM {
+    fn chat(o: OllamaLLM, messages: std.vec.Vec<mamori.llm.Message>) -> std.error.Result<mamori.llm.LLMResult, std.error.Error> {
+        let payload = std.map.new();
+        payload.insert("model", o.model);
+        payload.insert("messages", messages.to_json_array()?);
+        payload.insert("stream", false);
+
+        let url = "${o.base_url}/api/chat";
+
+        let resp = std.http.post(url, payload.to_json()?, std.map.new())?;
+
+        if resp.status != 200 {
+            return std.error.Err(std.error.Error.NetworkError);
+        }
+
+        let json_resp = std.json.parse_map(resp.body)?;
+        
+        let content = json_resp.get("message").ok_or(std.error.Error.ParseError)?.get("content").ok_or(std.error.Error.ParseError)?;
+        let prompt_eval_count = json_resp.get("prompt_eval_count").unwrap_or(0);
+        let eval_count = json_resp.get("eval_count").unwrap_or(0);
+
+        return std.error.Ok(mamori.llm.LLMResult {
+            text: content,
+            tokens_used: prompt_eval_count + eval_count,
+        });
+    }
+
+    fn chat_stream(o: OllamaLLM, messages: std.vec.Vec<mamori.llm.Message>) -> std.error.Result<void, std.error.Error> {
+        print("Streaming no disponible en esta versión de OllamaLLM");
+        return std.error.Ok(());
+    }
+}

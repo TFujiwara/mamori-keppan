@@ -1,0 +1,43 @@
+test "OllamaLLM: chat returns parsed content from API" {
+    provide { std.http.MockServer } {
+        mock_response = {
+            status = 200;
+            body = "{\"message\": {\"content\": \"Hola desde Blood!\"}, \"prompt_eval_count\": 10, \"eval_count\": 5}";
+        }
+    }
+
+    let llm = mamori.llm.OllamaLLM {
+        model = "mistral";
+        base_url = "http://localhost:11434"
+    };
+
+    let messages = std.vec.vec([
+        mamori.llm.Message { role = "user"; content = "Hola" }
+    ]);
+
+    let result = llm.chat(messages);
+
+    std.assert.assert(result.is_ok());
+    let val = result.unwrap();
+    std.assert.assert(val.text == "Hola desde Blood!");
+    std.assert.assert(val.tokens_used == 15);
+}
+
+test "OllamaLLM: handles non-200 responses" {
+    provide { std.http.MockServer } {
+        mock_response = {
+            status = 500;
+            body = "{}"
+        }
+    }
+
+    let llm = mamori.llm.OllamaLLM {
+        model = "mistral";
+        base_url = "http://localhost:11434"
+    };
+
+    let result = llm.chat(std.vec.vec([mamori.llm.Message { role = "user"; content = "test" }]));
+
+    std.assert.assert(result.is_err());
+    std.assert.assert(result.error_type() == std.error.Error.NetworkError);
+}

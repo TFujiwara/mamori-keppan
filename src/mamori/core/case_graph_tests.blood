@@ -19,6 +19,19 @@ test "graph: create_case y get_case" {
     }
 }
 
+test "graph: create_case estampa las versiones del corpus fijadas" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        let case = g.create_case("case-v", "obj", Vec.new<str>())?
+        let cd = std.json.decode<CaseData>(case.data)?
+        assert cd.attack_version == ATTACK_VERSION
+        assert cd.atlas_version == ATLAS_VERSION
+        // Procedencia explícita: las versiones fijadas del corpus.
+        assert cd.attack_version == "v20.2"
+        assert cd.atlas_version == "v2026.12"
+    }
+}
+
 test "graph: add_node encadena procedencia" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }

@@ -72,13 +72,17 @@ pub struct NodeHashPayload {
     pub created: str
 }
 
-/// Datos del caso que serializa create_case como data del nodo.
+/// Datos del caso que serializa create_case como data del nodo. Las
+/// versiones del corpus de conocimiento se fijan al abrir el caso
+/// (procedencia del mapeo MITRE del informe).
 @derive(std.Json)
 pub struct CaseData {
     pub case_id: str
     pub objective: str
     pub scope: Vec<str>
     pub status: str
+    pub attack_version: str
+    pub atlas_version: str
 }
 
 /// Acceso al grafo del caso (JSONL append-only de nodos y aristas).
@@ -161,6 +165,8 @@ pub fn CaseGraph.create_case(
         objective: objective.clone(),
         scope: scope.clone(),
         status: "open",
+        attack_version: ATTACK_VERSION,
+        atlas_version: ATLAS_VERSION,
     })
     let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
     let node = CaseNode {

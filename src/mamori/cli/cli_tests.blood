@@ -191,6 +191,10 @@ test "cli: triage completo abre el caso, lee la telemetría y genera informe" {
             }
         }
         assert informe
+        // Corpus MITRE sin aprovisionar (MemFs): aviso best-effort y el
+        // informe sigue con «sin mapear» (denegar por defecto).
+        assert lines_contain(r.lines, "Corpus ATT&CK no aprovisionado")
+        assert lines_contain(r.lines, "Corpus ATLAS no aprovisionado")
     }
 }
 // ── Helpers de las rutas de error ───────────────────────────────────────────

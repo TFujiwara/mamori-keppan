@@ -13,6 +13,10 @@ pub struct CaseState {
     pub objective: str
     pub scope: Vec<str> = []
     pub status: str = "open"
+    /// Versiones del corpus de conocimiento fijadas al abrir el caso
+    /// (procedencia del mapeo MITRE del informe).
+    pub attack_version: str = ATTACK_VERSION
+    pub atlas_version: str = ATLAS_VERSION
     /// Marca de inicio monotónica (Clock.now(), ns): el transcurrido no se
     /// engaña con saltos del reloj de pared (misma mejora que policy).
     pub started_ns: u64 = 0
@@ -64,6 +68,8 @@ pub fn Orchestrator.open_case(
         objective: objective.clone(),
         scope: items,
         status: "open",
+        attack_version: ATTACK_VERSION,
+        atlas_version: ATLAS_VERSION,
         started_ns: std.sys.Clock.now(),
         elapsed_ns: 0,
         cost_tokens: 0,

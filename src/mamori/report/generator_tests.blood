@@ -116,3 +116,40 @@ test "report: save escribe el fichero y crea el directorio" {
         assert text == "# Informe\n"
     }
 }
+
+test "report: mapeo MITRE sin corpus → todo «sin mapear»" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-m0", "Objetivo", Vec.new<str>())?
+        g.add_node("alert", "{\"indicator\": \"mimikatz.exe\"}", "reader")?
+        let md = generate("case-m0", g)?
+        assert std.text.contains(md, "## Mapeo MITRE")
+        assert std.text.contains(md, "Corpus MITRE no cargado")
+        // Denegar por defecto: sin corpus no se verifica correspondencia.
+        assert std.text.contains(md, "→ sin mapear")
+        assert !std.text.contains(md, "T1003.002")
+    }
+}
+
+test "report: mapeo MITRE con corpus verificado corrige el nombre" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-m1", "Objetivo", Vec.new<str>())?
+        g.add_node("alert", "{\"indicator\": \"mimikatz.exe\"}", "reader")?
+        let techniques: Vec<Technique> = Vec.new<Technique>()
+        techniques.push(Technique { id: "T1003.002", name: "Security Account Manager", deprecated: false })
+        let corpus = MitreCorpus {
+            kind: mamori.core.KnowledgeKind.Attack,
+            version: "v20.2",
+            techniques: techniques,
+        }
+        let set = MitreCorpusSet { attack: std.Option.Some(corpus), atlas: Option.None }
+        let md = generate("case-m1", g, Option.None, std.Option.Some(set))?
+        assert std.text.contains(md, "## Mapeo MITRE")
+        assert std.text.contains(md, "Corpus: ATT&CK v20.2 (ATLAS no disponible")
+        // El corpus canónico corrige el nombre obsoleto del mapa v0.1.
+        assert std.text.contains(md, "**T1003.002** Security Account Manager (ATT&CK v20.2)")
+        assert std.text.contains(md, "keyword «mimikatz»")
+        assert !std.text.contains(md, "LSASS Memory")
+    }
+}

@@ -1,0 +1,200 @@
+/// Tests del corpus STIX verificado: carga con checksum, índice de
+/// técnicas, lookup y mapeo verificado («sin mapear» por defecto). Bundles
+/// sintéticos en MemFs: la suite stays hermética (los datos reales viven en
+/// data/mitre/, gitignored, y se verifican aparte con el sha256 fijado).
+namespace mamori.report
+
+/// Bundle STIX sintético con la forma del real: una técnica ATT&CK no
+/// deprecada (T1003.002, con el nombre canónico de v20.2), una deprecada
+/// (T9999), una ATLAS (AML.T0051, sin x_mitre_deprecated) y objetos que no
+/// son técnicas (relationship, tactic). `mimikatz_deprecated` fija el flag
+/// de T1003.002 para probar el filtro de deprecación del mapeo.
+priv fn synthetic_bundle(mimikatz_deprecated: bool) -> str {
+    let dep: str = if mimikatz_deprecated { "true" } else { "false" }
+    let s: str = "{\"type\": \"bundle\", \"id\": \"bundle--test\", \"objects\": ["
+    s.push("{\"type\": \"attack-pattern\", \"name\": \"Security Account Manager\", \"external_references\": [{\"source_name\": \"mitre-attack\", \"external_id\": \"T1003.002\"}], \"x_mitre_deprecated\": ")
+    s.push(dep)
+    s.push("},")
+    s.push("{\"type\": \"attack-pattern\", \"name\": \"Deprecated Thing\", \"external_references\": [{\"source_name\": \"mitre-attack\", \"external_id\": \"T9999\"}], \"x_mitre_deprecated\": true},")
+    s.push("{\"type\": \"attack-pattern\", \"name\": \"LLM Prompt Injection\", \"external_references\": [{\"source_name\": \"mitre-atlas\", \"external_id\": \"AML.T0051\"}]}")
+    s.push(",")
+    s.push("{\"type\": \"relationship\", \"id\": \"relationship--x\", \"relationship_type\": \"subtechnique-of\"}")
+    s.push(",")
+    s.push("{\"type\": \"x-mitre-tactic\", \"name\": \"Credential Access\"}")
+    s.push("]}")
+    s
+}
+
+/// Carga el bundle sintético como corpus ATT&CK (checksum correcto).
+priv fn load_attack(mimikatz_deprecated: bool) -> MitreCorpus
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, MitreDataError }
+{
+    let text = synthetic_bundle(mimikatz_deprecated)
+    std.sys.write_text("attack.json", text)?
+    let digest = mamori.core.sha256_hex(text)
+    corpus_load(mamori.core.KnowledgeKind.Attack, "attack.json", digest)?
+}
+
+test "mitre_data: carga válida verifica el checksum e indexa técnicas" {
+    provide { std.sys.MemFs } {
+        let c = load_attack(false)?
+        assert c.techniques.len() == 2
+        let t = corpus_lookup(c, "T1003.002")
+        assert t.is_some()
+        let t2 = std.Option.get(t)?
+        assert t2.name == "Security Account Manager"
+        assert !t2.deprecated
+        let d = corpus_lookup(c, "T9999")
+        assert d.is_some()
+        let d2 = std.Option.get(d)?
+        assert d2.deprecated
+        // AML.T0051 no está en el corpus ATT&CK (su fuente es mitre-atlas).
+        assert corpus_lookup(c, "AML.T0051").is_none()
+    }
+}
+
+test "mitre_data: corpus ATLAS indexa solo mitre-atlas" {
+    provide { std.sys.MemFs } {
+        let text = synthetic_bundle(false)
+        std.sys.write_text("atlas.json", text)?
+        let digest = mamori.core.sha256_hex(text)
+        let c = corpus_load(mamori.core.KnowledgeKind.Atlas, "atlas.json", digest)?
+        assert c.techniques.len() == 1
+        let t = std.Option.get(corpus_lookup(c, "AML.T0051"))?
+        assert t.name == "LLM Prompt Injection"
+        assert !t.deprecated
+        assert c.version == "v2026.12"
+    }
+}
+
+test "mitre_data: fichero ausente → Missing" {
+    provide { std.sys.MemFs } {
+        let outcome = try {
+            let _c = corpus_load(mamori.core.KnowledgeKind.Attack, "no-existe.json", "abc")?
+            "loaded"
+        } catch {
+            mamori.report.MitreDataError.Missing { .. } => "missing",
+            _ => ?,
+        }
+        assert outcome == "missing"
+    }
+}
+
+test "mitre_data: checksum que no verifica → Checksum (denegar por defecto)" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("attack.json", synthetic_bundle(false))?
+        let outcome = try {
+            let _c = corpus_load(mamori.core.KnowledgeKind.Attack, "attack.json", "0000000000000000000000000000000000000000000000000000000000000000")?
+            "loaded"
+        } catch {
+            mamori.report.MitreDataError.Checksum { .. } => "checksum",
+            _ => ?,
+        }
+        assert outcome == "checksum"
+    }
+}
+
+test "mitre_data: JSON ilegible → Bad" {
+    provide { std.sys.MemFs } {
+        let junk = "esto no es un bundle STIX"
+        std.sys.write_text("attack.json", junk)?
+        let digest = mamori.core.sha256_hex(junk)
+        let outcome = try {
+            let _c = corpus_load(mamori.core.KnowledgeKind.Attack, "attack.json", digest)?
+            "loaded"
+        } catch {
+            mamori.report.MitreDataError.Bad { .. } => "bad",
+            _ => ?,
+        }
+        assert outcome == "bad"
+    }
+}
+
+test "mitre_data: lookup de id inexistente → None" {
+    provide { std.sys.MemFs } {
+        let c = load_attack(false)?
+        assert corpus_lookup(c, "T0000").is_none()
+    }
+}
+
+test "mitre_data: map_verified sin corpus → vacío (todo «sin mapear»)" {
+    let matches = map_verified("mimikatz.exe found in lsass", Option.None)
+    assert matches.is_empty()
+}
+
+test "mitre_data: map_verified verifica y corrige el nombre canónico" {
+    provide { std.sys.MemFs } {
+        let c = load_attack(false)?
+        let set = MitreCorpusSet { attack: std.Option.Some(c), atlas: Option.None }
+        let matches = map_verified("mimikatz.exe dumped lsass", std.Option.Some(set))
+        assert matches.len() == 1
+        let m = matches[0]
+        assert m.technique_id == "T1003.002"
+        // El corpus corrige el nombre obsoleto del mapa v0.1 ("LSASS Memory").
+        assert m.name == "Security Account Manager"
+        assert m.source == "ATT&CK"
+        assert m.version == "v20.2"
+        assert m.keyword == "mimikatz"
+    }
+}
+
+test "mitre_data: técnica deprecada → sin mapear" {
+    provide { std.sys.MemFs } {
+        let c = load_attack(true)?
+        let set = MitreCorpusSet { attack: std.Option.Some(c), atlas: Option.None }
+        let matches = map_verified("mimikatz.exe found", std.Option.Some(set))
+        assert matches.is_empty()
+    }
+}
+
+test "mitre_data: id que deriva del corpus → sin mapear" {
+    provide { std.sys.MemFs } {
+        let c = load_attack(false)?
+        let set = MitreCorpusSet { attack: std.Option.Some(c), atlas: Option.None }
+        // "pass the hash" → T1550.002, que no existe en el corpus sintético.
+        let matches = map_verified("attacker used pass the hash", std.Option.Some(set))
+        assert matches.is_empty()
+    }
+}
+
+test "mitre_data: keywords ATLAS contra corpus ATLAS" {
+    provide { std.sys.MemFs } {
+        let text = synthetic_bundle(false)
+        std.sys.write_text("atlas.json", text)?
+        let digest = mamori.core.sha256_hex(text)
+        let c = corpus_load(mamori.core.KnowledgeKind.Atlas, "atlas.json", digest)?
+        let set = MitreCorpusSet { attack: Option.None, atlas: std.Option.Some(c) }
+        let matches = map_verified("prompt injection via the tool", std.Option.Some(set))
+        assert matches.len() == 1
+        let m = matches[0]
+        assert m.technique_id == "AML.T0051"
+        assert m.name == "LLM Prompt Injection"
+        assert m.source == "ATLAS"
+        assert m.version == "v2026.12"
+    }
+}
+
+test "mitre_data: corpus_default con data/mitre sin aprovisionar → Missing" {
+    provide { std.sys.MemFs } {
+        let outcome = try {
+            let _c = corpus_default(mamori.core.KnowledgeKind.Attack)?
+            "loaded"
+        } catch {
+            mamori.report.MitreDataError.Missing { .. } => "missing",
+            _ => ?,
+        }
+        assert outcome == "missing"
+    }
+}
+
+test "mitre_data: el manifest fija versiones, checksums y rutas" {
+    let a = mamori.core.knowledge_manifest(mamori.core.KnowledgeKind.Attack)
+    assert a.version == "v20.2"
+    assert a.sha256 == mamori.core.ATTACK_SHA256
+    assert a.path == "data/mitre/enterprise-attack.json"
+    let t = mamori.core.knowledge_manifest(mamori.core.KnowledgeKind.Atlas)
+    assert t.version == "v2026.12"
+    assert t.sha256 == mamori.core.ATLAS_SHA256
+    assert t.path == "data/mitre/stix-atlas.json"
+}

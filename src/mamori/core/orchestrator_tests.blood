@@ -14,6 +14,9 @@ test "orchestrator: open_case registra caso y alcance" {
         let state = o.open_case("case-001", "investigar host-01", Option.Some(scope))?
         assert state.case_id == "case-001"
         assert state.status == "open"
+        // Versiones del corpus de conocimiento fijadas al abrir el caso.
+        assert state.attack_version == ATTACK_VERSION
+        assert state.atlas_version == ATLAS_VERSION
         // El caso está en el grafo.
         let found = o.graph.get_case("case-001")?
         assert found.is_some()

@@ -423,8 +423,10 @@ pub fn cmd_triage(args: TriageArgs) -> CmdResult
         }
     }
 
-    // 5. Generar informe.
-    let report = mamori.report.generate(case_id, graph)?
+    // 5. Generar informe (con los corpora MITRE verificados, si están
+    //    aprovisionados; si no, el informe sale «sin mapear»).
+    let corpus = corpus_for_report(mut lines)
+    let report = mamori.report.generate(case_id, graph, Option.None, corpus)?
     match args.output {
         .Some(out_dir) => {
             let path = mamori.report.save(case_id, report, out_dir)?
@@ -737,8 +739,10 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
         },
     }
 
-    // 4. Informe con las acciones y su estado vivo desde el log firmado.
-    let report = mamori.report.generate(case_id, graph, Option.Some(audit.clone()))?
+    // 4. Informe con las acciones y su estado vivo desde el log firmado
+    //    (y los corpora MITRE verificados, si están aprovisionados).
+    let corpus = corpus_for_report(mut lines)
+    let report = mamori.report.generate(case_id, graph, Option.Some(audit.clone()), corpus)?
     planner.complete_task("task_report", Option.Some("informe generado"))
 
     match args.output {
@@ -781,6 +785,67 @@ priv fn derived_audit(database: str) -> str {
     let p: str = database.clone()
     p.push(".audit.jsonl")
     p
+}
+
+/// Carga los corpora MITRE para el informe (best effort): si un corpus
+/// falta o no verifica su checksum, avisa en `lines` y sigue sin él — el
+/// informe marca «sin mapear» lo no verificado (denegar por defecto).
+/// Devuelve None si no carga ninguno (sección «sin mapear» completa).
+priv fn corpus_for_report(mut lines: Vec<str>) -> Option<mamori.report.MitreCorpusSet>
+    needs { std.sys.Fs }
+{
+    let attack: Option<mamori.report.MitreCorpus> = try {
+        std.Option.Some(mamori.report.corpus_default(mamori.core.KnowledgeKind.Attack)?)
+    } catch {
+        mamori.report.MitreDataError.Missing { .. } => {
+            let w: str = "⚠️  Corpus ATT&CK no aprovisionado (data/mitre/enterprise-attack.json): informe sin verificación ATT&CK"
+            lines.push(w)
+            std.Option.None
+        },
+        mamori.report.MitreDataError.Checksum { .. } => {
+            let w: str = "⚠️  Corpus ATT&CK no verifica su sha256 (corrupto u otra versión): informe sin verificación ATT&CK"
+            lines.push(w)
+            std.Option.None
+        },
+        mamori.report.MitreDataError.Bad { .. } => {
+            let w: str = "⚠️  Corpus ATT&CK ilegible (no es un bundle STIX): informe sin verificación ATT&CK"
+            lines.push(w)
+            std.Option.None
+        },
+        std.sys.IoError { .. } => {
+            let w: str = "⚠️  Corpus ATT&CK no disponible (error de E/S): informe sin verificación ATT&CK"
+            lines.push(w)
+            std.Option.None
+        },
+    }
+    let atlas: Option<mamori.report.MitreCorpus> = try {
+        std.Option.Some(mamori.report.corpus_default(mamori.core.KnowledgeKind.Atlas)?)
+    } catch {
+        mamori.report.MitreDataError.Missing { .. } => {
+            let w: str = "⚠️  Corpus ATLAS no aprovisionado (data/mitre/stix-atlas.json): informe sin verificación ATLAS"
+            lines.push(w)
+            std.Option.None
+        },
+        mamori.report.MitreDataError.Checksum { .. } => {
+            let w: str = "⚠️  Corpus ATLAS no verifica su sha256 (corrupto u otra versión): informe sin verificación ATLAS"
+            lines.push(w)
+            std.Option.None
+        },
+        mamori.report.MitreDataError.Bad { .. } => {
+            let w: str = "⚠️  Corpus ATLAS ilegible (no es un bundle STIX): informe sin verificación ATLAS"
+            lines.push(w)
+            std.Option.None
+        },
+        std.sys.IoError { .. } => {
+            let w: str = "⚠️  Corpus ATLAS no disponible (error de E/S): informe sin verificación ATLAS"
+            lines.push(w)
+            std.Option.None
+        },
+    }
+    if attack.is_none() && atlas.is_none() {
+        return std.Option.None
+    }
+    std.Option.Some(mamori.report.MitreCorpusSet { attack: attack, atlas: atlas })
 }
 
 /// Objetivo "prefijo + id" (fiel a las f-strings del original).

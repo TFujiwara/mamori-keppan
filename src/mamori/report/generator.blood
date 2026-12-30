@@ -213,14 +213,62 @@ priv fn format_actions(
     lines
 }
 
+/// Línea de procedencia del corpus para la sección de mapeo: versión fijada
+/// de cada corpus cargado, o aviso de que no hay corpus (todo «sin mapear»).
+priv fn corpus_header(corpus: Option<MitreCorpusSet>) -> str {
+    match corpus {
+        .None => {
+            let s: str = "Corpus MITRE no cargado: sin verificación — todo «sin mapear»."
+            s
+        },
+        .Some(set) => {
+            match set.attack {
+                .Some(ca) => match set.atlas {
+                    .Some(ct) => {
+                        let s: str = "Corpus: ATT&CK "
+                        s.push(ca.version)
+                        s.push(" + ATLAS ")
+                        s.push(ct.version)
+                        s.push(" (verificados por checksum)")
+                        s
+                    },
+                    .None => {
+                        let s: str = "Corpus: ATT&CK "
+                        s.push(ca.version)
+                        s.push(" (ATLAS no disponible — sin verificar)")
+                        s
+                    },
+                },
+                .None => match set.atlas {
+                    .Some(ct) => {
+                        let s: str = "Corpus: ATLAS "
+                        s.push(ct.version)
+                        s.push(" (ATT&CK no disponible — sin verificar)")
+                        s
+                    },
+                    .None => {
+                        let s: str = "Corpus MITRE no disponible: sin verificación — todo «sin mapear»."
+                        s
+                    },
+                },
+            }
+        },
+    }
+}
+
 /// Genera el informe Markdown del caso: cada afirmación enlaza a evidencia.
 ///
 /// `audit` opcional: con log firmado, el estado de las acciones es el vivo
 /// (última decisión), no el del dato de la propuesta.
+///
+/// `corpus` opcional: corpora STIX verificados por checksum para la sección
+/// «Mapeo MITRE». Sin corpus, ningún hallazgo se verifica y todo sale como
+/// «sin mapear» (denegar por defecto).
 pub fn generate(
     case_id: str,
     graph: mamori.core.CaseGraph,
     audit: Option<mamori.core.AuditLog> = Option.None,
+    corpus: Option<MitreCorpusSet> = Option.None,
 ) -> str
     needs { std.sys.Fs }
     fails { ReportError, std.sys.IoError, mamori.core.StoreError }
@@ -264,6 +312,50 @@ pub fn generate(
     let action_lines = format_actions(nodes, audit)?
     for line in action_lines {
         lines.push(line.clone())
+    }
+
+    // Mapeo MITRE: cada hallazgo contra los corpora verificados por
+    // checksum. Sin correspondencia verificada (o sin corpus), «sin mapear»
+    // (denegar por defecto: no se afirma mappings no verificados).
+    lines.push("")
+    lines.push("## Mapeo MITRE")
+    lines.push("")
+    lines.push(corpus_header(corpus))
+    lines.push("")
+    for node in nodes {
+        if node.node_type != mamori.core.NODE_TYPE_CASE
+            && node.node_type != mamori.core.NODE_TYPE_ACTION
+        {
+            let matches = map_verified(node.data, corpus)
+            if matches.is_empty() {
+                let l: str = "- ["
+                l.push(node.node_type)
+                l.push("](")
+                l.push(node.id)
+                l.push(") → ")
+                l.push(UNMAPPED)
+                lines.push(l)
+            } else {
+                for m in matches {
+                    let l: str = "- ["
+                    l.push(node.node_type)
+                    l.push("](")
+                    l.push(node.id)
+                    l.push(") → **")
+                    l.push(m.technique_id)
+                    l.push("** ")
+                    l.push(m.name)
+                    l.push(" (")
+                    l.push(m.source)
+                    l.push(" ")
+                    l.push(m.version)
+                    l.push(") — keyword «")
+                    l.push(m.keyword)
+                    l.push("»")
+                    lines.push(l)
+                }
+            }
+        }
     }
 
     lines.push("")

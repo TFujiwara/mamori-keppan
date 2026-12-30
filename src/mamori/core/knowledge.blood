@@ -1,0 +1,77 @@
+/// Corpus de conocimiento de ATT&CK y ATLAS: versiones FIJADAS y su
+/// procedencia (URL de release + sha256 del artefacto STIX). El loader de
+/// `report/mitre_data` verifica el checksum contra estos valores antes de
+/// parsear: denegar por defecto — un corpus que no coincide con el
+/// publicado no es el corpus que este framework audita.
+///
+/// Versiones elegidas el 30-dic-2026 contra las releases oficiales:
+/// - ATT&CK v20.2 — tag `ATT&CK-v20.2`, enterprise-attack.json
+/// - ATLAS v2026.12 — tag `v2026.12`, stix-atlas.json (bundle STIX, en
+///   vez del YAML nativo: un solo parser STIX para ambos datasets)
+///
+/// Los datos NO viven en git (`.git` mediría ~58 MB; sin LFS no es viable):
+/// se aprovisionan en `data/mitre/` (gitignored) y se verifican con el
+/// sha256 fijado aquí. Ver `mamori.report.corpus_load`.
+namespace mamori.core
+
+/// Versión del corpus ATT&CK (enterprise).
+pub const ATTACK_VERSION: str = "v20.2"
+
+/// URL de release del bundle STIX de ATT&CK.
+pub const ATTACK_URL: str = "https://github.com/mitre-attack/attack-stix-data/releases/download/v20.2/enterprise-attack.json"
+
+/// sha256 del enterprise-attack.json v20.2 (verificado contra el digest
+/// publicado por GitHub al aprovisionar el dato).
+pub const ATTACK_SHA256: str = "3c1241303e9bac247574e1754c37cb0c21358b322fa95e6475c454c279b0a577"
+
+/// Versión del corpus ATLAS.
+pub const ATLAS_VERSION: str = "v2026.12"
+
+/// URL de release del bundle STIX de ATLAS.
+pub const ATLAS_URL: str = "https://github.com/mitre-atlas/atlas-data/releases/download/v2026.12/stix-atlas.json"
+
+/// sha256 del stix-atlas.json v2026.12.
+pub const ATLAS_SHA256: str = "5cf9f7ba4f24b0c32ca3f71c81caf814cc5b38f98ce5b35cea9e4c83d492a7e3"
+
+/// Ruta por defecto del bundle enterprise (relativa al directorio de
+/// trabajo; `data/mitre/` está gitignored).
+pub const ATTACK_PATH: str = "data/mitre/enterprise-attack.json"
+
+/// Ruta por defecto del bundle ATLAS.
+pub const ATLAS_PATH: str = "data/mitre/stix-atlas.json"
+
+/// Qué corpus se carga: ATT&CK (enterprise) o ATLAS.
+@derive(Copy)
+pub enum KnowledgeKind {
+    /// ATT&CK enterprise (técnicas `T####`).
+    Attack,
+    /// ATLAS (técnicas `AML.T####`).
+    Atlas,
+}
+
+/// Procedencia de un corpus: versión, URL de release, sha256 fijado y ruta
+/// por defecto del bundle.
+pub struct KnowledgeManifest {
+    pub version: str
+    pub url: str
+    pub sha256: str
+    pub path: str
+}
+
+/// (versión, url, sha256, ruta) del corpus pedido.
+pub fn knowledge_manifest(kind: KnowledgeKind) -> KnowledgeManifest {
+    match kind {
+        .Attack => KnowledgeManifest {
+            version: ATTACK_VERSION,
+            url: ATTACK_URL,
+            sha256: ATTACK_SHA256,
+            path: ATTACK_PATH,
+        },
+        .Atlas => KnowledgeManifest {
+            version: ATLAS_VERSION,
+            url: ATLAS_URL,
+            sha256: ATLAS_SHA256,
+            path: ATLAS_PATH,
+        },
+    }
+}

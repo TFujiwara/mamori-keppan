@@ -1,0 +1,277 @@
+/// Corpus STIX de ATT&CK y ATLAS con versiones FIJADAS y verificación de
+/// checksum (extensión de report/mitre.blood, que trae el mapa de keywords
+/// v0.1 pero no el corpus canónico).
+///
+/// Denegar por defecto: un corpus cuyo sha256 no coincide con el fijado en
+/// `mamori.core.knowledge` no es el corpus que este framework audita — se
+/// rechaza (MitreDataError.Checksum) en vez de mapear contra datos no
+/// verificados. Sin corpus cargado, el informe no verifica correspondencia
+/// alguna y todo sale como «sin mapear».
+///
+/// Parseo: `std.json.decode` sobre las formas STIX mínimas (type, name,
+/// external_references, x_mitre_deprecated); el decoder ignora campos
+/// desconocidos y tolera ausentes, así que un bundle heterogéneo de 26 875
+/// objetos no exige structs tipados por tipo de objeto.
+namespace mamori.report
+
+/// Error de carga del corpus: fichero ausente, checksum que no verifica o
+/// bundle STIX ilegible.
+pub enum MitreDataError {
+    /// El fichero del corpus no existe (data/mitre/ sin aprovisionar).
+    Missing { detail: str }
+    /// El sha256 no coincide con el fijado: corpus corrupto o de otra
+    /// versión (no es el que este framework audita).
+    Checksum { detail: str }
+    /// No es un bundle STIX legible (JSON inválido, sin `objects`).
+    Bad { detail: str }
+}
+
+/// Técnica del corpus verificado: id canónico, nombre y flag de deprecación.
+pub struct Technique {
+    pub id: str
+    pub name: str
+    pub deprecated: bool
+}
+
+/// Corpus cargado y verificado por checksum: clase, versión fijada e índice
+/// de técnicas (solo `attack-pattern` con external_id de su fuente).
+pub struct MitreCorpus {
+    pub kind: mamori.core.KnowledgeKind
+    pub version: str
+    pub techniques: Vec<Technique>
+}
+
+/// Par de corpora para el informe: cada uno opcional (disponibilidad
+/// parcial: ATT&CK sí y ATLAS no, por ejemplo).
+pub struct MitreCorpusSet {
+    pub attack: Option<MitreCorpus>
+    pub atlas: Option<MitreCorpus>
+}
+
+/// «sin mapear»: sin correspondencia verificada (denegar por defecto).
+pub const UNMAPPED: str = "sin mapear"
+
+// ── Formas STIX mínimas (decode ignora lo desconocido, tolera ausentes) ──
+
+@derive(std.Json)
+priv struct StixRef {
+    pub source_name: Option<str>
+    pub external_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct StixObject {
+    pub type: Option<str>
+    pub name: Option<str>
+    pub external_references: Option<Vec<StixRef>>
+    pub x_mitre_deprecated: Option<bool>
+}
+
+@derive(std.Json)
+priv struct StixBundle {
+    pub objects: Option<Vec<StixObject>>
+}
+
+/// `source_name` de las external_references del corpus pedido.
+priv fn source_name_of(kind: mamori.core.KnowledgeKind) -> str {
+    match kind {
+        .Attack => "mitre-attack",
+        .Atlas => "mitre-atlas",
+    }
+}
+
+/// external_id del corpus en las referencias externas de `o` (None si no
+/// las tiene o ninguna coincide con la fuente).
+priv fn corpus_ext_id(o: StixObject, source: str) -> Option<str> {
+    match o.external_references {
+        .Some(refs) => {
+            for r in refs {
+                if (r.source_name ?? "") == source {
+                    let ext = (r.external_id ?? "").clone()
+                    if !ext.is_empty() {
+                        return std.Option.Some(ext)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    std.Option.None
+}
+
+/// Lee el bundle STIX de `path`, verifica su sha256 contra `expected_sha256`
+/// y construye el índice de técnicas. Denegar por defecto: fichero ausente
+/// → Missing; checksum que no verifica → Checksum; JSON ilegible → Bad.
+pub fn corpus_load(
+    kind: mamori.core.KnowledgeKind,
+    path: str,
+    expected_sha256: str,
+) -> MitreCorpus
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, MitreDataError }
+{
+    if !(std.sys.Fs.exists(path)?) {
+        fail MitreDataError.Missing {
+            detail: "fichero del corpus ausente (aprovisiona data/mitre/)"
+        }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail MitreDataError.Bad {
+            detail: "el corpus no son bytes UTF-8"
+        },
+        _ => ?,
+    }
+    let digest = mamori.core.sha256_hex(text)
+    if digest != expected_sha256 {
+        fail MitreDataError.Checksum {
+            detail: "sha256 no coincide con la versión fijada (corpus corrupto o de otra versión)"
+        }
+    }
+    let decoded = try std.json.decode<StixBundle>(text)
+    let bundle = match decoded {
+        .Ok(b) => b,
+        .Err(_) => fail MitreDataError.Bad {
+            detail: "el corpus no es un bundle STIX legible"
+        },
+    }
+    let source = source_name_of(kind)
+    let version = mamori.core.knowledge_manifest(kind).version
+    let objs = bundle.objects ?? Vec.new<StixObject>()
+    let techniques: Vec<Technique> = Vec.new<Technique>()
+    for o in objs {
+        if (o.type ?? "") != "attack-pattern" {
+            continue
+        }
+        match corpus_ext_id(o, source) {
+            .Some(id) => techniques.push(Technique {
+                id: id,
+                name: (o.name ?? "").clone(),
+                deprecated: o.x_mitre_deprecated ?? false,
+            }),
+            .None => {},
+        }
+    }
+    MitreCorpus { kind: kind, version: version, techniques: techniques }
+}
+
+/// Carga el corpus con su ruta y sha256 fijados (manifest de `mamori.core`).
+pub fn corpus_default(kind: mamori.core.KnowledgeKind) -> MitreCorpus
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, MitreDataError }
+{
+    let m = mamori.core.knowledge_manifest(kind)
+    corpus_load(kind, m.path, m.sha256)?
+}
+
+/// Busca una técnica por id en el corpus (None si no existe).
+pub fn corpus_lookup(corpus: MitreCorpus, technique_id: str) -> Option<Technique> {
+    for t in corpus.techniques {
+        if t.id == technique_id {
+            return std.Option.Some(t.clone())
+        }
+    }
+    std.Option.None
+}
+
+/// Mapa ATLAS v0.1: keywords → técnica (mismo espíritu que
+/// `technique_map()` de ATT&CK: tabla pura de keywords). Los ids están
+/// verificados contra el bundle real de ATLAS v2026.12 (p. ej. AML.T0051
+/// "LLM Prompt Injection", AML.T0054 "LLM Jailbreak"); el nombre de la
+/// tabla es ilustrativo — el informe renderiza el nombre canónico del
+/// corpus. AML.T0108 ("AI Agent") se omite a propósito: su keyword sería
+/// demasiado amplia y ruidosa para un hallazgo.
+pub fn atlas_technique_map() -> Vec<MitreEntry> {
+    let m: Vec<MitreEntry> = Vec.new<MitreEntry>()
+    m.push(MitreEntry { keyword: "prompt injection", technique_id: "AML.T0051", name: "LLM Prompt Injection" })
+    m.push(MitreEntry { keyword: "jailbreak", technique_id: "AML.T0054", name: "LLM Jailbreak" })
+    m.push(MitreEntry { keyword: "rag poisoning", technique_id: "AML.T0070", name: "RAG Poisoning" })
+    m.push(MitreEntry { keyword: "tool poisoning", technique_id: "AML.T0110", name: "AI Agent Tool Poisoning" })
+    m.push(MitreEntry { keyword: "context poisoning", technique_id: "AML.T0080", name: "AI Agent Context Poisoning" })
+    m.push(MitreEntry { keyword: "training data poisoning", technique_id: "AML.T0020", name: "Training Data Poisoning" })
+    m.push(MitreEntry { keyword: "model poisoning", technique_id: "AML.T0147", name: "Poison AI Model" })
+    m.push(MitreEntry { keyword: "adversarial example", technique_id: "AML.T0043", name: "Craft Adversarial Data" })
+    m.push(MitreEntry { keyword: "escape to host", technique_id: "AML.T0105", name: "Escape to Host" })
+    m.push(MitreEntry { keyword: "obfuscation", technique_id: "AML.T0123", name: "Obfuscated Files or Information" })
+    m.push(MitreEntry { keyword: "agent configuration", technique_id: "AML.T0081", name: "Modify AI Agent Configuration" })
+    m.push(MitreEntry { keyword: "monitoring tampering", technique_id: "AML.T0154", name: "Tamper with AI Agent Monitoring" })
+    m.push(MitreEntry { keyword: "agent activation", technique_id: "AML.T0157", name: "AI Agent Activation" })
+    m
+}
+
+/// Correspondencia verificada: keyword cuyo id existe en el corpus fijado
+/// y no está deprecada. El nombre es el canónico del corpus (corrige los
+/// nombres obsoletos del mapa v0.1, p. ej. T1003.002).
+pub struct VerifiedMatch {
+    pub keyword: str
+    pub technique_id: str
+    pub name: str
+    /// Fuente del corpus: "ATT&CK" o "ATLAS".
+    pub source: str
+    /// Versión fijada del corpus que verificó la correspondencia.
+    pub version: str
+}
+
+/// Mapea `text` contra los corpora cargados: keywords ATT&CK → corpus
+/// attack, keywords ATLAS → corpus atlas. Una coincidencia solo se verifica
+/// si la técnica existe en el corpus fijado y no está deprecada; si no, no
+/// cuenta (denegar por defecto). Sin corpus, nada se verifica: lista vacía
+/// y el informe renderiza «sin mapear».
+pub fn map_verified(text: str, corpus: Option<MitreCorpusSet>) -> Vec<VerifiedMatch> {
+    let out: Vec<VerifiedMatch> = Vec.new<VerifiedMatch>()
+    let set = match corpus {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let text_lower = std.text.lower(text)
+    let attack_map = technique_map()
+    match set.attack {
+        .Some(c) => {
+            for entry in attack_map {
+                if std.text.contains(text_lower, entry.keyword) {
+                    match corpus_lookup(c, entry.technique_id) {
+                        .Some(t) => {
+                            if !t.deprecated {
+                                out.push(VerifiedMatch {
+                                    keyword: entry.keyword.clone(),
+                                    technique_id: t.id,
+                                    name: t.name,
+                                    source: "ATT&CK",
+                                    version: c.version.clone(),
+                                })
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let atlas_map = atlas_technique_map()
+    match set.atlas {
+        .Some(c) => {
+            for entry in atlas_map {
+                if std.text.contains(text_lower, entry.keyword) {
+                    match corpus_lookup(c, entry.technique_id) {
+                        .Some(t) => {
+                            if !t.deprecated {
+                                out.push(VerifiedMatch {
+                                    keyword: entry.keyword.clone(),
+                                    technique_id: t.id,
+                                    name: t.name,
+                                    source: "ATLAS",
+                                    version: c.version.clone(),
+                                })
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}

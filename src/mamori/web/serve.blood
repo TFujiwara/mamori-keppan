@@ -82,9 +82,11 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
     }
 
     // Manager Wazuh (misma configuración que la ScopeSource de prevención):
-    // la capa de inventario deniega toda escritura con host vacío — nunca
-    // un alta de sondas a ciegas.
+    // la capa unificada deniega toda escritura con host vacío — nunca un alta
+    // de sondas ni una contención a ciegas. Los comandos de active-response
+    // son configurables (MAMORI_AR_*); sin ellos la contención deniega.
     let wazuh_cfg = mamori.adapters.wazuh.wazuh_config_from_env()
+    let ar_cfg = mamori.adapters.wazuh.active_response_config_from_env()
 
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
     provide {
@@ -94,7 +96,7 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         mamori.llm.LLM.Ollama(llm_cfg),
         mamori.agents.ScopeSource.Wazuh(scope_cfg),
         mamori.notify.Notifier.Auto(notify_cfg),
-        mamori.adapters.wazuh.ActionAdapter.WazuhInventory(wazuh_cfg),
+        mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key, index_writer),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

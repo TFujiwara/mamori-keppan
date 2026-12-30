@@ -556,10 +556,10 @@ priv fn inventory_guarded(cfg: WazuhConfig, action_type: str, params: str) -> st
     needs { http.Client }
     fails { mamori.core.AdapterError }
 {
-    // Este adaptador solo conoce escrituras de inventario: cualquier tipo
-    // fuera del registro de inventario (p. ej. los ocho de contención) es
-    // NoAdapter — denegar por defecto sin adivinar (el adaptador real de
-    // contención es otro cableado futuro).
+    // Ramal de inventario del despachador unificado: solo se llega aquí con
+    // un tipo del registro de inventario (guarded_write enruta el resto). La
+    // comprobación es defensiva — un tipo fuera del registro es NoAdapter
+    // (denegar por defecto sin adivinar).
     let spec = match mamori.core.get_registration_spec(action_type) {
         .Some(s) => s,
         .None => fail mamori.core.AdapterError.NoAdapter {
@@ -588,32 +588,299 @@ priv fn inventory_guarded(cfg: WazuhConfig, action_type: str, params: str) -> st
     }
 }
 
-/// Capa de producción para escrituras de inventario (alta/baja de sondas
-/// vía POST/DELETE /agents): el único camino desde la puerta de aprobación
-/// hacia estas escrituras. La clave que devuelve el manager NUNCA sale de
-/// este módulo (no se registra ni se devuelve: solo el id del agente).
-/// Denegar por defecto: tipos fuera del registro de inventario (p. ej.
-/// contención) → NoAdapter; host vacío → Failed.
-pub layer ActionAdapter.WazuhInventory(move cfg: WazuhConfig): mamori.core.ActionAdapter
+// ---------------------------------------------------------------------------
+// Contención vía active-response de Wazuh (PUT /active-response)
+// ---------------------------------------------------------------------------
+
+/// Configuración de comandos de active-response: qué comando AR ejecuta cada
+/// acción de contención. Los despliegues varían (scripts stock vs custom con
+/// !prefijo): todo configurable por env. Las inversas quedan sin default — el
+/// API de Wazuh solo acepta la acción "add" de los scripts stock (no revierte
+/// firewall-drop), así que retirar un bloqueo/aislamiento exige un script AR
+/// inverso explícito; sin él, la inversa se deniega tipada.
+pub struct ActiveResponseConfig {
+    /// isolate_host → comando AR (default "host-isolation"; suele requerir
+    /// script custom de cuarentena en el agente).
+    pub isolate: str
+    /// unisolate_host → comando AR inverso (default vacío → denegación tipada).
+    pub unisolate: str
+    /// block_indicator → comando AR (default "firewall-drop", script stock).
+    pub block: str
+    /// unblock_indicator → comando AR inverso (default vacío → denegación tipada).
+    pub unblock: str
+    /// disable_account → comando AR (default "disable-account", script stock).
+    pub disable_account: str
+    /// enable_account → comando AR inverso (default vacío → denegación tipada).
+    pub enable_account: str
+}
+
+/// Configuración de AR leída del entorno (MAMORI_AR_*). Defaults stock
+/// documentados; las inversas sin default (el API no revierte scripts stock).
+pub fn active_response_config_from_env() -> ActiveResponseConfig
+    needs { std.sys.Env }
+{
+    ActiveResponseConfig {
+        isolate: std.sys.Env.var_non_empty("MAMORI_AR_ISOLATE") ?? "host-isolation",
+        unisolate: std.sys.Env.var_non_empty("MAMORI_AR_UNISOLATE") ?? "",
+        block: std.sys.Env.var_non_empty("MAMORI_AR_BLOCK") ?? "firewall-drop",
+        unblock: std.sys.Env.var_non_empty("MAMORI_AR_UNBLOCK") ?? "",
+        disable_account: std.sys.Env.var_non_empty("MAMORI_AR_DISABLE") ?? "disable-account",
+        enable_account: std.sys.Env.var_non_empty("MAMORI_AR_ENABLE") ?? "",
+    }
+}
+
+/// Cuerpo wire de PUT /active-response (formato del cliente de referencia):
+/// command + agents_list (array de ids) + arguments (array) + custom.
+@derive(std.Json)
+pub struct ActiveResponseWire {
+    pub command: str
+    pub agents_list: Vec<str>
+    pub arguments: Vec<str>
+    pub custom: bool
+}
+
+/// Plan de despacho de una acción de contención: comando AR, agente objetivo
+/// y argumentos (mapeo interno, no viaja por la red).
+priv struct ContainmentPlan {
+    command: str
+    agent: str
+    arguments: Vec<str>
+}
+
+/// Resultado de un despacho de contención: solo lo que el manager reportó. No
+/// se afirma que el agente ejecutó el comando (eso lo registra el agente en
+/// active-responses.log): outcome "dispatched" = el manager lo aceptó y lo
+/// releyó al agente. El AR no devuelve claves (a diferencia del alta de
+/// sondas), así que no hay secreto que descartar aquí.
+@derive(std.Json)
+pub struct ContainmentResult {
+    pub command: str
+    pub agent: str
+    pub outcome: str
+    pub message: str
+}
+
+/// Vec de un elemento (los cuerpos del AR llevan arrays).
+priv fn vec1(move s: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(s)
+    v
+}
+
+/// Extrae el agente objetivo de los params JSON. El active-response corre
+/// sobre agentes: block/disable necesitan saber sobre cuál. Sin agent →
+/// WriteDenied (denegar por defecto: no se adivina el agente).
+priv fn require_agent(params: str) -> str fails { WazuhError } {
+    if params.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "falta el agente objetivo en params (el active-response corre sobre agentes)",
+        }
+    }
+    let doc = try { std.json.Doc.parse(params)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "params de contención ilegibles",
+        } }
+    let agent = match node_str(doc.root(), "agent") {
+        .Some(a) => a,
+        .None => "",
+    }
+    if agent.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "falta el agente objetivo en params (campo \"agent\")",
+        }
+    }
+    agent
+}
+
+/// Extrae el message que el manager reportó (honesto: se reporta lo que dijo
+/// el manager, no se inventa la ejecución en el agente).
+priv fn ar_message(text: str) -> str fails { WazuhError } {
+    let doc = try { std.json.Doc.parse(text)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "la respuesta de active-response no es JSON válido",
+        } }
+    match node_str(doc.root(), "message") {
+        .Some(m) => m,
+        .None => "",
+    }
+}
+
+/// Despacho de contención vía active-response (PUT /active-response): mapea
+/// la acción a su comando AR configurable y despacha sobre el agente
+/// objetivo. Denegar por defecto: yara (sin endpoint AR), comando inverso sin
+/// configurar, agente ausente en params o host vacío → error tipado.
+priv fn containment_write(
+    cfg: WazuhConfig,
+    ar: ActiveResponseConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    if cfg.host.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "manager Wazuh no configurado (MAMORI_WAZUH_HOST)",
+        }
+    }
+    let plan = match action_type {
+        "isolate_host" => ContainmentPlan {
+            command: ar.isolate.clone(),
+            agent: target_id.clone(),
+            arguments: Vec.new<str>(),
+        },
+        "unisolate_host" => ContainmentPlan {
+            command: ar.unisolate.clone(),
+            agent: target_id.clone(),
+            arguments: Vec.new<str>(),
+        },
+        "block_indicator" => ContainmentPlan {
+            command: ar.block.clone(),
+            agent: require_agent(params)?,
+            arguments: vec1(target_id.clone()),
+        },
+        "unblock_indicator" => ContainmentPlan {
+            command: ar.unblock.clone(),
+            agent: require_agent(params)?,
+            arguments: vec1(target_id.clone()),
+        },
+        "disable_account" => ContainmentPlan {
+            command: ar.disable_account.clone(),
+            agent: require_agent(params)?,
+            arguments: vec1(target_id.clone()),
+        },
+        "enable_account" => ContainmentPlan {
+            command: ar.enable_account.clone(),
+            agent: require_agent(params)?,
+            arguments: vec1(target_id.clone()),
+        },
+        _ => fail WazuhError.WriteDenied {
+            detail: "la acción '${action_type}' no tiene endpoint de active-response en Wazuh (yara requiere un backend YARA aparte)",
+        },
+    }
+    if plan.command.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "el comando AR de '${action_type}' no está configurado (MAMORI_AR_*): el API de Wazuh no revierte los scripts stock",
+        }
+    }
+    let token = authenticate(cfg)?
+    let payload = std.json.encode(ActiveResponseWire {
+        command: plan.command.clone(),
+        agents_list: vec1(plan.agent.clone()),
+        arguments: plan.arguments,
+        custom: true,
+    })
+    let url = "https://${cfg.host}:${cfg.port}/active-response"
+    let resp = http.Client.put(
+        url,
+        http.ClientBody.Json { data: payload },
+        http.RequestOptions {
+            headers: bearer_headers(token),
+            ..http.RequestOptions {}
+        },
+    )?
+    let text = wazuh_text(resp)?
+    let message = ar_message(text)?
+    std.json.encode(ContainmentResult {
+        command: plan.command,
+        agent: plan.agent,
+        outcome: "dispatched",
+        message: message,
+    })
+}
+
+/// Mapeo de fallos de contención al puerto de acciones (misma disciplina que
+/// el inventario: la puerta y las superficies no saben qué transporte falló).
+priv fn containment_guarded(
+    cfg: WazuhConfig,
+    ar: ActiveResponseConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client }
+    fails { mamori.core.AdapterError }
+{
+    try {
+        containment_write(cfg, ar, action_type, target_id, params)?
+    } catch {
+        http.ClientError.Request { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "no se pudo contactar al manager Wazuh",
+            },
+        http.ClientError.Response { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "respuesta de red ilegible del manager Wazuh",
+            },
+        WazuhError.Http { status: s, detail: d } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "el manager respondió con error ${s}: ${d}",
+            },
+        WazuhError.BadResponse { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+        WazuhError.WriteDenied { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+    }
+}
+
+/// Despacho unificado de escrituras: enruta por registro. Inventario (sondas)
+/// → escrituras de inventario; contención → active-response (yara → NoAdapter:
+/// sin endpoint AR en Wazuh); fuera de ambas tablas → NoAdapter (denegar por
+/// defecto).
+priv fn guarded_write(
+    cfg: WazuhConfig,
+    ar: ActiveResponseConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client }
+    fails { mamori.core.AdapterError }
+{
+    if mamori.core.get_registration_spec(action_type).is_some() {
+        inventory_guarded(cfg, action_type, params)?
+    } else if mamori.core.get_action_spec(action_type).is_some() {
+        if action_type == "yara_scan" || action_type == "yara_scan_cancel" {
+            fail mamori.core.AdapterError.NoAdapter {
+                action_type: action_type.clone(),
+            }
+        }
+        containment_guarded(cfg, ar, action_type, target_id, params)?
+    } else {
+        fail mamori.core.AdapterError.NoAdapter {
+            action_type: action_type.clone(),
+        }
+    }
+}
+
+/// Capa de producción unificada del manager Wazuh: el único camino desde la
+/// puerta de aprobación hacia las escrituras reales. Despacha por registro:
+/// sondas (register/unregister_probe) → POST/DELETE /agents; contención →
+/// PUT /active-response; yara y tipos fuera de registro → NoAdapter. La clave
+/// que devuelve el manager en el alta de sondas NUNCA sale de este módulo.
+/// Denegar por defecto: host vacío → Failed; yara/desconocido → NoAdapter.
+pub layer ActionAdapter.WazuhManager(move cfg: WazuhConfig, move ar: ActiveResponseConfig): mamori.core.ActionAdapter
     needs { http.Client }
 {
     fn execute(action_type: str, target_id: str, params: str) -> str
         fails { mamori.core.AdapterError }
     {
-        inventory_guarded(cfg, action_type, params)?
+        guarded_write(cfg, ar, action_type, target_id, params)?
     }
     fn reverse(action_type: str, target_id: str, params: str) -> str
         fails { mamori.core.AdapterError }
     {
-        // La inversa sale del registro de inventario (simetría mutua):
-        // registrar ↔ desregistrar. Tipo desconocido → NoAdapter.
-        let spec = match mamori.core.get_registration_spec(action_type) {
+        // La inversa sale del registro unificado (simetría mutua): registrar
+        // ↔ desregistrar (inventario) o aislar ↔ desaislar / bloquear ↔
+        // desbloquear / deshabilitar ↔ habilitar (contención).
+        let spec = match mamori.core.get_gate_spec(action_type) {
             .Some(s) => s,
             .None => fail mamori.core.AdapterError.NoAdapter {
                 action_type: action_type.clone(),
             },
         }
-        inventory_guarded(cfg, spec.inverse_type, params)?
+        guarded_write(cfg, ar, spec.inverse_type, target_id, params)?
     }
 }
 

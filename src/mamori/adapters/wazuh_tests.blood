@@ -21,6 +21,19 @@ priv fn cfg_test() -> WazuhConfig {
     }
 }
 
+/// Config de active-response de prueba: forward con defaults stock, inversas
+/// sin configurar (el API no revierte scripts stock → denegación tipada).
+priv fn ar_test() -> ActiveResponseConfig {
+    ActiveResponseConfig {
+        isolate: "host-isolation",
+        unisolate: "",
+        block: "firewall-drop",
+        unblock: "",
+        disable_account: "disable-account",
+        enable_account: "",
+    }
+}
+
 /// Devuelve el header Authorization de una petición registrada.
 priv fn auth_of(reqs: Vec<http.ClientRequest>) -> str {
     if reqs.is_empty() {
@@ -408,7 +421,7 @@ test "wazuh: register_probe crea la sonda y la clave del manager nunca sale" {
                 ),
             ],
         }),
-        ActionAdapter.WazuhInventory(cfg_test()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
     } {
         let params = std.json.encode(ProbeParams {
             name: "sonda-01",
@@ -467,7 +480,7 @@ test "wazuh: register_probe sin ip envía \"any\" explícito (default de Wazuh)"
                 ),
             ],
         }),
-        ActionAdapter.WazuhInventory(cfg_test()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
     } {
         let params = std.json.encode(ProbeParams {
             name: "sonda-02",
@@ -517,7 +530,7 @@ test "wazuh: unregister_probe resuelve el id por nombre y hace DELETE" {
                 ),
             ],
         }),
-        ActionAdapter.WazuhInventory(cfg_test()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
     } {
         let params = std.json.encode(ProbeParams {
             name: "sonda-01",
@@ -555,7 +568,7 @@ test "wazuh: la simetría mutua del registro se cumple en la capa (reverse)" {
                 ),
             ],
         }),
-        ActionAdapter.WazuhInventory(cfg_test()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
     } {
         let params = std.json.encode(ProbeParams {
             name: "sonda-03",
@@ -574,21 +587,30 @@ test "wazuh: la simetría mutua del registro se cumple en la capa (reverse)" {
     }
 }
 
-test "wazuh: la capa de inventario no conoce contención (NoAdapter)" {
+test "wazuh: yara y tipos desconocidos se niegan con NoAdapter (denegar por defecto)" {
     provide {
         http.Client.Stub(http.ClientStubConfig.empty()),
-        ActionAdapter.WazuhInventory(cfg_test()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
     } {
-        let outcome = try {
-            mamori.core.ActionAdapter.execute("isolate_host", "host-01", "{}")?
+        // yara no tiene endpoint de active-response en Wazuh (requiere un
+        // backend YARA aparte): NoAdapter, no se intenta despachar.
+        let yara = try {
+            mamori.core.ActionAdapter.execute("yara_scan", "host-01", "{}")?
             "ok"
         } catch {
             mamori.core.AdapterError.NoAdapter { action_type: t } => t,
             mamori.core.AdapterError.Failed { .. } => "failed",
         }
-        // Denegar por defecto: el tipo de contención no existe en el
-        // registro de inventario de esta capa.
-        assert outcome == "isolate_host"
+        assert yara == "yara_scan"
+        // Fuera de ambas tablas (contención e inventario): NoAdapter.
+        let unknown = try {
+            mamori.core.ActionAdapter.execute("delete_everything", "x", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.NoAdapter { action_type: t } => t,
+            mamori.core.AdapterError.Failed { .. } => "failed",
+        }
+        assert unknown == "delete_everything"
     }
 }
 
@@ -599,7 +621,7 @@ test "wazuh: sin host configurado la capa deniega la escritura (Failed)" {
     }
     provide {
         http.Client.Stub(http.ClientStubConfig.empty()),
-        ActionAdapter.WazuhInventory(cfg),
+        ActionAdapter.WazuhManager(cfg, ar_test()),
     } {
         let params = std.json.encode(ProbeParams {
             name: "sonda-04",
@@ -607,6 +629,222 @@ test "wazuh: sin host configurado la capa deniega la escritura (Failed)" {
         })
         let outcome = try {
             mamori.core.ActionAdapter.execute("register_probe", "sonda-04", params)?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("MAMORI_WAZUH_HOST")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contención vía active-response (capa unificada WazuhManager)
+// ---------------------------------------------------------------------------
+
+test "wazuh: isolate_host despacha active-response sobre el agente" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"TOKEN123\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"Command dispatched\", \"error\": 0}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        let out = mamori.core.ActionAdapter.execute("isolate_host", "007", "{}")?
+        let result = match try std.json.decode<ContainmentResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ContainmentResult { command: "", agent: "", outcome: "", message: "" },
+        }
+        assert result.command == "host-isolation"
+        assert result.agent == "007"
+        assert result.outcome == "dispatched"
+        assert result.message == "Command dispatched"
+        // Forma de la request: PUT /active-response con command + agents_list
+        // + arguments + custom (formato del cliente de referencia).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].clone().url == "https://wazuh.local:55000/active-response"
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ActiveResponseWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ActiveResponseWire {
+                command: "",
+                agents_list: Vec.new<str>(),
+                arguments: Vec.new<str>(),
+                custom: false,
+            },
+        }
+        assert sent.command == "host-isolation"
+        assert sent.agents_list.len() == 1u64
+        assert sent.agents_list[0].clone() == "007"
+        assert sent.arguments.len() == 0u64
+        assert sent.custom == true
+        // Bearer en la escritura (token del authenticate).
+        let auth = match http.ClientHeaders.get(reqs[1].clone().headers, "Authorization") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert auth == "Bearer TOKEN123"
+    }
+}
+
+test "wazuh: block_indicator despacha firewall-drop con la IP y el agente de params" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"ok\", \"error\": 0}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        let params = "{\"agent\": \"003\"}"
+        let out = mamori.core.ActionAdapter.execute("block_indicator", "203.0.113.45", params)?
+        let result = match try std.json.decode<ContainmentResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ContainmentResult { command: "", agent: "", outcome: "", message: "" },
+        }
+        assert result.command == "firewall-drop"
+        assert result.agent == "003"
+        let reqs = http.ClientStubCtrl.requests()
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ActiveResponseWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ActiveResponseWire {
+                command: "",
+                agents_list: Vec.new<str>(),
+                arguments: Vec.new<str>(),
+                custom: false,
+            },
+        }
+        assert sent.command == "firewall-drop"
+        assert sent.agents_list[0].clone() == "003"
+        assert sent.arguments.len() == 1u64
+        assert sent.arguments[0].clone() == "203.0.113.45"
+    }
+}
+
+test "wazuh: disable_account despacha disable-account con el usuario y el agente" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"ok\", \"error\": 0}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        let params = "{\"agent\": \"003\"}"
+        let out = mamori.core.ActionAdapter.execute("disable_account", "ana", params)?
+        let result = match try std.json.decode<ContainmentResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => ContainmentResult { command: "", agent: "", outcome: "", message: "" },
+        }
+        assert result.command == "disable-account"
+        assert result.agent == "003"
+        let reqs = http.ClientStubCtrl.requests()
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ActiveResponseWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ActiveResponseWire {
+                command: "",
+                agents_list: Vec.new<str>(),
+                arguments: Vec.new<str>(),
+                custom: false,
+            },
+        }
+        assert sent.arguments[0].clone() == "ana"
+    }
+}
+
+test "wazuh: block_indicator sin agente en params se niega (no adivina el agente)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        // El AR corre sobre agentes: sin agent en params no se despacha
+        // (denegar por defecto, nunca adivinar sobre qué agente bloquear).
+        let outcome = try {
+            mamori.core.ActionAdapter.execute("block_indicator", "203.0.113.45", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("agente objetivo")
+    }
+}
+
+test "wazuh: la inversa sin comando configurado se niega tipada" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        // reverse de block_indicator = unblock (sin configurar → denegación
+        // tipada): el API de Wazuh no revierte los scripts stock.
+        let outcome = try {
+            mamori.core.ActionAdapter.reverse("block_indicator", "203.0.113.45", "{\"agent\": \"003\"}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("no está configurado")
+    }
+}
+
+test "wazuh: sin host configurado la contención se niega (Failed)" {
+    let cfg = WazuhConfig {
+        host: "",
+        ..WazuhConfig { host: "" }
+    }
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg, ar_test()),
+    } {
+        let outcome = try {
+            mamori.core.ActionAdapter.execute("isolate_host", "007", "{}")?
             "ok"
         } catch {
             mamori.core.AdapterError.Failed { detail: d } => d,

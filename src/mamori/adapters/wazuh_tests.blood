@@ -259,3 +259,129 @@ test "wazuh: respuesta sin data es BadResponse" {
         assert outcome == "bad"
     }
 }
+
+test "wazuh: get_agents lee los assets afectados con la identidad reportada" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"affected_items\": [{\"id\": \"001\", \"name\": \"prod-web-server\", \"status\": \"active\", \"version\": \"Wazuh v4.7.2\", \"user\": \"admin\", \"ip\": \"10.0.0.15\", \"mac\": \"52:54:00:12:34:56\", \"os\": {\"name\": \"Ubuntu\", \"version\": \"22.04\"}, \"dateAddLastKeepAlive\": \"2024-06-01 10:00:00\", \"mergedSum\": \"abc123\"}], \"total_affected_items\": 1}, \"error\": 0}",
+                ),
+            ],
+        })
+    } {
+        let agents = get_agents(cfg_test(), "TOKEN123", 50)?
+        assert agents.len() == 1u64
+        assert agents[0].id == "001"
+        assert agents[0].name == "prod-web-server"
+        assert agents[0].status == "active"
+        assert agents[0].user == Option.Some("admin")
+        assert agents[0].ip == Option.Some("10.0.0.15")
+        assert agents[0].mac == Option.Some("52:54:00:12:34:56")
+        assert agents[0].os_name == Option.Some("Ubuntu")
+        assert agents[0].os_version == Option.Some("22.04")
+        assert agents[0].version == Option.Some("Wazuh v4.7.2")
+        assert agents[0].last_keepalive == Option.Some("2024-06-01 10:00:00")
+        // La query lleva el límite; los campos extra del wire se ignoran.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "https://wazuh.local:55000/agents?limit=50"
+    }
+}
+
+test "wazuh: get_agents descarga lo que no identifica el asset y asume None lo ausente" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"affected_items\": [{\"name\": \"sin-id\"}, {\"id\": \"002\"}, {\"id\": \"003\", \"name\": \"db-01\", \"status\": \"disconnected\"}, {\"id\": 7, \"name\": \"num-id\", \"status\": \"active\"}], \"total_affected_items\": 4}, \"error\": 0}",
+                ),
+            ],
+        })
+    } {
+        let agents = get_agents(cfg_test(), "T", 10)?
+        // Sin id o sin name: el asset no se identifica y se descarta.
+        assert agents.len() == 2u64
+        assert agents[0].id == "003"
+        assert agents[0].user == Option.None
+        assert agents[0].ip == Option.None
+        assert agents[0].mac == Option.None
+        assert agents[0].os_name == Option.None
+        // El id numérico se formatea como cadena (nunca se inventa nada).
+        assert agents[1].id == "7"
+    }
+}
+
+test "wazuh: get_agents con lista vacía devuelve cero assets" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"data\": {\"affected_items\": [], \"total_affected_items\": 0}, \"error\": 0}",
+                ),
+            ],
+        })
+    } {
+        let agents = get_agents(cfg_test(), "T", 10)?
+        assert agents.len() == 0u64
+    }
+}
+
+test "wazuh: get_agents con JSON ilegible o sin data es BadResponse (denegar por defecto)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "esto-no-es-json",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            get_agents(cfg_test(), "T", 10)?
+            "NO_FALLÓ"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            WazuhError.Http { .. } => "http",
+            WazuhError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        assert outcome == "bad"
+    }
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/agents" },
+                    200,
+                    "{\"error\": 0}",
+                ),
+            ],
+        })
+    } {
+        let outcome = try {
+            get_agents(cfg_test(), "T", 10)?
+            "NO_FALLÓ"
+        } catch {
+            WazuhError.BadResponse { .. } => "bad",
+            WazuhError.Http { .. } => "http",
+            WazuhError.WriteDenied { .. } => "write",
+            http.ClientError.Request { .. } => "req",
+            http.ClientError.Response { .. } => "resp",
+        }
+        assert outcome == "bad"
+    }
+}

@@ -166,6 +166,154 @@ pub fn get_alert(cfg: WazuhConfig, token: str, alert_id: str) -> str
     read(cfg, token, "alerts/${alert_id}", Vec.new<(str, str)>())?
 }
 
+// ---------------------------------------------------------------------------
+// Assets afectados: lista de agentes del manager (GET /agents)
+// ---------------------------------------------------------------------------
+
+/// Asset afectado (agente) reportado por el manager Wazuh.
+///
+/// `GET /agents` no siempre reporta todos los campos (depende de la versión
+/// y del despliegue): los identificadores (id, name, status) son el contrato
+/// mínimo; el resto es `Option` — el adaptador no adivina: lo que el manager
+/// no reporta queda `None`. La identidad completa de la máquina (usuario
+/// inicio de sesión, IP, MAC) la completa la telemetría del indexer
+/// (syscollector/auditoría), ver `mamori.telemetry`.
+@derive(std.Show)
+pub struct WazuhAgent {
+    /// Identificador del agente (la API lo devuelve como cadena, p. ej. "001").
+    pub id: str
+    /// Nombre del agente (hostname).
+    pub name: str
+    /// Estado reportado (active, never_connected, disconnected...).
+    pub status: str
+    /// Usuario conectado (si el despliegue lo reporta).
+    pub user: Option<str>
+    /// Última IP conocida (si el despliegue la reporta).
+    pub ip: Option<str>
+    /// Dirección MAC (si el despliegue la reporta).
+    pub mac: Option<str>
+    /// Nombre del sistema operativo (`os.name` del agente).
+    pub os_name: Option<str>
+    /// Versión del sistema operativo (`os.version` del agente).
+    pub os_version: Option<str>
+    /// Versión del agente Wazuh.
+    pub version: Option<str>
+    /// Último keepalive (`dateAddLastKeepAlive`).
+    pub last_keepalive: Option<str>
+}
+
+/// Lee un campo de texto de un nodo JSON (ausente o no-cadena → None).
+priv fn node_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+/// Lee el id de un agente: la API lo devuelve como cadena ("001"); el
+/// respaldo numérico (versiones que lo devuelven como número) se formatea.
+priv fn node_id(node: std.json.DocNode) -> Option<str> {
+    match node.get("id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => Option.Some(s),
+            .None => match v.as_u64() {
+                .Some(n) => {
+                    let out: str = ""
+                    std.text.push_u64(mut out, n)
+                    Option.Some(out)
+                },
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+/// Parsea un elemento de `affected_items` en WazuhAgent. Denegar por
+/// defecto: un elemento sin id o sin name no identifica el asset — se
+/// descarta (None), nunca se rellena con datos inventados.
+priv fn parse_agent(item: std.json.DocNode) -> Option<WazuhAgent> {
+    let id = match node_id(item) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let name = match node_str(item, "name") {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let status = match node_str(item, "status") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let os_name: Option<str> = match item.get("os") {
+        .Some(o) => node_str(o, "name"),
+        .None => Option.None,
+    }
+    let os_version: Option<str> = match item.get("os") {
+        .Some(o) => node_str(o, "version"),
+        .None => Option.None,
+    }
+    Option.Some(WazuhAgent {
+        id: id,
+        name: name,
+        status: status,
+        user: node_str(item, "user"),
+        ip: node_str(item, "ip"),
+        mac: node_str(item, "mac"),
+        os_name: os_name,
+        os_version: os_version,
+        version: node_str(item, "version"),
+        last_keepalive: node_str(item, "dateAddLastKeepAlive"),
+    })
+}
+
+/// Lee la lista de assets afectados (agentes) del manager.
+///
+/// `GET /agents?limit=N`: parsea `data.affected_items`. Denegar por defecto:
+/// cuerpo no-UTF8 o JSON ilegible son BadResponse; una respuesta sin
+/// `data.affected_items` también es BadResponse (el manager siempre devuelve
+/// esa estructura — su ausencia es un contrato roto, no una lista vacía).
+/// Los elementos que no identifican el asset (sin id/name) se descartan.
+pub fn get_agents(cfg: WazuhConfig, token: str, limit: u64) -> Vec<WazuhAgent>
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    let limit_msg: str = ""
+    std.text.push_u64(mut limit_msg, limit)
+    let params: Vec<(str, str)> = Vec.new<(str, str)>()
+    params.push(("limit", limit_msg))
+    let body = read(cfg, token, "agents", params)?
+    let doc = try { std.json.Doc.parse(body)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "la respuesta de agentes no es JSON válido",
+        } }
+    let root = doc.root()
+    let data = match root.get("data") {
+        .Some(d) => d,
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de agentes sin data",
+        },
+    }
+    let items = match data.get("affected_items") {
+        .Some(a) => a,
+        .None => fail WazuhError.BadResponse {
+            detail: "respuesta de agentes sin data.affected_items",
+        },
+    }
+    let count = items.len()
+    let out: Vec<WazuhAgent> = Vec.new<WazuhAgent>()
+    for i in 0..count {
+        match items.at(i) {
+            .Some(item) => match parse_agent(item) {
+                .Some(agent) => out.push(agent),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
 /// Escritura al SIEM: DENEGADO por defecto (fiel al write() del original,
 /// que lanzaba PermissionError). Las acciones de respuesta requieren un
 /// adaptador de nivel 2 con aprobación humana.

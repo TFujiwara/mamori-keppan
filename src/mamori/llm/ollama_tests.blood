@@ -1,0 +1,93 @@
+/// Tests del cliente Ollama con el stub determinista de http.Client.
+///
+/// Sin red: cada ruta se sirve desde ClientStubConfig. Cubre el contrato que
+/// el puerto hereda del Python (test_ollama.py): respuesta 200 parseada con
+/// sus tokens, status no-200 como error de red y cuerpo ilegible como
+/// BadReply (denegar por defecto).
+namespace mamori.llm
+
+/// Ejecuta ollama_chat y devuelve un marcador del resultado para aserciones.
+/// Los errores inesperados se re-lanzan (?): el test falla con el error real.
+priv fn outcome(cfg: OllamaConfig, messages: Vec<Message>) -> str
+    needs { http.Client }
+{
+    try {
+        let r = ollama_chat(cfg, messages)?
+        "ok:${r.text}:${r.tokens_used}"
+    } catch {
+        LLMError.Network { .. } => "network",
+        LLMError.BadReply { .. } => "bad_reply",
+        http.ClientError.Request { .. } => "client_request",
+        http.ClientError.Response { .. } => "client_response",
+    }
+}
+
+priv fn test_config() -> OllamaConfig {
+    OllamaConfig { model: "mistral", base_url: "http://localhost:11434" }
+}
+
+priv fn test_messages() -> Vec<Message> {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "user", content: "Hola" })
+    messages
+}
+
+test "ollama_chat: 200 parsea contenido y tokens" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/api/chat" },
+                    200,
+                    r#"{"message": {"content": "Hola desde Blood!"}, "prompt_eval_count": 10, "eval_count": 5}"#,
+                ),
+            ],
+        })
+    } {
+        assert outcome(test_config(), test_messages()) == "ok:Hola desde Blood!:15"
+    }
+}
+
+test "ollama_chat: status no-200 es error de red" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/api/chat" },
+                    500,
+                    "{}",
+                ),
+            ],
+        })
+    } {
+        assert outcome(test_config(), test_messages()) == "network"
+    }
+}
+
+test "ollama_chat: 200 con cuerpo ilegible es BadReply" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/api/chat" },
+                    200,
+                    "esto-no-es-json",
+                ),
+            ],
+        })
+    } {
+        assert outcome(test_config(), test_messages()) == "bad_reply"
+    }
+}
+
+test "ollama_chat: sin ruta registrada el stub falla en el transporte" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {})
+    } {
+        // Sin default_reply: RequestError.Transport → ClientError.Request.
+        assert outcome(test_config(), test_messages()) == "client_request"
+    }
+}

@@ -1,43 +1,36 @@
-test "OllamaLLM: chat returns parsed content from API" {
-    provide { std.http.MockServer } {
-        mock_response = {
-            status = 200;
-            body = "{\"message\": {\"content\": \"Hola desde Blood!\"}, \"prompt_eval_count\": 10, \"eval_count\": 5}";
-        }
-    }
+/// Tests de lógica pura del cliente Ollama (sin red ni stubs).
+///
+/// El puerto original de este fichero (chat con MockServer y manejo de
+/// no-200) vive ahora en src/mamori/llm/ollama_tests.blood, donde los tests
+/// hermanos permiten `provide` y `?`. Aquí queda la lógica pura: parseo de la
+/// respuesta y round-trip del payload.
+namespace mamori.llm
 
-    let llm = mamori.llm.OllamaLLM {
-        model = "mistral";
-        base_url = "http://localhost:11434"
-    };
-
-    let messages = std.vec.vec([
-        mamori.llm.Message { role = "user"; content = "Hola" }
-    ]);
-
-    let result = llm.chat(messages);
-
-    std.assert.assert(result.is_ok());
-    let val = result.unwrap();
-    std.assert.assert(val.text == "Hola desde Blood!");
-    std.assert.assert(val.tokens_used == 15);
+test "parse_chat_reply: extrae contenido y suma tokens" {
+    let r = parse_chat_reply(
+        r#"{"message": {"content": "Hola desde Blood!"}, "prompt_eval_count": 10, "eval_count": 5}"#
+    )?
+    assert r.text == "Hola desde Blood!"
+    assert r.tokens_used == 15
 }
 
-test "OllamaLLM: handles non-200 responses" {
-    provide { std.http.MockServer } {
-        mock_response = {
-            status = 500;
-            body = "{}"
-        }
+test "parse_chat_reply: JSON inválido es BadReply (denegar por defecto)" {
+    let decoded = try parse_chat_reply("esto-no-es-json")
+    match decoded {
+        .Err(LLMError.BadReply { .. }) => assert true,
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
     }
+}
 
-    let llm = mamori.llm.OllamaLLM {
-        model = "mistral";
-        base_url = "http://localhost:11434"
-    };
-
-    let result = llm.chat(std.vec.vec([mamori.llm.Message { role = "user"; content = "test" }]));
-
-    std.assert.assert(result.is_err());
-    std.assert.assert(result.error_type() == std.error.Error.NetworkError);
+test "chat_payload: round-trip por JSON conserva el wire" {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "user", content: "Hola" })
+    let payload = chat_payload("mistral", messages)
+    let back = std.json.decode<ChatRequest>(payload)?
+    assert back.model == "mistral"
+    assert back.stream == false
+    assert back.messages.len() == 1
+    assert back.messages[0].role == "user"
+    assert back.messages[0].content == "Hola"
 }

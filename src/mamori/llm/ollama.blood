@@ -1,37 +1,79 @@
-pub struct OllamaLLM {
+/// Cliente Ollama (puerto de src/mamori/llm/ollama.py).
+///
+/// Habla HTTP directo con la API de Ollama (${base_url}/api/chat) a través del
+/// servicio http.Client: en producción se provee la capa Live; en pruebas,
+/// Client.Stub (determinista, sin red). La separación lectura/acción del
+/// framework se mantiene: este cliente solo LEE del modelo; nunca ejecuta nada.
+namespace mamori.llm
+
+/// Configuración de un backend Ollama.
+pub struct OllamaConfig {
     pub model: str
     pub base_url: str
 }
 
-impl mamori.llm.LLM for OllamaLLM {
-    fn chat(o: OllamaLLM, messages: std.vec.Vec<mamori.llm.Message>) -> std.error.Result<mamori.llm.LLMResult, std.error.Error> {
-        let payload = std.map.new();
-        payload.insert("model", o.model);
-        payload.insert("messages", messages.to_json_array()?);
-        payload.insert("stream", false);
+/// Payload de /api/chat (wire): modelo, mensajes y stream=false.
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<Message>
+    pub stream: bool
+}
 
-        let url = "${o.base_url}/api/chat";
+/// Parte "message" de la respuesta de /api/chat.
+@derive(std.Json)
+pub struct ChatReplyMessage {
+    pub content: str
+}
 
-        let resp = std.http.post(url, payload.to_json()?, std.map.new())?;
+/// Respuesta completa de /api/chat (wire). Los contadores de tokens tienen
+/// default 0: una respuesta parcial sigue siendo legible.
+@derive(std.Json)
+pub struct ChatReply {
+    pub message: ChatReplyMessage
+    pub prompt_eval_count: u64 = 0
+    pub eval_count: u64 = 0
+}
 
-        if resp.status != 200 {
-            return std.error.Err(std.error.Error.NetworkError);
-        }
+/// Construye el payload JSON de la petición (función pura, testeable sin red).
+pub fn chat_payload(model: str, messages: Vec<Message>) -> str {
+    std.json.encode(ChatRequest {
+        model: model.clone(),
+        messages: messages.clone(),
+        stream: false,
+    })
+}
 
-        let json_resp = std.json.parse_map(resp.body)?;
-        
-        let content = json_resp.get("message").ok_or(std.error.Error.ParseError)?.get("content").ok_or(std.error.Error.ParseError)?;
-        let prompt_eval_count = json_resp.get("prompt_eval_count").unwrap_or(0);
-        let eval_count = json_resp.get("eval_count").unwrap_or(0);
-
-        return std.error.Ok(mamori.llm.LLMResult {
-            text: content,
-            tokens_used: prompt_eval_count + eval_count,
-        });
+/// Parsea el cuerpo de una respuesta 200 de Ollama (función pura).
+/// Denegar por defecto: JSON ilegible o forma inesperada es BadReply; nunca
+/// texto vacío que el agente podría interpretar como conclusión del modelo.
+pub fn parse_chat_reply(body: str) -> LLMResult fails { LLMError } {
+    let decoded = try std.json.decode<ChatReply>(body)
+    match decoded {
+        .Ok(reply) => LLMResult {
+            text: reply.message.content,
+            tokens_used: reply.prompt_eval_count + reply.eval_count,
+        },
+        .Err(_) => fail LLMError.BadReply { detail: "la respuesta de Ollama no es JSON válido" },
     }
+}
 
-    fn chat_stream(o: OllamaLLM, messages: std.vec.Vec<mamori.llm.Message>) -> std.error.Result<void, std.error.Error> {
-        print("Streaming no disponible en esta versión de OllamaLLM");
-        return std.error.Ok(());
+/// Conversación con Ollama: POST /api/chat y parseo de la respuesta.
+///
+/// Un status no-200 es LLMError.Network (el backend falló); un 200 con cuerpo
+/// ilegible es LLMError.BadReply. El transporte (http.ClientError) se propaga
+/// tal cual: quien llama decide si reintentar.
+pub fn ollama_chat(cfg: OllamaConfig, messages: Vec<Message>) -> LLMResult
+    needs { http.Client }
+    fails { LLMError, http.ClientError }
+{
+    let payload = chat_payload(cfg.model, messages)
+    let url = "${cfg.base_url}/api/chat"
+    let resp = http.Client.post(url, http.ClientBody.Json { data: payload })?
+    if resp.status != 200 {
+        fail LLMError.Network { detail: "Ollama respondió con status ${resp.status}" }
     }
+    // Cuerpo no-UTF8: ?? lo deja como texto vacío y el decode lo convierte en
+    // BadReply (denegar por defecto, sin inventar contenido).
+    parse_chat_reply(resp.body.to_str() ?? "")?
 }

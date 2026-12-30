@@ -1,0 +1,32 @@
+/// Tipos base del subsistema LLM de Mamori (puerto de src/mamori/llm/base.py).
+///
+/// El modelo es una herramienta de análisis, no fuente de verdad: todo lo que
+/// devuelve viaja como dato. El contrato mínimo es chat/chat_stream sobre
+/// Vec<Message>; los clientes concretos (Ollama, OpenAI-compatible) se enchufan
+/// vía capas http.Client (ver ollama.blood).
+namespace mamori.llm
+
+/// Un mensaje del conversation: rol ("system", "user", "assistant") y contenido.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Message {
+    pub role: str
+    pub content: str
+}
+
+/// Resultado de una conversación: texto del modelo y tokens consumidos.
+@derive(std.Eq, std.Show)
+pub struct LLMResult {
+    pub text: str
+    pub tokens_used: u64 = 0
+}
+
+/// Errores del subsistema LLM, mapeados desde el transporte y el parseo.
+/// Denegar por defecto: una respuesta que no se puede leer es un error, no
+/// texto vacío que el agente podría interpretar.
+@derive(std.Eq, std.Show)
+pub enum LLMError {
+    /// Fallo de red o respuesta no-2xx del backend.
+    Network { detail: str }
+    /// La respuesta llegó pero no es el JSON esperado.
+    BadReply { detail: str }
+}

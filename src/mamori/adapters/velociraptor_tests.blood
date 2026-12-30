@@ -1,0 +1,166 @@
+/// Tests del adaptador Velociraptor (puerto de tests/adapters/test_velociraptor.py).
+///
+/// Sin canal gRPC: VelociraptorAPI.Fixed con stream fijo (el _FakeStub de
+/// los tests Python). Cubre el contrato que el puerto hereda del Python:
+/// guarda de solo lectura (SELECT/LET + funciones con efectos, con sus
+/// límites de palabra), construcción fiel del colector y agregación de
+/// filas/columnas/logs.
+namespace mamori.adapters.velociraptor
+
+/// "ok" si la guarda pasa, "denegado" si falla NotReadonly (match
+/// exhaustivo: la guarda solo falla con VelociraptorError).
+priv fn guard_outcome(vql: str) -> str {
+    try {
+        assert_readonly_vql(vql)?
+        "ok"
+    } catch {
+        VelociraptorError.NotReadonly { .. } => "denegado",
+        VelociraptorError.BadResponse { .. } => "bad",
+        VelociraptorError.Transport { .. } => "transport",
+    }
+}
+
+/// Config por defecto del adaptador (los del original).
+priv fn cfg_default() -> VelociraptorConfig {
+    VelociraptorConfig { org_id: "", timeout: 60, max_row: 100 }
+}
+
+test "velociraptor: las consultas de solo lectura pasan la guarda" {
+    assert guard_outcome("SELECT * FROM pslist()") == "ok"
+    assert guard_outcome("select * from info()") == "ok"
+    assert guard_outcome("# hunting de procesos\nSELECT Pid, Name FROM pslist()") == "ok"
+    assert guard_outcome("LET _ <= SELECT * FROM watch_monitoring(artifact='System.Flow.Completion') LIMIT 1\nSELECT * FROM source(flow_id='H.1')") == "ok"
+}
+
+test "velociraptor: consultas que no empiezan por SELECT/LET se deniegan" {
+    assert guard_outcome("DELETE FROM clients()") == "denegado"
+    assert guard_outcome("INSERT INTO x VALUES (1)") == "denegado"
+    assert guard_outcome("") == "denegado"
+    assert guard_outcome("# solo comentarios") == "denegado"
+}
+
+test "velociraptor: las funciones con efectos se deniegan" {
+    assert guard_outcome("SELECT * FROM hunt(artifacts='Generic.Detection.Yara.Glob')") == "denegado"
+    assert guard_outcome("SELECT HUNT(artifacts='x') FROM scope()") == "denegado"
+    assert guard_outcome("LET c <= collect_client(client_id='C.x', artifacts='Generic.Client.Info')") == "denegado"
+    assert guard_outcome("SELECT upload(file='steal.txt') FROM info()") == "denegado"
+    assert guard_outcome("SELECT * FROM execve(program='calc.exe')") == "denegado"
+    assert guard_outcome("SELECT * FROM info() WHERE x IN (SELECT http_client(url='http://evil'))") == "denegado"
+}
+
+test "velociraptor: el límite de palabra respeta identificadores más largos" {
+    // my_hunt no es hunt (\b no casa entre '_' y 'h'): pasa la guarda.
+    assert guard_outcome("SELECT my_hunt() FROM info()") == "ok"
+    // execve_program se prueba también como execve y falla por el '_':
+    // casa como execve_program completo → denegado.
+    assert guard_outcome("SELECT execve_program(program='calc.exe') FROM info()") == "denegado"
+}
+
+test "velociraptor: build_query_args construye el colector fiel al original" {
+    let cfg = VelociraptorConfig { org_id: "org-1", timeout: 30, max_row: 50 }
+    let env = Vec.new<(str, str)>()
+    env.push(("host", "ws-01"))
+    let args = build_query_args(cfg, "SELECT * FROM pslist()", env)
+    assert args.org_id == "org-1"
+    assert args.max_wait == 1
+    assert args.max_row == 50
+    assert args.timeout == 30
+    assert args.queries.len() == 1
+    assert args.queries[0].name == "mamori"
+    assert args.queries[0].vql == "SELECT * FROM pslist()"
+    assert args.env.len() == 1
+    assert args.env[0].key == "host"
+    assert args.env[0].value == "ws-01"
+}
+
+test "velociraptor: aggregate_vql parte filas, columnas y logs" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse {
+        response: "[{\"Pid\": 4, \"Name\": \"lsass.exe\"}, {\"Pid\": 512}]",
+        columns: ["Pid", "Name"],
+        log: "",
+    })
+    responses.push(VqlQueryResponse { response: "", columns: [], log: "Query complete" })
+    let result = aggregate_vql(responses)?
+    assert result.rows.len() == 2
+    assert result.columns.len() == 2
+    assert result.columns[0] == "Pid"
+    assert result.logs.len() == 1
+    assert result.logs[0] == "Query complete"
+    let first = std.json.Value.encode(result.rows[0])
+    assert first.contains("lsass")
+}
+
+test "velociraptor: un payload que no es lista es una fila entera" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse { response: "{\"total\": 3}", columns: [], log: "" })
+    let result = aggregate_vql(responses)?
+    assert result.rows.len() == 1
+    assert std.json.Value.encode(result.rows[0]).contains("total")
+}
+
+test "velociraptor: la última columna no vacía gana" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse { response: "", columns: ["A"], log: "" })
+    responses.push(VqlQueryResponse { response: "", columns: ["B", "C"], log: "" })
+    let result = aggregate_vql(responses)?
+    assert result.columns.len() == 2
+    assert result.columns[1] == "C"
+}
+
+test "velociraptor: payload ilegible es BadResponse" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse { response: "no-es-json", columns: [], log: "" })
+    let outcome = try {
+        aggregate_vql(responses)?
+        "ok"
+    } catch {
+        VelociraptorError.BadResponse { .. } => "bad",
+        _ => ?,
+    }
+    assert outcome == "bad"
+}
+
+test "velociraptor: run_vql agrega el stream del canal" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse {
+        response: "[{\"Pid\": 4, \"Name\": \"lsass.exe\"}]",
+        columns: ["Pid", "Name"],
+        log: "",
+    })
+    responses.push(VqlQueryResponse { response: "", columns: [], log: "Query complete" })
+    provide { VelociraptorAPI.Fixed(responses) } {
+        let env = Vec.new<(str, str)>()
+        env.push(("host", "ws-01"))
+        let result = run_vql(cfg_default(), "SELECT * FROM pslist()", env)?
+        assert result.rows.len() == 1
+        assert result.columns.len() == 2
+        assert result.logs.len() == 1
+        assert std.json.Value.encode(result.rows[0]).contains("lsass")
+    }
+}
+
+test "velociraptor: run_vql deniega VQL con efectos antes del canal" {
+    provide { VelociraptorAPI.Fixed(Vec.new<VqlQueryResponse>()) } {
+        let outcome = try {
+            run_vql(cfg_default(), "SELECT * FROM hunt(artifacts='x')", Vec.new<(str, str)>())?
+            "ok"
+        } catch {
+            VelociraptorError.NotReadonly { .. } => "denegado",
+            _ => ?,
+        }
+        assert outcome == "denegado"
+    }
+}
+
+test "velociraptor: read equivale a run_vql con entorno" {
+    let responses = Vec.new<VqlQueryResponse>()
+    responses.push(VqlQueryResponse { response: "[]", columns: ["Pid"], log: "" })
+    provide { VelociraptorAPI.Fixed(responses) } {
+        let env = Vec.new<(str, str)>()
+        env.push(("limit", "5"))
+        let result = read(cfg_default(), "SELECT * FROM pslist()", env)?
+        assert result.rows.len() == 0
+        assert result.columns.len() == 1
+    }
+}

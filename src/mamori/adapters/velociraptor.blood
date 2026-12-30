@@ -1,0 +1,389 @@
+/// Adaptador de Velociraptor — hunting de hosts con VQL de solo lectura
+/// (puerto de src/mamori/adapters/velociraptor/client.py).
+///
+/// Nivel 0: solo lectura. La API pública de Velociraptor es gRPC con mutual
+/// TLS (protobuf sobre HTTP/2); el registro de Blood no trae paquete grpc y
+/// el paquete http es HTTP/1.1, así que el transporte NO se porta: el
+/// original ya lo dejaba fuera del repo (pyvelociraptor + grpcio eran un
+/// extra) y el puerto lo deja como responsabilidad del operador detrás del
+/// servicio VelociraptorAPI — una capa Live (fuera de este repo) implementa
+/// el canal gRPC con el api_client config (CA, clave y certificado del
+/// cliente). Sin capa provista no hay camino: denegar por defecto, como el
+/// ImportError del original.
+///
+/// Lo que sí se porta es el núcleo de seguridad y la lógica:
+/// - `assert_readonly_vql`: la guarda de solo lectura (SELECT/LET + lista de
+///   funciones con efectos), sin regex (Blood no trae): escaneo manual con
+///   las mismas semánticas de \b y \s.
+/// - `build_query_args`: construcción fiel de VQLCollectorArgs (consulta
+///   nombrada "mamori", entorno como pares key/value — los datos nunca se
+///   interpolan dentro de la consulta: inyección VQL).
+/// - `aggregate_vql`: el bucle de run_vql (filas/columnas/logs del stream).
+///
+/// Seguridad: la lista de bloqueo es defensa en profundidad — VQL puede
+/// programar acciones dentro de un SELECT (hunt(), collect_client(),
+/// upload(), execve(), http_client()...). La defensa real es el rol del
+/// certificado y el motor de políticas de Mamori (mismas palabras que el
+/// docstring del original).
+namespace mamori.adapters.velociraptor
+
+/// Errores del adaptador Velociraptor (fiel a PermissionError del original,
+/// tipados).
+@derive(std.Eq, std.Show)
+pub enum VelociraptorError {
+    /// La consulta VQL no es de solo lectura (PermissionError del original).
+    NotReadonly { detail: str }
+    /// El payload de una respuesta no es JSON legible (denegar por defecto;
+    /// el original moría con json.JSONDecodeError).
+    BadResponse { detail: str }
+    /// Fallo del canal gRPC (capa de transporte).
+    Transport { detail: str }
+}
+
+/// Configuración del adaptador (fiel a VelociraptorAdapter.__init__, salvo
+/// api_config: el fichero del cliente gRPC es asunto de la capa de
+/// transporte, no del adaptador).
+pub struct VelociraptorConfig {
+    /// Org ID de Velociraptor (vacío: la org por defecto).
+    pub org_id: str = ""
+    /// Timeout de la consulta en segundos (original: 60).
+    pub timeout: u64 = 60
+    /// Filas máximas por consulta (original: 100).
+    pub max_row: u64 = 100
+}
+
+/// Variable de entorno VQL (wire: los pares del campo env del original).
+@derive(std.Json)
+pub struct VqlEnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Una consulta del colector (wire: VQLRequest del API gRPC).
+@derive(std.Json)
+pub struct VqlRequest {
+    pub name: str
+    pub vql: str
+}
+
+/// Argumentos del colector (wire: VQLCollectorArgs del API gRPC).
+@derive(std.Json)
+pub struct VqlCollectorArgs {
+    pub org_id: str
+    pub max_wait: u64 = 1
+    pub max_row: u64 = 100
+    pub timeout: u64 = 60
+    pub queries: Vec<VqlRequest> = []
+    pub env: Vec<VqlEnvVar> = []
+}
+
+/// Una respuesta del stream Query (wire: la respuesta gRPC del servidor).
+@derive(std.Json)
+pub struct VqlQueryResponse {
+    /// Payload JSON: un lote de filas (lista de objetos con las columnas
+    /// como claves; el servidor preserva el orden).
+    pub response: str = ""
+    /// Columnas del resultado (la última no vacía gana, como el original).
+    pub columns: Vec<str> = []
+    /// Log del servidor.
+    pub log: str = ""
+}
+
+/// Resultado agregado de run_vql (fiel a {"rows", "columns", "logs"}).
+///
+/// Desviación documentada: el original guardaba las filas como valores JSON
+/// parseados por Python; el puerto las guarda como std.json.Value (el DOM
+/// equivalente — mismo dato, sin re-serializar hasta que el consumidor lo
+/// necesite).
+pub struct VqlResult {
+    pub rows: Vec<std.json.Value> = []
+    pub columns: Vec<str> = []
+    pub logs: Vec<str> = []
+}
+
+/// Frontera del transporte gRPC: el método Query streaming del API de
+/// Velociraptor. Quien porta el canal (capa Live con mutual TLS, fuera del
+/// repo — como pyvelociraptor+grpcio en el original) provee esta capa; los
+/// tests proveen VelociraptorAPI.Fixed.
+pub shareable service VelociraptorAPI {
+    /// Ejecuta un VQLCollectorArgs y devuelve el stream completo de
+    /// respuestas (el original iteraba stub.Query(request)).
+    fn query(args: VqlCollectorArgs) -> Vec<VqlQueryResponse> fails { VelociraptorError }
+}
+
+/// Capa de pruebas determinista: responde con un stream fijo (puerto del
+/// _FakeStub de los tests Python). Blood no permite capas en ficheros de
+/// test, así que vive aquí y los tests la proveen con su stream.
+pub layer VelociraptorAPI.Fixed(move responses: Vec<VqlQueryResponse>): VelociraptorAPI {
+    fn query(args: VqlCollectorArgs) -> Vec<VqlQueryResponse> fails { VelociraptorError } {
+        responses.clone()
+    }
+}
+
+// --------
+// Guarda de solo lectura (assert_readonly_vql del original, sin regex).
+// --------
+
+/// Plegado ASCII a minúsculas (Blood no trae .lower(); las palabras clave y
+/// los nombres de función VQL son ASCII).
+priv fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Carácter de palabra para la semántica de \b: [A-Za-z0-9_] más los bytes
+/// >= 0x80. Los últimos cubren fielmente letras/dígitos unicode (\b de
+/// Python los cuenta como palabra) y son estrictos con la puntuación
+/// unicode: la dirección es denegar por defecto (ante la duda, no pasar).
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+/// ¿s empieza por prefix (plegado ASCII, sin distinción de mayúsculas)?
+priv fn starts_with_folded(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= prefix.len() {
+            return true
+        }
+        if fold_byte(s.byte(i)) != fold_byte(prefix.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+/// ¿La consulta empieza por SELECT/LET con \b (case-insensitive, como
+/// ^(?:SELECT|LET)\b del original)?
+priv fn starts_query(query: str) -> bool {
+    let is_select: bool = starts_with_folded(query, "select")
+    let is_let: bool = starts_with_folded(query, "let")
+    if !is_select && !is_let {
+        return false
+    }
+    let word_len: u64 = if is_select { 6 } else { 3 }
+    if query.len() == word_len {
+        // Fin de cadena: \b casa.
+        return true
+    }
+    !is_word_byte(query.byte(word_len))
+}
+
+/// ¿Hay \b antes de pos?
+priv fn boundary_before(vql: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !is_word_byte(vql.byte(pos - 1))
+}
+
+/// ¿Después de from hay \s*\( (espacios ASCII y paréntesis)?
+priv fn paren_after(vql: str, from: u64) -> bool {
+    loop (k: u64 = 0) {
+        if from + k >= vql.len() {
+            return false
+        }
+        let b = vql.byte(from + k)
+        if b == 32 || (b >= 9 && b <= 13) {
+            continue(k + 1)
+        }
+        return b == 40
+    }
+}
+
+/// ¿hay needle en hay exactamente en pos (plegado ASCII)?
+priv fn folded_at(hay: str, needle: str, pos: u64) -> bool {
+    if pos + needle.len() > hay.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= needle.len() {
+            return true
+        }
+        if fold_byte(hay.byte(pos + i)) != fold_byte(needle.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+/// Funciones VQL con efectos (la lista del regex _EFFECTFUL_VQL_RE del
+/// original): programan colecciones, suben ficheros, ejecutan programas o
+/// llan la red desde el servidor.
+priv fn effectful_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("hunt")
+    names.push("collect_client")
+    names.push("collect_artifact")
+    names.push("upload")
+    names.push("execve")
+    names.push("execve_program")
+    names.push("http_client")
+    names.push("shell_exec")
+    names.push("system")
+    names
+}
+
+/// ¿vql contiene una llamada con efectos (\bname\s*\(), case-insensitive?
+/// Puerto de _EFFECTFUL_VQL_RE.search: se escanean todas las posiciones de
+/// todas las variantes (el regex casa lo mismo; con las alternativas del
+/// original, execve_program se prueba también como execve y falla por el
+/// '_' — aquí cada nombre se prueba por separado, mismo resultado).
+priv fn has_effectful_call(vql: str) -> bool {
+    for name in effectful_names() {
+        loop (start: u64 = 0) {
+            if start + name.len() > vql.len() {
+                break
+            }
+            if folded_at(vql, name, start) && boundary_before(vql, start) && paren_after(vql, start + name.len()) {
+                return true
+            }
+            continue(start + 1)
+        }
+    }
+    false
+}
+
+/// Quita el espacio inicial y los comentarios # iniciales (fiel al lstrip +
+/// bucle de comentarios del original). Denegar por defecto aguas abajo: un
+/// query que sólo tiene comentarios no empieza por SELECT/LET.
+priv fn strip_leading_comments(vql: str) -> str {
+    let query: str = std.text.trim_start(vql)
+    loop (i: u64 = 0) {
+        if !query.starts_with("#") {
+            return query
+        }
+        let nl = match try query.find_from("\n", 0) {
+            .Ok(n) => n,
+            .Err(_) => return "",
+        }
+        let rest: str = query[nl + 1..]
+        query = std.text.trim_start(rest)
+        continue(i + 1)
+    }
+}
+
+/// Deniega por defecto toda VQL que no sea de solo lectura (puerto de
+/// assert_readonly_vql; PermissionError → VelociraptorError.NotReadonly).
+///
+/// El search de funciones con efectos corre sobre el vql ORIGINAL (fiel al
+/// Python: los comentarios no ocultan una llamada con efectos).
+pub fn assert_readonly_vql(vql: str) -> () fails { VelociraptorError } {
+    let query = strip_leading_comments(vql)
+    if !starts_query(query) {
+        fail VelociraptorError.NotReadonly {
+            detail: "Velociraptor (nivel 0): solo se permiten consultas SELECT/LET de solo lectura.",
+        }
+    }
+    if has_effectful_call(vql) {
+        fail VelociraptorError.NotReadonly {
+            detail: "Velociraptor (nivel 0): la consulta contiene una función con efectos (hunt/collect/upload/exec/red). Solo se permite leer telemetría.",
+        }
+    }
+}
+
+// --------
+// Construcción y agregación (run_vql / read del original).
+// --------
+
+/// Construye los argumentos del colector (fiel a la construcción de
+/// VQLCollectorArgs del original): una consulta VQLRequest nombrada "mamori"
+/// y el entorno como pares key/value (los datos nunca se interpolan dentro
+/// de la consulta: inyección VQL).
+pub fn build_query_args(cfg: VelociraptorConfig, vql: str, env: Vec<(str, str)>) -> VqlCollectorArgs {
+    let queries: Vec<VqlRequest> = Vec.new<VqlRequest>()
+    queries.push(VqlRequest { name: "mamori", vql: vql.clone() })
+    let env_vars: Vec<VqlEnvVar> = Vec.new<VqlEnvVar>()
+    for kv in env {
+        env_vars.push(VqlEnvVar { key: kv.0.clone(), value: kv.1.clone() })
+    }
+    VqlCollectorArgs {
+        org_id: cfg.org_id.clone(),
+        max_wait: 1,
+        max_row: cfg.max_row,
+        timeout: cfg.timeout,
+        queries: queries,
+        env: env_vars,
+    }
+}
+
+/// Parte un payload JSON en filas: si es lista, un elemento por fila; si no,
+/// el payload entero como una fila (fiel al isinstance(package, list) del
+/// original). Parseo estricto: datos tras el primer valor también son
+/// BadResponse (el json.loads del original los rechazaría). Denegar por
+/// defecto: JSON ilegible es BadResponse, nunca filas vacías que el agente
+/// podría interpretar.
+priv fn split_rows(payload: str) -> Vec<std.json.Value> fails { VelociraptorError } {
+    let v = try { std.json.Value.parse(payload)? }
+        catch {
+            std.json.Bad { .. } => fail VelociraptorError.BadResponse {
+                detail: "el payload de la respuesta no es JSON legible",
+            },
+        }
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if std.json.Value.is_array(v) {
+        let n = std.json.Value.len(v)
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            let elem = try { std.json.Value.at(v, i)? }
+                catch {
+                    std.NotFound { .. } => fail VelociraptorError.BadResponse {
+                        detail: "el payload cambió de forma durante la iteración",
+                    },
+                }
+            rows.push(elem)
+            continue(i + 1)
+        }
+    } else {
+        rows.push(v)
+    }
+    rows
+}
+
+/// Agrega el stream de respuestas (fiel al bucle de run_vql del original):
+/// filas de cada payload, columnas (la última no vacía gana) y logs.
+pub fn aggregate_vql(responses: Vec<VqlQueryResponse>) -> VqlResult fails { VelociraptorError } {
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let columns: Vec<str> = Vec.new<str>()
+    let logs: Vec<str> = Vec.new<str>()
+    for r in responses {
+        if !r.response.is_empty() {
+            for row in split_rows(r.response)? {
+                rows.push(row.clone())
+            }
+        }
+        if !r.columns.is_empty() {
+            columns = r.columns.clone()
+        }
+        if !r.log.is_empty() {
+            logs.push(r.log.clone())
+        }
+    }
+    VqlResult { rows: rows, columns: columns, logs: logs }
+}
+
+/// Ejecuta una consulta VQL de solo lectura y agrega el stream (puerto de
+/// run_vql). La guarda corre antes de tocar el canal: una consulta con
+/// efectos nunca llega al transporte.
+pub fn run_vql(cfg: VelociraptorConfig, vql: str, env: Vec<(str, str)>) -> VqlResult
+    needs { VelociraptorAPI }
+    fails { VelociraptorError }
+{
+    assert_readonly_vql(vql)?
+    let args = build_query_args(cfg, vql, env)
+    let responses = VelociraptorAPI.query(args)?
+    aggregate_vql(responses)?
+}
+
+/// Ejecuta `query` (VQL). `env` se envía como Entorno VQL: los datos nunca
+/// se interpolan dentro de la consulta (inyección VQL). Fiel a read del
+/// original: read(query, params) = run_vql(query, env=params).
+pub fn read(cfg: VelociraptorConfig, query: str, env: Vec<(str, str)>) -> VqlResult
+    needs { VelociraptorAPI }
+    fails { VelociraptorError }
+{
+    run_vql(cfg, query, env)?
+}

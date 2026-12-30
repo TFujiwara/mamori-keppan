@@ -214,6 +214,12 @@ priv fn walk_manifest(text: str) -> PluginManifest fails { PluginError } {
             .None => break,
         }
     }
+    // Estricto como json.loads de Python: contenido tras el objeto es ilegible.
+    if !std.json.Cursor.at_end(cur) {
+        fail PluginError.Manifest {
+            detail: "manifiesto con contenido tras el objeto"
+        }
+    }
     if !unknown.is_empty() {
         unknown.sort()
         let detail: str = "campos desconocidos en el manifiesto: "

@@ -1,0 +1,785 @@
+/// CLI de Mamori (puerto de src/mamori/cli.py).
+///
+/// Superficie: tres subcomandos — `triage` (v0.1), `respond` (v0.4) y
+/// `sign-plugin` (v1.0). Cada `cmd_*` es una función con su struct de
+/// argumentos que devuelve código de salida + líneas de salida (el original
+/// imprimía con `print` y devolvía `int` vía `sys.exit`); el wrapper binario
+/// (opcional, fase posterior) imprime las líneas y sale con el código.
+///
+/// Costuras de testabilidad (equivalentes a los `patch.object` del original):
+/// - La alerta Wazuh llega por el servicio `AlertSource` (capa `Scripted` en
+///   tests; capa `Wazuh` en producción, vía http).
+/// - El modelo llega por el servicio `mamori.llm.LLM` (capa `Fixed` en
+///   tests; `Ollama`/futuro `OpenAI` en producción). La construcción del
+///   modelo vive en la raíz de composición: el CLI sólo valida el nombre.
+/// - La aprobación humana llega por el servicio `HumanPrompt`: capa `Tty`
+///   (producción: terminal real vía std.sys.Tty/Stdio) o `Scripted` (tests:
+///   identidad y respuesta inyectadas). La guardia TTY es fiel al original:
+///   sin terminal interactivo no se aprueba y la propuesta queda pendiente.
+///
+/// Adaptaciones documentadas del puerto:
+/// - SQLite (un .db) → JSONL append-only: `--database` fija el path de nodos;
+///   aristas y auditoría derivan de él (`<db>.edges.jsonl`, y en triage
+///   `<db>.audit.jsonl`, pues el orquestador de Blood siempre registra el
+///   cierre en un log firmado — el triage de Python no tenía log).
+/// - `input()` → servicio HumanPrompt: la identidad y el [y/N] se leen de la
+///   capa proveída; sin terminal, `cmd_respond` deniega (código 1) y la
+///   propuesta queda pendiente, como en el original.
+/// - La política de la puerta se reconstruye (nivel + alcance) en vez de
+///   compartirse con el orquestador: PolicyEngine no es Clone (tiene un
+///   campo Map) y Blood es semántica de valores. El estado reconstruido es
+///   idéntico al del momento de la construcción (Python compartía el objeto).
+namespace mamori.cli
+
+// ---------------------------------------------------------------------------
+// Errores y tipos del CLI
+// ---------------------------------------------------------------------------
+
+/// Fallos del prompt humano (lectura ilegible o cerrada).
+pub enum CliError {
+    /// Lectura del prompt falló (stdin ilegible o cerrado).
+    ReadFailed { detail: str }
+}
+
+/// Fallos de la fuente de alertas (red o API Wazuh).
+pub enum AlertError {
+    /// No se pudo contactar al manager Wazuh (red o API).
+    Unreachable { detail: str }
+}
+
+/// Argumentos de `triage` (superficie argparse del original).
+pub struct TriageArgs {
+    pub adapter: str
+    pub alert_id: str
+    pub wazuh_host: str
+    pub wazuh_user: str
+    pub wazuh_password: str
+    pub database: str
+    pub output: Option<str>
+    pub scope: Vec<str>
+    pub model: str
+    pub ollama_model: str
+    pub openai_model: str
+}
+
+/// Argumentos de `respond` (superficie argparse del original).
+pub struct RespondArgs {
+    pub adapter: str
+    pub alert_id: str
+    pub wazuh_host: str
+    pub wazuh_user: str
+    pub wazuh_password: str
+    pub database: str
+    pub audit_database: str
+    pub output: Option<str>
+    pub scope: Vec<str>
+    /// `--enable-response`: activa explícitamente el nivel 2 (desactivado por
+    /// defecto, como en el original).
+    pub enable_response: bool
+    pub model: str
+    pub ollama_model: str
+    pub openai_model: str
+}
+
+/// Argumentos de `sign-plugin`.
+pub struct SignPluginArgs {
+    pub plugin_dir: str
+}
+
+/// Resultado de un subcomando: código de salida + líneas de salida.
+pub struct CmdResult {
+    pub code: i64
+    pub lines: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Servicios: fuente de alertas y prompt humano
+// ---------------------------------------------------------------------------
+
+/// Fuente de la alerta Wazuh del caso (costura de `_fetch_wazuh_alert`).
+pub shareable service AlertSource {
+    fn fetch(alert_id: str) -> Vec<mamori.agents.TelemetryDatum> fails { AlertError }
+}
+
+/// Capa de tests: datos fijos (el original parcheaba `_fetch_wazuh_alert`).
+pub struct AlertScript {
+    pub data: Vec<mamori.agents.TelemetryDatum>
+}
+
+pub layer AlertSource.Scripted(move cfg: AlertScript): AlertSource {
+    fn fetch(alert_id: str) -> Vec<mamori.agents.TelemetryDatum> fails { AlertError } {
+        cfg.data.clone()
+    }
+}
+
+/// Capa de producción: Wazuh real (authenticate + get_alert vía http).
+/// Convierte los fallos de red/API en AlertError.Unreachable (el original
+/// capturaba URLError/OSError en el llamante).
+pub layer AlertSource.Wazuh(move cfg: mamori.adapters.wazuh.WazuhConfig): AlertSource
+    needs { http.Client }
+{
+    fn fetch(alert_id: str) -> Vec<mamori.agents.TelemetryDatum> fails { AlertError } {
+        let token = try {
+            mamori.adapters.wazuh.authenticate(cfg)?
+        } catch {
+            mamori.adapters.wazuh.WazuhError.Http { .. }
+            | mamori.adapters.wazuh.WazuhError.BadResponse { .. }
+            | mamori.adapters.wazuh.WazuhError.WriteDenied { .. } =>
+                fail AlertError.Unreachable { detail: "autenticación Wazuh fallida" },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+                fail AlertError.Unreachable { detail: "error de red contra Wazuh" },
+        }
+        let alert = try {
+            mamori.adapters.wazuh.get_alert(cfg, token, alert_id)?
+        } catch {
+            mamori.adapters.wazuh.WazuhError.Http { .. }
+            | mamori.adapters.wazuh.WazuhError.BadResponse { .. }
+            | mamori.adapters.wazuh.WazuhError.WriteDenied { .. } =>
+                fail AlertError.Unreachable { detail: "lectura de la alerta fallida" },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+                fail AlertError.Unreachable { detail: "error de red contra Wazuh" },
+        }
+        let datum = mamori.agents.TelemetryDatum { key: "alert", value: alert }
+        let data: Vec<mamori.agents.TelemetryDatum> = Vec.new<mamori.agents.TelemetryDatum>()
+        data.push(datum)
+        data
+    }
+}
+
+/// Prompt humano interactivo (costura de `sys.stdin.isatty` + `input`).
+pub service HumanPrompt {
+    /// ¿stdin es un terminal interactivo?
+    fn is_tty() -> bool
+    /// Lee la identidad del aprobador (línea de stdin).
+    fn approver() -> str fails { CliError }
+    /// Pregunta [y/N]; true sólo con "y" (fiel al `.strip().lower() == "y"`).
+    fn confirm(question: str) -> bool fails { CliError }
+}
+
+/// Guion de tests: identidad y respuesta inyectadas (el flujo real hace una
+/// única pregunta [y/N], así que una respuesta fija basta).
+pub struct PromptScript {
+    pub is_tty: bool
+    pub approver: str
+    /// La respuesta única [y/N] del guion.
+    pub answer: bool
+}
+
+pub layer HumanPrompt.Scripted(move cfg: PromptScript): HumanPrompt {
+    fn is_tty() -> bool {
+        cfg.is_tty
+    }
+    fn approver() -> str fails { CliError } {
+        cfg.approver.clone()
+    }
+    fn confirm(question: str) -> bool fails { CliError } {
+        cfg.answer
+    }
+}
+
+/// Capa de producción: terminal real. `is_tty` consulta el descriptor 0;
+/// `approver`/`confirm` usan prompt_no_echo (sin terminal, ENOTTY — la
+/// guardia de cmd_respond ya verificó is_tty antes de llegar aquí).
+/// Desviación documentada: prompt_no_echo oculta la entrada de la identidad
+/// (el input() de Python la mostraba); la guardia es idéntica.
+pub layer HumanPrompt.Tty: HumanPrompt
+    needs { std.sys.Stdio, std.sys.Tty }
+{
+    fn is_tty() -> bool {
+        std.sys.Stdio.is_tty(0)
+    }
+    fn approver() -> str fails { CliError } {
+        let line = try {
+            std.sys.Tty.prompt_no_echo("👤 Aprobador (identidad humana): ", 256)?
+        } catch {
+            std.sys.IoError { .. } =>
+                fail CliError.ReadFailed { detail: "no se pudo leer la identidad" },
+        }
+        trim_ws(try {
+            line.into_str()?
+        } catch {
+            std.Malformed { .. } =>
+                fail CliError.ReadFailed { detail: "identidad con UTF-8 ilegible" },
+        })
+    }
+    fn confirm(question: str) -> bool fails { CliError } {
+        let line = try {
+            std.sys.Tty.prompt_no_echo(question, 16)?
+        } catch {
+            std.sys.IoError { .. } =>
+                fail CliError.ReadFailed { detail: "no se pudo leer la respuesta" },
+        }
+        let answer = trim_ws(try {
+            line.into_str()?
+        } catch {
+            std.Malformed { .. } =>
+                fail CliError.ReadFailed { detail: "respuesta con UTF-8 ilegible" },
+        })
+        // Fiel al .lower() de Python (ASCII: y/Y).
+        answer == "y" || answer == "Y"
+    }
+}
+
+/// Espacios ASCII de los bordes (equivalente a str.strip() del original).
+priv fn trim_ws(s: str) -> str {
+    std.text.trim_matches(s, " \t\n\r")
+}
+
+// ---------------------------------------------------------------------------
+// sign-plugin (v1.0)
+// ---------------------------------------------------------------------------
+
+/// Firma el manifiesto de un plugin con la clave del operador
+/// (`MAMORI_PLUGIN_KEY`). Fiel al original: sin clave, se rehúsa (denegar por
+/// defecto); si el manifiesto no trae hash, se sella con el código actual.
+pub fn cmd_sign_plugin(args: SignPluginArgs) -> CmdResult
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, mamori.plugins.PluginError }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let plugin_dir = args.plugin_dir
+    let manifest_path: str = plugin_dir.clone()
+    manifest_path.push("/")
+    manifest_path.push(mamori.plugins.MANIFEST_FILENAME)
+    if !std.sys.Fs.exists(manifest_path)? {
+        let msg: str = "❌ Falta el manifiesto "
+        msg.push(manifest_path)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+
+    // El autor construye el manifiesto: si no trae hash, se calcula del módulo.
+    let manifest_text = std.sys.Fs.read_text(manifest_path)?
+    let parsed: Option<mamori.plugins.PluginManifest> = try {
+        Option.Some(mamori.plugins.PluginManifest.from_json(manifest_text)?)
+    } catch {
+        mamori.plugins.PluginError.Manifest { detail: d } => {
+            let msg: str = "❌ Manifiesto ilegible: "
+            msg.push(d)
+            lines.push(msg)
+            Option.None
+        },
+    }
+    let manifest = match parsed {
+        .Some(m) => m,
+        .None => return CmdResult { code: 1, lines: lines },
+    }
+
+    let module_path: str = plugin_dir.clone()
+    module_path.push("/")
+    module_path.push(manifest.module)
+    if !std.sys.Fs.exists(module_path)? {
+        let msg: str = "❌ El módulo declarado no existe: "
+        msg.push(manifest.module)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    let digest = mamori.plugins.module_sha256(module_path)?
+    if digest != manifest.module_sha256 {
+        // Re-sella el hash con el código actual: es el momento de sellar.
+        let sealed = mamori.plugins.PluginManifest {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            module: manifest.module.clone(),
+            class_name: manifest.class_name.clone(),
+            module_sha256: digest.clone(),
+            description: manifest.description.clone(),
+        }
+        let sealed_out: str = mamori.plugins.PluginManifest.to_json(sealed)
+        let sealed_text: str = sealed_out
+        sealed_text.push("\n")
+        std.sys.write_text(manifest_path, sealed_text)?
+        let head_len: u64 = if digest.len() >= 16 { 16 } else { digest.len() }
+        let msg: str = "🔒 Hash del módulo sellado en el manifiesto: "
+        msg.push(digest[..head_len].clone())
+        msg.push("…")
+        lines.push(msg)
+    }
+
+    let key = std.sys.Env.var_non_empty("MAMORI_PLUGIN_KEY") ?? ""
+    if key.len() == 0 {
+        lines.push(
+            "❌ MAMORI_PLUGIN_KEY sin definir: sin clave del operador no se firma (denegar por defecto).",
+        )
+        return CmdResult { code: 1, lines: lines }
+    }
+    let sig_path = mamori.plugins.sign_plugin(plugin_dir, std.bytes.of_str(key))?
+    let msg: str = "🔏 Plugin firmado: "
+    msg.push(sig_path)
+    lines.push(msg)
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// triage (v0.1)
+// ---------------------------------------------------------------------------
+
+/// Triaje de alertas de Wazuh: abre el caso, lee la telemetría con el lector
+/// (nivel 0) y genera el informe. Nunca ejecuta acciones de respuesta.
+pub fn cmd_triage(args: TriageArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.llm.LLM,
+        AlertSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+        mamori.report.ReportError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // El orquestador de Blood registra el cierre en un log firmado (el
+    // triage de Python no tenía log): path derivado, sin firmar.
+    let policy = mamori.core.PolicyEngine.new()
+    let orchestrator = mamori.core.Orchestrator {
+        graph: graph.clone(),
+        audit: mamori.core.AuditLog { path: derived_audit(args.database) },
+        policy: policy,
+    }
+
+    // 1. Abrir caso.
+    let case_id: str = "case-"
+    case_id.push(args.alert_id)
+    let case = orchestrator.open_case(
+        case_id,
+        objective_for("Triaje de alerta Wazuh ", args.alert_id),
+        Option.Some(args.scope.clone()),
+    )?
+
+    let open_msg: str = "📋 Caso abierto: "
+    open_msg.push(case_id)
+    lines.push(open_msg)
+    let obj_msg: str = "   Objetivo: "
+    obj_msg.push(case.objective)
+    lines.push(obj_msg)
+
+    // 2. Obtener datos del adaptador Wazuh.
+    if args.adapter != "wazuh" {
+        lines.push("⚠️  Solo se soporta 'wazuh' como adaptador en v0.1")
+        return CmdResult { code: 1, lines: lines }
+    }
+
+    let alert_data = try {
+        AlertSource.fetch(args.alert_id)?
+    } catch {
+        AlertError.Unreachable { detail: d } => {
+            let msg: str = "❌ Error conectando a Wazuh: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    let fetched_msg: str = "🔍 Alerta obtenida: "
+    fetched_msg.push(args.alert_id)
+    lines.push(fetched_msg)
+
+    // 3. Modelo: el CLI valida el nombre; la construcción vive en la raíz de
+    //    composición (capa LLM.Ollama / futura LLM.OpenAI).
+    if args.model != "ollama" && args.model != "openai" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+        return CmdResult { code: 1, lines: lines }
+    }
+
+    // 4. Ejecutar plan (lector, nivel 0).
+    let planner = mamori.core.Planner { tasks: Vec.new<mamori.core.Task>() }
+    let tasks = planner.plan_from_objective(case.objective, args.scope)
+    let plan_msg: str = "📝 Plan: "
+    std.text.push_u64(mut plan_msg, tasks.len())
+    plan_msg.push(" tareas")
+    lines.push(plan_msg)
+
+    let reader = mamori.agents.ReaderAgent {
+        graph: graph.clone(),
+        case_id: Option.Some(case_id.clone()),
+    }
+    loop (guard: u64 = 0) {
+        if guard >= tasks.len() {
+            break
+        }
+        let task = planner.next_task()
+        match task {
+            .Some(t) => {
+                let run_msg: str = "  ▶ Ejecutando: "
+                run_msg.push(t.description)
+                lines.push(run_msg)
+                let result = reader.execute_task(t.id, t.description, alert_data)?
+                planner.complete_task(t.id, Option.Some(result))
+                if !orchestrator.check_limits(case) {
+                    lines.push("  ⚠️  Límite alcanzado, deteniendo ejecución")
+                    break
+                }
+                continue(guard + 1)
+            },
+            .None => break,
+        }
+    }
+
+    // 5. Generar informe.
+    let report = mamori.report.generate(case_id, graph)?
+    match args.output {
+        .Some(out_dir) => {
+            let path = mamori.report.save(case_id, report, out_dir)?
+            let saved_msg: str = "📄 Informe guardado: "
+            saved_msg.push(path)
+            lines.push(saved_msg)
+        },
+        .None => {
+            lines.push("")
+            lines.push("--- INFORME ---")
+            lines.push("")
+            lines.push(report)
+        },
+    }
+
+    // 6. Cerrar caso.
+    orchestrator.close_case(mut case)?
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// respond (v0.4)
+// ---------------------------------------------------------------------------
+
+/// Propuesta de respuesta con aprobación humana interactiva. La aprobación
+/// exige terminal interactiva (TTY) e identidad humana: nunca la concede el
+/// modelo ni un modo automático. El nivel 2 se activa de forma explícita con
+/// `--enable-response` (desactivado por defecto).
+pub fn cmd_respond(args: RespondArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        mamori.llm.LLM,
+        AlertSource,
+        HumanPrompt,
+        mamori.core.ActionAdapter,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+        mamori.core.PermissionError,
+        mamori.core.ApprovalError,
+        mamori.report.ReportError,
+        CliError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // Clave del log firmado: secreto del operador vía entorno; nunca en el
+    // contexto del modelo (modelo de amenazas: compromiso de credenciales).
+    let audit_key = std.sys.Env.var_non_empty("MAMORI_AUDIT_KEY") ?? ""
+    let signing_key: Option<Vec<u8>> = if audit_key.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(std.bytes.of_str(audit_key))
+    }
+    let audit = mamori.core.AuditLog {
+        path: args.audit_database.clone(),
+        signing_key: signing_key,
+    }
+    if audit_key.len() == 0 {
+        lines.push(
+            "⚠️  MAMORI_AUDIT_KEY sin definir: el log queda encadenado pero sin firmar.",
+        )
+    }
+
+    let policy = mamori.core.PolicyEngine.new()
+    if args.enable_response {
+        policy.level = mamori.core.PermissionLevel.ActApproved
+    }
+    let orchestrator = mamori.core.Orchestrator {
+        graph: graph.clone(),
+        audit: audit.clone(),
+        policy: policy,
+    }
+
+    let case_id: str = "case-"
+    case_id.push(args.alert_id)
+    let case = orchestrator.open_case(
+        case_id,
+        objective_for("Contención de alerta Wazuh ", args.alert_id),
+        Option.Some(args.scope.clone()),
+    )?
+    let open_msg: str = "📋 Caso abierto: "
+    open_msg.push(case_id)
+    lines.push(open_msg)
+
+    if args.adapter != "wazuh" {
+        lines.push("⚠️  Solo se soporta 'wazuh' como adaptador")
+        return CmdResult { code: 1, lines: lines }
+    }
+
+    let alert_data = try {
+        AlertSource.fetch(args.alert_id)?
+    } catch {
+        AlertError.Unreachable { detail: d } => {
+            let msg: str = "❌ Error conectando a Wazuh: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+
+    if args.model != "ollama" && args.model != "openai" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+        return CmdResult { code: 1, lines: lines }
+    }
+
+    let planner = mamori.core.Planner { tasks: Vec.new<mamori.core.Task>() }
+    let tasks = planner.plan_containment(case.objective, args.scope)
+    let plan_msg: str = "📝 Plan de contención: "
+    std.text.push_u64(mut plan_msg, tasks.len())
+    plan_msg.push(" tareas.")
+    lines.push(plan_msg)
+
+    // 1. Análisis (lector, nivel 0) → evidencia en el grafo.
+    let reader = mamori.agents.ReaderAgent {
+        graph: graph.clone(),
+        case_id: Option.Some(case_id.clone()),
+    }
+    let analysis =
+        reader.execute_task("task_analyze", "Analizar la evidencia del caso", alert_data)?
+    planner.complete_task("task_analyze", Option.Some(analysis.clone()))
+    let alerts = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ALERT))?
+    let evidence_ids: Vec<str> = Vec.new<str>()
+    for n in alerts {
+        evidence_ids.push(n.id.clone())
+    }
+
+    // 2. Propuesta (responder, nivel 1): queda pendiente de aprobación.
+    // La política de la puerta se reconstruye con el estado que tendrá el
+    // orquestador tras open_case (nivel + alcance): ver cabecera del
+    // fichero (PolicyEngine no es Clone).
+    let gate_policy = mamori.core.PolicyEngine.new()
+    if args.enable_response {
+        gate_policy.level = mamori.core.PermissionLevel.ActApproved
+    }
+    for item in args.scope {
+        gate_policy.add_scope(mamori.core.ScopeRule {
+            resource_type: "host",
+            resource_id: item.clone(),
+        })
+    }
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit.clone(),
+        policy: gate_policy,
+    }
+    let responder = mamori.agents.ResponderAgent {
+        gate: gate,
+        case_id: Option.Some(case_id.clone()),
+    }
+    let proposal =
+        responder.propose_response("task_propose_response", analysis, Option.Some(evidence_ids))?
+
+    match proposal {
+        .None => {
+            lines.push(
+                "💡 El agente de respuesta no propuso ninguna acción justificada (o la propuesto queda fuera del registro).",
+            )
+            planner.complete_task("task_propose_response", Option.Some("sin propuesta"))
+        },
+        .Some(node) => {
+            let decoded = try std.json.decode<mamori.core.ProposalData>(node.data)
+            let data = match decoded {
+                .Ok(d) => d,
+                .Err(_) => {
+                    // Denegar por defecto: datos ilegibles → propuesta opaca.
+                    mamori.core.ProposalData {
+                        case_id: "",
+                        action_type: "desconocida",
+                        target_type: "desconocido",
+                        target_id: "desconocido",
+                        level: 2,
+                        reversible: false,
+                        inverse_type: "desconocida",
+                        params: "{}",
+                        evidence_node_ids: Vec.new<str>(),
+                        status: "proposed",
+                        proposed_at: "",
+                    }
+                },
+            }
+            let status = responder.gate.get_status(node.id)?
+            planner.complete_task(
+                "task_propose_response",
+                Option.Some(action_pend_msg(data.action_type)),
+            )
+            let prop_msg: str = "💡 Propuesta: "
+            prop_msg.push(data.action_type)
+            prop_msg.push(" sobre ")
+            prop_msg.push(data.target_type)
+            prop_msg.push(" `")
+            prop_msg.push(data.target_id)
+            prop_msg.push("` (inversa: ")
+            prop_msg.push(data.inverse_type)
+            prop_msg.push(") — estado: ")
+            prop_msg.push(status)
+            lines.push(prop_msg)
+            lines.push(
+                "   Adaptador: dry-run (sin efectos reales); los adaptadores de EDR/firewall/identidad son integración de la organización.",
+            )
+
+            // 3. Aprobación humana interactiva: TTY obligatorio.
+            let tty = HumanPrompt.is_tty()
+            if !tty {
+                lines.push(
+                    "❌ Sin terminal interactiva no se aprueba: la aprobación de nivel 2 debe ser humana. La propuesta queda pendiente.",
+                )
+                orchestrator.close_case(mut case)?
+                return CmdResult { code: 1, lines: lines }
+            }
+
+            // Fiel al input() de Python: una lectura ilegible se propaga
+            // (el original tampoco la capturaba).
+            let approver = HumanPrompt.approver()?
+            if approver.len() == 0 {
+                lines.push("💡 Sin aprobador identificado: la propuesta queda pendiente.")
+            } else {
+                let question = confirm_question(data.action_type, data.target_id)
+                let answer = HumanPrompt.confirm(question)?
+                if answer {
+                    let appr = try {
+                        let d = responder.gate.approve(node.id, approver)?
+                        d.status
+                    } catch {
+                        mamori.core.PermissionError.ForbiddenApprover { .. }
+                        | mamori.core.PermissionError.Denied { .. } => "blocked",
+                        // Fiel al except PermissionError del original: el
+                        // resto de ApprovalError se propaga (crash → exit≠0).
+                        _ => ?,
+                    }
+                    if appr == "approved" {
+                        lines.push("✅ Aprobada y registrada en el log firmado.")
+                        if args.enable_response {
+                            let exec = try {
+                                let e = responder.gate.execute(node.id)?
+                                e.result
+                            } catch {
+                                mamori.core.PermissionError.ForbiddenApprover { .. }
+                                | mamori.core.PermissionError.Denied { .. }
+                                | mamori.core.ApprovalError.ProposalMissing { .. }
+                                | mamori.core.ApprovalError.BadConfig { .. }
+                                | mamori.core.ApprovalError.InvalidStatus { .. }
+                                | mamori.core.AdapterError.NoAdapter { .. }
+                                | mamori.core.AdapterError.Failed { .. } => "blocked",
+                                _ => ?,
+                            }
+                            if exec == "blocked" {
+                                lines.push("⛔ Política bloqueó la ejecución")
+                            } else {
+                                let exec_msg: str = "⚡ Ejecutada (dry-run): "
+                                exec_msg.push(exec)
+                                lines.push(exec_msg)
+                            }
+                        } else {
+                            lines.push(
+                                "ℹ️  Nivel 2 inactivo (usa --enable-response para ejecutar): la acción queda aprobada pero sin ejecutar.",
+                            )
+                        }
+                    } else {
+                        lines.push("⛔ la puerta rechazó la aprobación")
+                    }
+                } else {
+                    let denied = try {
+                        responder.gate.deny(node.id, approver, "Denegada en prompt interactivo")?
+                        "denied"
+                    } catch {
+                        mamori.core.PermissionError.ForbiddenApprover { .. }
+                        | mamori.core.PermissionError.Denied { .. } => "blocked",
+                        _ => ?,
+                    }
+                    if denied == "denied" {
+                        lines.push("🚫 Denegada; registrada en el log firmado.")
+                    } else {
+                        lines.push("⛔ la puerta rechazó la denegación")
+                    }
+                }
+            }
+        },
+    }
+
+    // 4. Informe con las acciones y su estado vivo desde el log firmado.
+    let report = mamori.report.generate(case_id, graph, Option.Some(audit.clone()))?
+    planner.complete_task("task_report", Option.Some("informe generado"))
+
+    match args.output {
+        .Some(out_dir) => {
+            let path = mamori.report.save(case_id, report, out_dir)?
+            let saved_msg: str = "📄 Informe guardado: "
+            saved_msg.push(path)
+            lines.push(saved_msg)
+        },
+        .None => {
+            lines.push("")
+            lines.push("--- INFORME ---")
+            lines.push("")
+            lines.push(report)
+        },
+    }
+
+    let chain = audit.verify_chain()?
+    let chain_msg: str = "🧾 Cadena de auditoría íntegra: "
+    chain_msg.push(if chain { "True" } else { "False" })
+    lines.push(chain_msg)
+    orchestrator.close_case(mut case)?
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers del CLI
+// ---------------------------------------------------------------------------
+
+/// Path de aristas derivado del de nodos (SQLite → JSONL: un .db → par .jsonl).
+priv fn derived_edges(database: str) -> str {
+    let p: str = database.clone()
+    p.push(".edges.jsonl")
+    p
+}
+
+/// Path del log de auditoría derivado del de nodos (triage: el orquestador
+/// de Blood siempre registra el cierre).
+priv fn derived_audit(database: str) -> str {
+    let p: str = database.clone()
+    p.push(".audit.jsonl")
+    p
+}
+
+/// Objetivo "prefijo + id" (fiel a las f-strings del original).
+priv fn objective_for(prefix: str, id: str) -> str {
+    let s: str = prefix.clone()
+    s.push(id)
+    s
+}
+
+/// Mensaje de tarea completada con la acción (fiel al f-string original).
+priv fn action_pend_msg(action_type: str) -> str {
+    let s: str = action_type.clone()
+    s.push(" (pendiente)")
+    s
+}
+
+/// Pregunta [y/N] del prompt interactivo (fiel al f-string original).
+priv fn confirm_question(action_type: str, target_id: str) -> str {
+    let s: str = "❓ ¿Apruebas "
+    s.push(action_type)
+    s.push(" sobre ")
+    s.push(target_id)
+    s.push("? [y/N] ")
+    s
+}

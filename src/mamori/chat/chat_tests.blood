@@ -1,0 +1,51 @@
+/// Tests del núcleo conversacional (chat con los agentes).
+/// LLM.Mock determinista: sin red, enrutado por palabra clave del último
+/// mensaje. Herético (MemFs no hace falta: el chat no toca disco).
+namespace mamori.chat
+
+test "chat: un turno responde y el historial crece" {
+    provide { mamori.llm.LLM.Mock } {
+        let s = new_session(ChatTarget.Watch)
+        let r1 = chat_turn(mut s, "analiza mimikatz en prod-web-server")?
+        // El mock enruta por palabra clave: mimikatz → análisis de lsass.
+        assert r1.contains("lsass")
+        assert s.history.len() == 2u64
+        // Segundo turno sin palabra clave: respuesta limpia del mock.
+        let r2 = chat_turn(mut s, "¿y qué más ves?")?
+        assert r2.contains("Análisis completado")
+        assert s.history.len() == 4u64
+        // El historial conserva el orden user/assistant.
+        assert s.history[0].role == "user"
+        assert s.history[1].role == "assistant"
+    }
+}
+
+test "chat: el prompt de sistema cambia por objetivo y mantiene las reglas HITL" {
+    let w = chat_system_prompt(ChatTarget.Watch)
+    let h = chat_system_prompt(ChatTarget.Harden)
+    let c = chat_system_prompt(ChatTarget.Contain)
+    let a = chat_system_prompt(ChatTarget.All)
+    assert w != h
+    assert w != c
+    assert h != c
+    // Todas llevan el human-in-the-loop y la prohibición de ejecutar nivel 2.
+    assert w.contains("human-in-the-loop")
+    assert h.contains("human-in-the-loop")
+    assert c.contains("human-in-the-loop")
+    assert a.contains("human-in-the-loop")
+    assert w.contains("nunca ejecutes acciones de nivel 2")
+    assert c.contains("nunca ejecutes acciones de nivel 2")
+    // El rol por objetivo aparece en el prompt.
+    assert w.contains("nivel 0")
+    assert h.contains("nivel 1")
+    assert c.contains("nivel 2")
+    assert a.contains("orquestador")
+}
+
+test "chat: el nombre del objetivo es estable" {
+    assert chat_target_name(ChatTarget.Watch) == "watch"
+    assert chat_target_name(ChatTarget.Hunt) == "hunt"
+    assert chat_target_name(ChatTarget.Harden) == "harden"
+    assert chat_target_name(ChatTarget.Contain) == "contain"
+    assert chat_target_name(ChatTarget.All) == "all"
+}

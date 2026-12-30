@@ -6,10 +6,12 @@
 // explícita del operador).
 //
 // Variables de entorno (todas opcionales, con defaults sensatos):
-//   MAMORI_DB         ruta del grafo JSONL (default: ./mamori.db)
-//   MAMORI_AUDIT_KEY  clave de firma en texto (default: sin firma)
-//   MAMORI_PORT       puerto local (default: 8765)
-//   MAMORI_UI         directorio de la interfaz (default: ./src/mamori/web/ui)
+//   MAMORI_DB            ruta del grafo JSONL (default: ./mamori.db)
+//   MAMORI_AUDIT_KEY     clave de firma en texto (default: sin firma)
+//   MAMORI_PORT          puerto local (default: 8765)
+//   MAMORI_UI            directorio de la interfaz (default: ./src/mamori/web/ui)
+//   MAMORI_OLLAMA_MODEL  modelo del chat (default: llama3)
+//   MAMORI_OLLAMA_URL    base del backend Ollama (default: http://127.0.0.1:11434)
 // =============================================================================
 
 namespace mamori.web
@@ -50,8 +52,23 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         port_u64.to_u16()
     }
 
+    // Backend LLM del chat (Ollama del homelab; el modelo y la base se
+    // pueden fijar por entorno). El stack del cliente outbound: Tareas
+    // (PoolTasks), DNS (DnsLookup sobre std.sys.Dns, que ya trae el Host)
+    // y el cliente Live (TLS roots también del Host).
+    let llm_model = std.sys.Env.var_non_empty("MAMORI_OLLAMA_MODEL") ?? "llama3"
+    let llm_url = std.sys.Env.var_non_empty("MAMORI_OLLAMA_URL") ?? "http://127.0.0.1:11434"
+    let llm_cfg = mamori.llm.OllamaConfig {
+        model: llm_model,
+        base_url: llm_url,
+    }
+
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
     provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Live,
+        mamori.llm.LLM.Ollama(llm_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

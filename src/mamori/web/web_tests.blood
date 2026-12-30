@@ -101,6 +101,7 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
         std.sys.MemFs,
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        mamori.llm.LLM.Mock,
         mamori.web.WebFiles("web.db", "ui", Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -304,6 +305,37 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
         assert r25.status == 404u16
         let r26 = srv.get("/favicon.svg")
         assert r26.status == 200u16
+
+        // --- chat: turno conversacional sobre el mock determinista
+        //     (palabra clave mimikatz → análisis de lsass). El cliente
+        //     manda el historial; el servidor responde y lo devuelve
+        //     actualizado (stateless en el servidor, multi-turno en la UI).
+        let r27 = srv.post_json(
+            "/api/chat",
+            mamori.web.ChatPeticion {
+                target: "watch",
+                message: "analiza mimikatz en prod-web-server",
+                history: Vec.new<mamori.llm.Message>(),
+            },
+        )
+        assert r27.status == 200u16
+        let c27: mamori.web.ChatRespuesta = r27.json()?
+        assert c27.reply.contains("lsass")
+        assert c27.history.len() == 2u64
+        assert c27.history[0].role == "user"
+        assert c27.history[1].role == "assistant"
+        // Objetivo desconocido: 400 con error tipado (denegar por defecto).
+        let r28 = srv.post_json(
+            "/api/chat",
+            mamori.web.ChatPeticion {
+                target: "nope",
+                message: "hola",
+                history: Vec.new<mamori.llm.Message>(),
+            },
+        )
+        assert r28.status == 400u16
+        let e28: mamori.web.ErrorView = r28.json()?
+        assert e28.error == "objetivo-desconocido"
     }
 }
 
@@ -312,6 +344,7 @@ test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado va
         std.sys.MemFs,
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        mamori.llm.LLM.Mock,
         mamori.web.WebFiles("vacio.db", "ui-falta", Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

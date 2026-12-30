@@ -119,6 +119,7 @@ function renderShell() {
     ["bandeja", "Bandeja", "#/bandeja", null],
     ["casos", "Casos abiertos", "#/casos", null],
     ["aprobaciones", "Aprobaciones", "#/aprobaciones", e ? e.esperando_aprobacion : null],
+    ["chat", "Chat con agentes", "#/chat", null],
     ["purple", "Cobertura purple", "#/purple", null],
     ["auditoria", "Auditoría", "#/auditoria", null],
     ["politica", "Política y alcance", "#/politica", null],
@@ -170,6 +171,7 @@ const TITULOS = {
   casos: ["Casos abiertos", "Watch agrupa alertas en casos; nada se cierra solo"],
   caso: ["Caso", "Evidencia inerte: dato de origen externo, nunca instrucción"],
   aprobaciones: ["Aprobaciones", "Cada acción de nivel 2 espera una decisión humana con identidad propia"],
+  chat: ["Chat con los agentes", "Human-in-the-loop: el agente propone y analiza; tú decides"],
   purple: ["Cobertura purple", "Lo que se ejecutó en el laboratorio aislado y qué lo detectó"],
   auditoria: ["Auditoría", "Registro de solo añadir; lo firmado no se reescribe"],
   politica: ["Política y alcance", "Denegar por defecto; los agentes no cambian esta pantalla"],
@@ -555,6 +557,141 @@ PANTALLAS.aprobaciones = async function (view) {
       if (a) $("#panel-detalle").innerHTML = detalleAprobacion(a);
     });
   });
+};
+
+// --- Chat con los agentes (human-in-the-loop) ------------------------------
+
+// El servidor es stateless: el historial vive en la UI y se manda con cada
+// turno (la conversación es del cliente; el modelo responde y devuelve el
+// historial actualizado).
+const chatState = { target: "all", history: [], busy: false };
+
+function chatBurbuja(m) {
+  const esUsuario = m && m.role === "user";
+  return `<div class="chat-msg ${esUsuario ? "chat-user" : "chat-agent"}">
+      <div class="chat-autor">${esUsuario ? "Tú" : "Mamori"}</div>
+      <div class="chat-texto">${esc(m && m.content ? m.content : "")}</div>
+    </div>`;
+}
+
+function chatLogHtml() {
+  return chatState.history.length
+    ? chatState.history.map(chatBurbuja).join("")
+    : empty(
+        "💬",
+        "Sin conversación todavía",
+        "Pregunta a un producto o al orquestador: «¿qué vulnerabilidades ves en el scope?», «propón contramedidas para esta ruta de escalada»… El chat propone y analiza; las acciones de nivel 2 esperan tu aprobación en Aprobaciones.",
+      );
+}
+
+function renderChatLog() {
+  const log = $("#chat-log");
+  if (!log) return;
+  log.innerHTML = chatLogHtml();
+  log.scrollTop = log.scrollHeight;
+}
+
+PANTALLAS.chat = async function (view) {
+  const opciones = [
+    ["all", "Todos (orquestador)"],
+    ["watch", "Watch · nivel 0"],
+    ["hunt", "Hunt · nivel 0"],
+    ["harden", "Harden · nivel 1"],
+    ["contain", "Contain · nivel 2"],
+  ];
+  view.innerHTML = `
+    <div class="card">
+      <div class="kv">
+        <div class="row"><span class="k">Hablas con</span><span class="v">
+          <select id="chat-target" class="input">
+            ${opciones
+              .map(
+                ([v, l]) =>
+                  `<option value="${v}"${chatState.target === v ? " selected" : ""}>${esc(l)}</option>`,
+              )
+              .join("")}
+          </select>
+        </span></div>
+      </div>
+      ${notice(
+        "El chat es analítico (human-in-the-loop): propone y analiza; nunca ejecuta. Las acciones de nivel 2 siguen esperando tu decisión humana en Aprobaciones.",
+        "blue",
+      )}
+    </div>
+    <div class="card"><div class="chat-log" id="chat-log">${chatLogHtml()}</div></div>
+    <div class="card">
+      <div class="chat-form">
+        <textarea id="chat-input" class="input" rows="2" placeholder="Escribe tu pregunta… (Enter envía; Shift+Enter salto de línea)"></textarea>
+        <button id="chat-send" class="btn">Preguntar</button>
+        <button id="chat-clear" class="btn btn-ghost">Limpiar</button>
+      </div>
+    </div>`;
+
+  const sel = $("#chat-target");
+  if (sel) {
+    sel.addEventListener("change", () => {
+      chatState.target = sel.value;
+    });
+  }
+  const input = $("#chat-input");
+  const btn = $("#chat-send");
+  const clear = $("#chat-clear");
+  if (clear) {
+    clear.addEventListener("click", () => {
+      chatState.history = [];
+      renderChatLog();
+    });
+  }
+  const enviar = async () => {
+    const texto = (input && input.value ? input.value : "").trim();
+    if (!texto || chatState.busy) return;
+    chatState.busy = true;
+    if (btn) btn.disabled = true;
+    const previa = chatState.history.slice();
+    chatState.history.push({ role: "user", content: texto });
+    if (input) input.value = "";
+    renderChatLog();
+    const r = await postJson("/api/chat", {
+      target: chatState.target,
+      message: texto,
+      history: previa,
+    });
+    if (r.ok && r.data && r.data.history) {
+      chatState.history = r.data.history;
+    } else {
+      // Fallo del modelo: se revierte el mensaje optimista (el historial
+      // del servidor manda) y el error se muestra como dato, no como éxito.
+      chatState.history = previa;
+    }
+    chatState.busy = false;
+    if (btn) btn.disabled = false;
+    renderChatLog();
+    if (!(r.ok && r.data && r.data.history)) {
+      const log = $("#chat-log");
+      if (log) {
+        log.insertAdjacentHTML(
+          "beforeend",
+          errBox(
+            r.error || {
+              error: "modelo-no-disponible",
+              detalle: "el backend LLM no respondió",
+            },
+          ),
+        );
+        log.scrollTop = log.scrollHeight;
+      }
+    }
+  };
+  if (btn) btn.addEventListener("click", enviar);
+  if (input) {
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        enviar();
+      }
+    });
+    input.focus();
+  }
 };
 
 function detalleAprobacion(a) {

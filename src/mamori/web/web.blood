@@ -327,6 +327,23 @@ pub struct InformeView {
 // Servicio HTTP (rutas; todas responden `http.Response` directamente)
 // ---------------------------------------------------------------------------
 
+/// Petición de chat: objetivo, mensaje del operador e historial previo
+/// (stateless: el cliente manda el historial, el servidor responde y lo
+/// devuelve actualizado).
+@derive(std.Json)
+pub struct ChatPeticion {
+    pub target: str
+    pub message: str
+    pub history: Vec<mamori.llm.Message>
+}
+
+/// Respuesta de chat: reply del modelo e historial actualizado.
+@derive(std.Json)
+pub struct ChatRespuesta {
+    pub reply: str
+    pub history: Vec<mamori.llm.Message>
+}
+
 @derive(http.Api)
 pub service MamoriWebApi {
     @http.get(path: "/api/estado", kind: .Reply, public: true)
@@ -372,6 +389,12 @@ pub service MamoriWebApi {
 
     @http.get(path: "/api/informe/{id}/markdown", kind: .Reply, public: true)
     fn informe_markdown(id: str) -> http.Response
+
+    // Chat conversacional con los agentes (human-in-the-loop): el chat es
+    // analítico; las acciones de nivel 2 siguen el flujo de aprobación.
+    @http.post(path: "/api/chat", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn chat(peticion: ChatPeticion) -> http.Response
 
     // Interfaz estática (assets con lista blanca: denegar por defecto).
     @http.get(path: "/", kind: .Reply, public: true)
@@ -788,7 +811,40 @@ pub layer WebFiles(
     db: str,
     ui_dir: str,
     audit_key: Option<Vec<u8>>,
-): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM } {
+
+    fn chat(peticion: ChatPeticion) -> http.Response {
+        let target = match peticion.target {
+            "watch" => mamori.chat.ChatTarget.Watch,
+            "hunt" => mamori.chat.ChatTarget.Hunt,
+            "harden" => mamori.chat.ChatTarget.Harden,
+            "contain" => mamori.chat.ChatTarget.Contain,
+            "all" => mamori.chat.ChatTarget.All,
+            _ => {
+                return json_error(
+                    400,
+                    "objetivo-desconocido",
+                    "target debe ser watch, hunt, harden, contain o all",
+                )
+            },
+        }
+        let session = mamori.chat.new_session(target)
+        session.history = peticion.history.clone()
+        let reply = try {
+            mamori.chat.chat_turn(mut session, peticion.message)?
+        } catch {
+            mamori.llm.LLMError.Network { .. } => {
+                return json_error(502, "modelo-no-disponible", "el backend LLM no respondió")
+            },
+            mamori.llm.LLMError.BadReply { .. } => {
+                return json_error(502, "respuesta-invalida", "la respuesta del modelo no es legible")
+            },
+        }
+        json_ok(ChatRespuesta {
+            reply: reply,
+            history: session.history,
+        })
+    }
 
     fn estado() -> http.Response {
         let body = try {

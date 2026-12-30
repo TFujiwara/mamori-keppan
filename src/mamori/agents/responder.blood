@@ -36,7 +36,14 @@ pub struct ResponderAgent {
 pub fn allowed_actions_prompt() -> str {
     let lines: Vec<str> = Vec.new<str>()
     for spec in mamori.core.all_action_specs() {
-        lines.push("- ${spec.action_type} (objetivo: ${spec.target_type}; inversa: ${spec.inverse_type}): ${spec.description}")
+        // El contrato de params (cuando el transporte exige uno) viaja con la
+        // spec: el modelo ve qué debe llevar params antes de proponer.
+        let hint: str = if spec.params_hint.len() > 0 {
+            " · ${spec.params_hint}"
+        } else {
+            ""
+        }
+        lines.push("- ${spec.action_type} (objetivo: ${spec.target_type}; inversa: ${spec.inverse_type}): ${spec.description}${hint}")
     }
     std.text.join(lines, "\n")
 }

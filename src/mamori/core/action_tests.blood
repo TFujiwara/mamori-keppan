@@ -103,3 +103,24 @@ test "action: get_gate_spec unifica las dos tablas sin mezclarlas" {
     assert get_gate_spec("delete_everything").is_none()
     assert get_gate_spec("").is_none()
 }
+
+test "action: las acciones sobre agente declaran el contrato de params" {
+    // block/disable se ejecutan vía active-response sobre un agente Wazuh:
+    // el registro lleva el contrato de params (el prompt del proponente lo
+    // guía; el adaptador lo coerciona al ejecutar — mismo dato).
+    let block = std.Option.get(get_action_spec("block_indicator"))?
+    assert block.params_hint.len() > 0
+    assert block.params_hint.contains("agent")
+    let unblock = std.Option.get(get_action_spec("unblock_indicator"))?
+    assert unblock.params_hint.len() > 0
+    let disable = std.Option.get(get_action_spec("disable_account"))?
+    assert disable.params_hint.len() > 0
+    let enable = std.Option.get(get_action_spec("enable_account"))?
+    assert enable.params_hint.len() > 0
+    // isolate/yara: el objetivo ya es el agente (o los topes del escaneo);
+    // sin params adicional que exigir.
+    let iso = std.Option.get(get_action_spec("isolate_host"))?
+    assert iso.params_hint.len() == 0
+    let yara = std.Option.get(get_action_spec("yara_scan"))?
+    assert yara.params_hint.len() == 0
+}

@@ -159,3 +159,14 @@ test "responder: yara_scan con topes queda pendiente de aprobación" {
         assert data.target_id == "host-01"
     }
 }
+
+test "responder: el registro del prompt lleva el contrato de params" {
+    let registry = allowed_actions_prompt()
+    // block/disable exigen agente en params: el proponente lo ve antes de
+    // proponer (la guía y la coerción son el mismo dato del registro).
+    assert registry.contains("block_indicator")
+    assert registry.contains("params: {\"agent\"")
+    assert registry.contains("disable_account")
+    // isolate_host sigue en el registro (sin contrato de params que inventar).
+    assert registry.contains("- isolate_host")
+}

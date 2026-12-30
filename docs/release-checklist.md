@@ -43,6 +43,13 @@ del autor antes del primer commit público.
 
 ## Pendiente (decisión del autor)
 
+- [ ] **Auditoría aguas arriba de `std.crypto`**: la cadena de auditoría firma
+      con `std.crypto` (pre-alpha y sin auditar según la guía del toolchain,
+      `share/guide/packages.md`). La verificación diferencial contra vectores de
+      referencia pasa (9/9, `src/mamori/core/crypto_kat_tests.blood`,
+      2026-12-30) pero no audita la implementación. Hasta confirmación aguas
+      arriba la versión Blood es **experimental**
+      (`docs/crypto-review.md`) y se mantiene la Python como referencia.
 - [ ] **Identidad de GitHub y dominio:** en GitHub ya existen varios
       proyectos "mamori" (bajo otros dueños: rbah31, OTA-EITA, xavidop,
       mamori-io, hayderali1, datenwissenschaften) — entre ellos un benchmark

@@ -1,0 +1,33 @@
+// =============================================================================
+// Vectores de referencia (KAT) para std.crypto.
+//
+// La cadena de auditoría firma con std.crypto.sha256 y std.crypto.HmacSha256
+// (core/store.blood), y la guía del toolchain (share/guide/packages.md) marca
+// std.crypto como pre-alpha y sin auditar. Estos vectores se calcularon con
+// hashlib de Python (FIPS 180-4 para SHA-256; RFC 4231, caso 2, para
+// HMAC-SHA256; más clave de operador y datos vacíos). Si std.crypto los
+// reproduce, las primitivas de la cadena quedan verificadas contra
+// respuestas conocidas: verificación diferencial contra una implementación
+// madura, no una auditoría de la implementación (el fuente de std no viene
+// en el toolchain). Resultado y alcance en docs/crypto-review.md.
+// =============================================================================
+
+namespace mamori.core
+
+test "core: std.crypto reproduce vectores FIPS 180-4 y RFC 4231" {
+    // SHA-256 (FIPS 180-4: vacío, "abc", UTF-8 con kana, caso del grafo).
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("Mamori 守り") == "3c83d8e91c5c3c0c1c0044b541cfdbe07c28bbc5ca300a22f83b6d96ff7252aa"
+    assert sha256_hex("case-777+888") == "9a00a2226539245f25163a5c16b35e6c4f2529aa7a8216fb190f4a5ac76d644d"
+    // HMAC-SHA256 (RFC 4231 caso 2; pares diferenciales con clave de
+    // operador y datos vacíos). El caso 1 de RFC 4231 usa clave 0x0b*20,
+    // no UTF-8: fuera (la clave viaja como texto/bytes del operador).
+    let jefe = std.bytes.of_str("Jefe")
+    assert hmac_sha256_hex(jefe.view_of(), "Hi There") == "6bfb115ca30df3be0dfdffe79a51cbee88186db55acc287af148d7ff6220f92e"
+    assert hmac_sha256_hex(jefe.view_of(), "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert hmac_sha256_hex(jefe.view_of(), "") == "923598ca6d64af2a5dba79dcd021a8a0fe5c5f557519adaaf0ad532d4506dd30"
+    let clave = std.bytes.of_str("clave-del-operador")
+    assert hmac_sha256_hex(clave.view_of(), "case-777+888") == "deacffcc1f786fdac8d0d4bc69218940d69a5a5789078f46ddfa528dcdbe7f74"
+    assert hmac_sha256_hex(clave.view_of(), "") == "11a6624c2094529bf3aeaaeca849cb5a35bd81dd19ae0ca0fb7d7f3b66703848"
+}

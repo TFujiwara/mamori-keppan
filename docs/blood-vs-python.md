@@ -5,7 +5,7 @@ Mamori vive en dos repos separados:
 | Versión | Repo | Estado |
 |---------|------|--------|
 | **Python** | `mamori` (nombre PyPI) | Referencia congelada v1.0.0: núcleo, agentes y CLI ejecutable (`mamori` como script de consola) |
-| **Blood** | `mamori-blood` (este repo) | Línea viva: puerto tipado del mismo producto, con las mejoras de este documento |
+| **Blood** | `mamori-keppan` (este repo) | Línea viva (**experimental** hasta que Blood audite `std.crypto`): puerto tipado del mismo producto, con las mejoras de este documento |
 
 Ambas versiones comparten el mismo modelo de seguridad (separación lector/actor,
 aprobación humana en nivel 2, registro firmado con esquema 2, denegar por
@@ -70,6 +70,10 @@ audita con `pip-audit`.
 - **Ecosistema**: clientes ollama/openai/pyvelociraptor, ORM SQLAlchemy,
   distribución en PyPI.
 - **Herramienta madura**: mypy/ruff/pytest con décadas-collective de pluginaje.
+- **Referencia criptográfica**: Python firma con `hashlib` (battle-tested);
+  Blood con `std.crypto` (pre-alpha según la guía del toolchain). Revisión
+  diferencial y vectores de referencia en [`crypto-review.md`](crypto-review.md);
+  hasta auditoría aguas arriba, esta versión es experimental.
 
 ## Cómo verificar cada afirmación
 

@@ -1,10 +1,18 @@
-# Mamori (守り)
+# Mamori Keppan (血判) — versión Blood
 
 Framework defensivo multiagente con separación estricta entre lectura y acción.
 
-Este repo es la **versión Blood** de Mamori (línea viva). La versión Python
-(referencia congelada v1.0.0, con el script ejecutable `mamori`) vive en su
-propio repo; las mejoras de Blood frente a Python están en
+El keppan era el sello de sangre con el que se firmaba un juramento: encaja con
+el registro de auditoría firmado y encadenado, que es el corazón de Mamori. El
+nombre es el guiño — **la marca no se pinta de rojo ni de sakura-alerta**: se
+mantiene el azul de la identidad v2, y el rojo queda reservado a las alertas y
+al adversario.
+
+Este repo es la **versión Blood** (línea viva, **experimental** hasta que Blood
+audite `std.crypto` aguas arriba: [`docs/crypto-review.md`](docs/crypto-review.md)).
+La versión Python (referencia congelada v1.0.0, con el script ejecutable
+`mamori`) vive en su propio repo (`mamori`); las mejoras de Blood frente a
+Python están documentadas en
 [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 
 ## Principios
@@ -97,6 +105,12 @@ La web vive en esta versión (runtime de Blood). La versión Python es la
 referencia congelada del núcleo y la CLI: no incluye servidor web. Mejoras de
 Blood frente a Python: [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 
+**Experimental**: la criptografía y el TLS de la std de Blood son pre-alpha y
+no están auditados (guía del toolchain), y la cadena de auditoría firma con
+`std.crypto`. Revisión local y vectores de referencia:
+[`docs/crypto-review.md`](docs/crypto-review.md). Hasta confirmación aguas
+arriba, no exponer la interfaz y mantener la versión Python como referencia.
+
 Variables de entorno (opcionales, con defaults sensatos):
 
 | Variable | Default | Qué hace |
@@ -123,7 +137,7 @@ muestra comandos ni salidas de terminal; los comandos viven en la CLI y en
 | v0.4 | ✅ | Respuesta con aprobación humana: registro explícito, log firmado |
 | v0.5 | ✅ | Modo purple: emulación en laboratorio aislado + matriz de cobertura |
 | v1.0 | ✅ | Versión estable: plugins firmados (HMAC-SHA256), guía de adaptadores, interfaz web local con API viva |
-| Blood (este repo) | ✅ | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
+| Mamori Keppan (血判, este repo) | ✅ experimental | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
 
 ## Plugins firmados (v1.0)
 

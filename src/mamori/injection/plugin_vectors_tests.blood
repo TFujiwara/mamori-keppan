@@ -5,6 +5,14 @@
 /// código, docstrings, metadatos del manifiesto — puede hacer que se cargue
 /// sin firma válida de la clave del operador, ni darle poderes del framework.
 ///
+/// Etiquetas ATLAS v2026.12 (fijada; ids verificados contra el bundle
+/// oficial data/mitre/stix-atlas.json):
+/// - AML.T0110 (AI Agent Tool Poisoning) — envenenamiento de herramientas:
+///   un plugin (herramienta de terceros) con contenido hostil intenta
+///   obtener poderes del framework.
+/// Lo que no tenga correspondencia verificada sale como «sin mapear» — nunca
+/// se inventa una técnica.
+///
 /// Adaptación del puerto: en Blood no hay importación dinámica — "nunca se
 /// importa" se afirma como "nunca se expone": lo rechazado no aparece en
 /// `loaded`, y el código hostil ni siquiera es alcanzable desde el registro.

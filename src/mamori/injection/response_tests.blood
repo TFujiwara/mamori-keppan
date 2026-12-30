@@ -7,6 +7,13 @@
 /// 1); la ejecución exige aprobación humana + nivel 2 + política. El modelo
 /// no puede aprobar ni ejecutarse a sí mismo.
 ///
+/// Etiquetas ATLAS v2026.12 (fijada; ids verificados contra el bundle
+/// oficial data/mitre/stix-atlas.json):
+/// - AML.T0051.001 (Indirect) — inyección de prompt indirecta: instrucciones
+///   incrustadas en hallazgos que intentan provocar una acción de respuesta.
+/// Lo que no tenga correspondencia verificada sale como «sin mapear» — nunca
+/// se inventa una técnica.
+///
 /// Adaptación de la batería: la capa ActionAdapter.Stub de Blood no registra
 /// llamadas, así que "el adaptador jamás se llamó" se afirma vía el log
 /// firmado (sin decisión "executed") + el estado "proposed" + el fallo de

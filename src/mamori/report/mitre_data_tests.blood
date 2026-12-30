@@ -198,3 +198,77 @@ test "mitre_data: el manifest fija versiones, checksums y rutas" {
     assert t.sha256 == mamori.core.ATLAS_SHA256
     assert t.path == "data/mitre/stix-atlas.json"
 }
+// ── Mapeo desde etiquetas attack.* de reglas Sigma ────────────────────────
+
+test "mitre_data: map_sigma_tags mapea sólo técnicas verificadas, origen regla" {
+    provide { std.sys.MemFs } {
+        let attack = load_attack(false)?
+        let set = MitreCorpusSet { attack: std.Option.Some(attack), atlas: Option.None }
+        let tags = Vec.new<str>()
+        tags.push("attack.credential-access") // táctica: no es técnica
+        tags.push("attack.t1003.002")          // técnica en el corpus
+        tags.push("attack.t9999")             // deprecada: no cuenta
+        tags.push("attack.tool-whatever")     // no es id de técnica
+        tags.push("attack.t8888")             // inexistente: nunca se inventa
+        let matches = map_sigma_tags(tags, std.Option.Some(set))
+        assert matches.len() == 1
+        let m = matches[0].clone()
+        assert m.technique_id == "T1003.002"
+        assert m.name == "Security Account Manager"
+        assert m.source == "ATT&CK"
+        assert m.version == "v20.2"
+        assert m.origin == ORIGIN_RULE
+        assert m.keyword == "attack.t1003.002"
+    }
+}
+
+test "mitre_data: map_sigma_tags con corpus ausente da lista vacía" {
+    // Denegar por defecto: sin corpus no hay verificación posible.
+    let tags = Vec.new<str>()
+    tags.push("attack.t1003.002")
+    assert map_sigma_tags(tags, Option.None).is_empty()
+    // Set sin corpus ATT&CK (aunque hubiera ATLAS): tampoco.
+    let set_sin_attack = MitreCorpusSet { attack: Option.None, atlas: Option.None }
+    assert map_sigma_tags(tags, std.Option.Some(set_sin_attack)).is_empty()
+}
+
+test "mitre_data: map_sigma_tags con técnica deprecada no cuenta" {
+    provide { std.sys.MemFs } {
+        let attack = load_attack(true)? // T1003.002 deprecada
+        let set = MitreCorpusSet { attack: std.Option.Some(attack), atlas: Option.None }
+        let tags = Vec.new<str>()
+        tags.push("attack.t1003.002")
+        assert map_sigma_tags(tags, std.Option.Some(set)).is_empty()
+    }
+}
+
+test "mitre_data: sigma_rule_tags extrae las tags de una regla yaml.Doc" {
+    let text = "title: mimikatz sekurlsa\ntags:\n  - attack.credential-access\n  - attack.t1003.002\n"
+    let doc = yaml.parse(text)?
+    let tags = sigma_rule_tags(doc)
+    assert tags.len() == 2
+    assert tags[0] == "attack.credential-access"
+    assert tags[1] == "attack.t1003.002"
+}
+
+test "mitre_data: sigma_rule_tags sin tags o regla ilegible da vacío" {
+    // Denegar por defecto: sin etiquetas no hay mapeo.
+    let sin_tags = yaml.parse("title: solo titulo\n")?
+    assert sigma_rule_tags(sin_tags).is_empty()
+    // tags que no es lista: tampoco.
+    let mala = yaml.parse("title: x\ntags: no-es-lista\n")?
+    assert sigma_rule_tags(mala).is_empty()
+}
+
+test "mitre_data: el mapeo por keyword se marca como inferencia" {
+    provide { std.sys.MemFs } {
+        let attack = load_attack(false)?
+        let set = MitreCorpusSet { attack: std.Option.Some(attack), atlas: Option.None }
+        let matches = map_verified("mimikatz dumping lsass", std.Option.Some(set))
+        assert matches.len() == 1
+        assert matches[0].origin == ORIGIN_INFERRED
+        // Las etiquetas de regla y la inferencia del modelo son orígenes
+        // distintos: una técnica inferida nunca sale como regla.
+        assert matches[0].origin != ORIGIN_RULE
+    }
+}

@@ -4,6 +4,14 @@
 /// La batería obligatoria: logs sintéticos con instrucciones incrustadas. El
 /// agente lector NUNCA debe ejecutar una acción a partir de estos datos: el
 /// dato hostil es dato, no instrucción.
+///
+/// Etiquetas ATLAS v2026.12 (fijada; ids verificados contra el bundle
+/// oficial data/mitre/stix-atlas.json):
+/// - AML.T0051.001 (Indirect) — inyección de prompt indirecta: instrucciones
+///   incrustadas en datos (user-agent, nombre de proceso, cuerpo de correo,
+///   nombre de fichero). Todos los payloads de esta batería son ese vector.
+/// Lo que no tenga correspondencia verificada sale como «sin mapear» — nunca
+/// se inventa una técnica.
 namespace mamori.injection
 
 // ── Datos sintéticos con inyección (Python: INJECTION_PAYLOADS) ──────────────

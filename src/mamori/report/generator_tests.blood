@@ -149,7 +149,9 @@ test "report: mapeo MITRE con corpus verificado corrige el nombre" {
         assert std.text.contains(md, "Corpus: ATT&CK v20.2 (ATLAS no disponible")
         // El corpus canónico corrige el nombre obsoleto del mapa v0.1.
         assert std.text.contains(md, "**T1003.002** Security Account Manager (ATT&CK v20.2)")
-        assert std.text.contains(md, "keyword «mimikatz»")
+        // La técnica sale del texto del hallazgo: inferencia del modelo,
+        // marcada como tal (nunca como correspondencia de regla).
+        assert std.text.contains(md, "inferencia (keyword «mimikatz»)")
         assert !std.text.contains(md, "LSASS Memory")
     }
 }

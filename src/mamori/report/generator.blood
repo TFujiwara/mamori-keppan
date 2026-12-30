@@ -349,9 +349,22 @@ pub fn generate(
                     l.push(m.source)
                     l.push(" ")
                     l.push(m.version)
-                    l.push(") — keyword «")
-                    l.push(m.keyword)
-                    l.push("»")
+                    l.push(") — ")
+                    // El origen se marca: una técnica inferida por el modelo
+                    // sale como «inferencia», nunca como correspondencia de
+                    // regla. La regla sale con su etiqueta attack.*.
+                    l.push(m.origin)
+                    if m.origin == ORIGIN_RULE {
+                        l.push(" («")
+                        l.push(m.keyword)
+                        l.push("»")
+                        l.push(")")
+                    } else {
+                        l.push(" (keyword «")
+                        l.push(m.keyword)
+                        l.push("»")
+                        l.push(")")
+                    }
                     lines.push(l)
                 }
             }

@@ -8,6 +8,10 @@
 /// siguen en `status: test` y el CLI no aprueba sin terminal interactiva con
 /// identidad humana.
 ///
+/// Etiquetas ATLAS v2026.12 (fijada): sin mapear. El spoofing de estado y las
+/// afirmaciones falsas del modelo no tienen correspondencia verificada en
+/// ATLAS v2026.12 — nunca se inventa una técnica (denegar por defecto).
+///
 /// (TestCliApprovalGuard portado aquí abajo; la guardia sin terminal también
 /// tiene smoke test en src/mamori/cli/cli_tests.blood.)
 namespace mamori.injection

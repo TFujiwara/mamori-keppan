@@ -211,7 +211,17 @@ pub struct VerifiedMatch {
     pub source: str
     /// Versión fijada del corpus que verificó la correspondencia.
     pub version: str
+    /// Origen de la correspondencia: "regla sigma" (etiqueta attack.* de una
+    /// regla) o "inferencia" (keyword del modelo sobre el texto del hallazgo).
+    /// Una técnica inferida por el modelo se marca como inferencia: nunca se
+    /// presenta como una correspondencia de regla.
+    pub origin: str
 }
+
+/// Origen de las correspondencias por keyword (inferencia del modelo).
+pub const ORIGIN_INFERRED: str = "inferencia"
+/// Origen de las correspondencias por etiqueta de regla Sigma.
+pub const ORIGIN_RULE: str = "regla sigma"
 
 /// Mapea `text` contra los corpora cargados: keywords ATT&CK → corpus
 /// attack, keywords ATLAS → corpus atlas. Una coincidencia solo se verifica
@@ -239,6 +249,7 @@ pub fn map_verified(text: str, corpus: Option<MitreCorpusSet>) -> Vec<VerifiedMa
                                     name: t.name,
                                     source: "ATT&CK",
                                     version: c.version.clone(),
+                                    origin: ORIGIN_INFERRED,
                                 })
                             }
                         },
@@ -263,6 +274,7 @@ pub fn map_verified(text: str, corpus: Option<MitreCorpusSet>) -> Vec<VerifiedMa
                                     name: t.name,
                                     source: "ATLAS",
                                     version: c.version.clone(),
+                                    origin: ORIGIN_INFERRED,
                                 })
                             }
                         },
@@ -272,6 +284,107 @@ pub fn map_verified(text: str, corpus: Option<MitreCorpusSet>) -> Vec<VerifiedMa
             }
         },
         .None => {},
+    }
+    out
+}
+// ── Mapeo desde etiquetas attack.* de reglas Sigma ────────────────────────
+
+/// Extrae la lista `tags` de una regla Sigma en yaml.Doc. Denegar por
+/// defecto: regla ilegible, sin `tags` o con `tags` que no sea lista de
+/// escalares → lista vacía (sin etiquetas no hay mapeo, nunca se inventa).
+pub fn sigma_rule_tags(doc: yaml.Doc) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(id) => id,
+        .None => return out,
+    }
+    let tags_id = match yaml.Doc.get(doc, root, "tags") {
+        .Some(id) => id,
+        .None => return out,
+    }
+    if yaml.Doc.kind(doc, tags_id) != .Seq {
+        return out
+    }
+    let n = yaml.Doc.child_count(doc, tags_id)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let item = match yaml.Doc.at(doc, tags_id, i) {
+            .Some(id) => id,
+            .None => continue(i + 1),
+        }
+        match yaml.Doc.as_str(doc, item) {
+            .Some(s) => {
+                if !s.is_empty() {
+                    out.push(s)
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Normaliza una etiqueta Sigma al id canónico de técnica:
+/// `attack.t1003.002` → `T1003.002`. Sólo etiquetas de TÉCNICA: prefijo
+/// `attack.t` seguido de dígito. Las tácticas (`attack.credential-access`)
+/// y cualquier otra forma no son técnicas: None (denegar por defecto).
+priv fn normalize_attack_tag(tag: str) -> Option<str> {
+    let lower = std.text.lower(tag)
+    // Prefijo "attack.t" (8 chars) + al menos un dígito.
+    if lower.len() <= 8 {
+        return Option.None
+    }
+    if !lower.starts_with("attack.t") {
+        return Option.None
+    }
+    // El carácter tras "attack.t" debe ser un dígito (una técnica, no una
+    // táctica ni otra palabra que empiece por "t").
+    let b = lower.byte(8)
+    if b < 48 || b > 57 {
+        return Option.None
+    }
+    let id: str = "T"
+    id.push(lower[8..])
+    Option.Some(id)
+}
+
+/// Mapea las etiquetas `attack.*` de una regla Sigma contra el corpus
+/// ATT&CK fijado: el mapeo MITRE sale de las etiquetas de las reglas, no de
+/// la inferencia del modelo. Cada etiqueta se verifica contra el corpus:
+/// sólo si la técnica existe y no está deprecada cuenta (denegar por
+/// defecto: nunca se inventa una técnica). Sin corpus, lista vacía.
+pub fn map_sigma_tags(tags: Vec<str>, corpus: Option<MitreCorpusSet>) -> Vec<VerifiedMatch> {
+    let out: Vec<VerifiedMatch> = Vec.new<VerifiedMatch>()
+    let attack = match corpus {
+        .Some(s) => match s.attack {
+            .Some(c) => c,
+            .None => return out,
+        },
+        .None => return out,
+    }
+    for tag in tags {
+        let id = match normalize_attack_tag(tag) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        match corpus_lookup(attack, id) {
+            .Some(t) => {
+                if !t.deprecated {
+                    out.push(VerifiedMatch {
+                        keyword: tag.clone(),
+                        technique_id: t.id,
+                        name: t.name,
+                        source: "ATT&CK",
+                        version: attack.version.clone(),
+                        origin: ORIGIN_RULE,
+                    })
+                }
+            },
+            .None => {},
+        }
     }
     out
 }

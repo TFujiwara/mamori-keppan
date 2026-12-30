@@ -182,6 +182,12 @@ pub fn is_forbidden_approver(identity: str) -> bool {
     forbidden.push("responder")
     forbidden.push("reader")
     forbidden.push("engineer")
+    // Nombres de producto v1.0: ningún agente aprueba (ni los nuevos ni los
+    // históricos: la lista es defensa en profundidad, no migración).
+    forbidden.push("watch")
+    forbidden.push("hunt")
+    forbidden.push("harden")
+    forbidden.push("contain")
     forbidden.push("llm")
     forbidden.push("model")
     forbidden.push("auto")

@@ -1,0 +1,209 @@
+/// Nomenclatura de productos sobre perfiles de permiso (v1.0).
+///
+/// Cuatro productos con nombre propio sobre tres perfiles de permisos. Los
+/// permisos se definen por perfil, no por nombre de producto: un agente nuevo
+/// de lectura hereda el nivel 0 sin tocar la política.
+///
+/// - Watch (lector, nivel 0): leer telemetría cruda, agrupar alertas en casos.
+///   Ninguna herramienta que actúe.
+/// - Hunt (lector, nivel 0): investigar y correlacionar, solo con consultas
+///   de lectura. Ninguna herramienta que actúe.
+/// - Harden (ingeniero, nivel 1): redactar propuestas y reglas en borrador
+///   (Sigma, YARA). No ve telemetría cruda; no ejecuta.
+/// - Contain (responsable, nivel 2): ejecutar una acción ya aprobada con su
+///   identificador. No actúa sin aprobación; no lee texto libre.
+///
+/// Watch y Hunt comparten perfil y no comparten herramientas con Contain.
+namespace mamori.agents
+
+/// Los cuatro productos con nombre propio.
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentProduct {
+    /// Lector: telemetría cruda y agrupación de alertas en casos.
+    Watch
+    /// Lector: investigación y correlación con consultas de lectura.
+    Hunt
+    /// Ingeniero: borradores de propuestas y reglas (Sigma, YARA).
+    Harden
+    /// Responsable: ejecución de acciones ya aprobadas, por identificador.
+    Contain
+}
+
+/// Los tres perfiles de permiso. Los nombres son los históricos del registro
+/// de auditoría (reader/engineer/responder): la migración de nombres se hace
+/// al leer, nunca reescribiendo lo firmado.
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentProfile {
+    Reader
+    Engineer
+    Responder
+}
+
+/// Perfil de permiso de cada producto (fiel a la tabla del diseño).
+pub fn product_profile(product: AgentProduct) -> AgentProfile {
+    match product {
+        .Watch => .Reader,
+        .Hunt => .Reader,
+        .Harden => .Engineer,
+        .Contain => .Responder,
+    }
+}
+
+/// Nivel de permiso del perfil: los permisos viven en el perfil, no en el
+/// nombre del producto.
+pub fn profile_level(profile: AgentProfile) -> mamori.core.PermissionLevel {
+    match profile {
+        .Reader => mamori.core.PermissionLevel.Observe,
+        .Engineer => mamori.core.PermissionLevel.Propose,
+        .Responder => mamori.core.PermissionLevel.ActApproved,
+    }
+}
+
+/// Nivel de permiso de un producto (atajo: producto → perfil → nivel).
+pub fn product_level(product: AgentProduct) -> mamori.core.PermissionLevel {
+    profile_level(product_profile(product))
+}
+
+/// Nombre del producto para el registro de auditoría y la interfaz.
+pub fn product_name(product: AgentProduct) -> str {
+    match product {
+        .Watch => "watch",
+        .Hunt => "hunt",
+        .Harden => "harden",
+        .Contain => "contain",
+    }
+}
+
+/// Nombre histórico del perfil (lo que ya puede existir en registros
+/// firmados: reader/engineer/responder).
+pub fn profile_name(profile: AgentProfile) -> str {
+    match profile {
+        .Reader => "reader",
+        .Engineer => "engineer",
+        .Responder => "responder",
+    }
+}
+
+/// Herramientas que un producto puede usar. Watch y Hunt comparten perfil
+/// pero no herramientas con Contain; Harden no ve telemetría cruda.
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentTool {
+    /// Leer telemetría cruda a través de los adaptadores (nivel 0).
+    ReadTelemetry
+    /// Agrupar alertas en casos (nivel 0).
+    GroupAlerts
+    /// Investigar y correlacionar con consultas de lectura (nivel 0).
+    Investigate
+    /// Redactar borradores de reglas y propuestas (nivel 1).
+    DraftRules
+    /// Ejecutar una acción ya aprobada, solo con su identificador (nivel 2).
+    ExecuteApproved
+}
+
+/// Herramientas permitidas para cada producto (denegar por defecto: lo que
+/// no se lista aquí, no existe para el producto).
+pub fn product_tools(product: AgentProduct) -> Vec<AgentTool> {
+    let tools: Vec<AgentTool> = Vec.new<AgentTool>()
+    match product {
+        .Watch => {
+            tools.push(.ReadTelemetry)
+            tools.push(.GroupAlerts)
+        },
+        .Hunt => {
+            tools.push(.ReadTelemetry)
+            tools.push(.Investigate)
+        },
+        .Harden => {
+            tools.push(.DraftRules)
+        },
+        .Contain => {
+            tools.push(.ExecuteApproved)
+        },
+    }
+    tools
+}
+
+/// ¿El producto puede usar la herramienta? Denegar por defecto.
+pub fn product_can(product: AgentProduct, tool: AgentTool) -> bool {
+    for t in product_tools(product) {
+        if t == tool {
+            return true
+        }
+    }
+    false
+}
+
+/// Nivel de permiso de una consulta VQL de Hunt.
+///
+/// Hunt entra en el nivel 0 solo mientras sus consultas de Velociraptor sean
+/// de lectura y acotadas:
+///
+/// 1. La guarda de solo lectura del adaptador (SELECT/LET, sin funciones con
+///    efectos) debe pasar. Cualquier consulta con efectos (hunt/collect/
+///    upload/exec/red) puede tocar el endpoint: nivel 2 con aprobación.
+/// 2. Acotada: el caso debe tener alcance explícito y la consulta debe
+///    mencionar al menos un recurso del alcance. Sin alcance explícito la
+///    consulta no está acotada a nada — puede tocar cualquier endpoint —
+///    denegar por defecto: nivel 2 con aprobación.
+pub fn hunt_query_level(
+    vql: str,
+    scope: Vec<mamori.core.ScopeRule>,
+) -> mamori.core.PermissionLevel {
+    // 1. Solo lectura: cualquier fallo de la guarda sube a nivel 2. La guarda
+    //    solo falla con VelociraptorError; se cubren los tres variants.
+    let readonly = try {
+        mamori.adapters.velociraptor.assert_readonly_vql(vql)?
+        true
+    } catch {
+        mamori.adapters.velociraptor.VelociraptorError.NotReadonly { .. } => false,
+        mamori.adapters.velociraptor.VelociraptorError.BadResponse { .. } => false,
+        mamori.adapters.velociraptor.VelociraptorError.Transport { .. } => false,
+    }
+    if !readonly {
+        return mamori.core.PermissionLevel.ActApproved
+    }
+    // 2. Acotada: sin alcance explícito no hay acotamiento (denegar por
+    //    defecto); con alcance, la consulta debe mencionar un recurso suyo.
+    if scope.is_empty() {
+        return mamori.core.PermissionLevel.ActApproved
+    }
+    let query = std.text.lower(vql)
+    for rule in scope {
+        if std.text.contains(query, std.text.lower(rule.resource_id)) {
+            return mamori.core.PermissionLevel.Observe
+        }
+    }
+    mamori.core.PermissionLevel.ActApproved
+}
+
+/// Contain ejecuta una acción ya aprobada, solo con su identificador: nunca
+/// texto libre. La puerta exige estado aprobado, nivel 2, alcance explícito
+/// y ritmo; aquí solo se exige que exista un identificador (denegar por
+/// defecto ante id vacío).
+///
+/// Contain no cambia el estado de un caso a «contenido» por sí solo: ejecuta
+/// la acción aprobada y deja el rastro en el registro de auditoría.
+pub fn ContainAgent.run(
+    mut gate: mamori.core.ApprovalGate,
+    approval_id: str,
+) -> mamori.core.Execution
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.core.ActionAdapter,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.core.ApprovalError,
+        mamori.core.PermissionError,
+        mamori.core.AdapterError,
+    }
+{
+    if approval_id.trim().is_empty() {
+        fail mamori.core.ApprovalError.ProposalMissing { id: "" }
+    }
+    gate.execute(approval_id)?
+}

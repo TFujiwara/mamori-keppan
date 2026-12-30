@@ -1,0 +1,175 @@
+/// Tests de nomenclatura de productos sobre perfiles de permiso (v1.0).
+///
+/// MemFs + Clock.Test + Random.Fixed + ActionAdapter.Stub: sin disco, sin
+/// red, deterministas.
+namespace mamori.agents
+
+/// Puerta con alcance explícito (host-01) y nivel 2 activado, como en
+/// approval_tests: el caso se crea aquí porque add_edge valida claves
+/// foráneas.
+priv fn test_gate() -> mamori.core.ApprovalGate
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let policy = mamori.core.PolicyEngine.new()
+    policy.level = mamori.core.PermissionLevel.ActApproved
+    policy.add_scope(mamori.core.ScopeRule {
+        resource_type: "host",
+        resource_id: "host-01",
+    })
+    let gate = mamori.core.ApprovalGate {
+        graph: mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "edges.jsonl",
+        },
+        audit: mamori.core.AuditLog { path: "audit.jsonl" },
+        policy: policy,
+    }
+    gate.graph.create_case("case-001", "obj", Vec.new<str>())?
+    gate
+}
+
+test "profile: los cuatro productos caen en tres perfiles con sus niveles" {
+    assert product_profile(.Watch) == .Reader
+    assert product_profile(.Hunt) == .Reader
+    assert product_profile(.Harden) == .Engineer
+    assert product_profile(.Contain) == .Responder
+    // Los permisos los define el perfil, no el nombre del producto.
+    assert product_level(.Watch) == mamori.core.PermissionLevel.Observe
+    assert product_level(.Hunt) == mamori.core.PermissionLevel.Observe
+    assert product_level(.Harden) == mamori.core.PermissionLevel.Propose
+    assert product_level(.Contain) == mamori.core.PermissionLevel.ActApproved
+    // Nombres para auditoría e interfaz.
+    assert product_name(.Watch) == "watch"
+    assert product_name(.Hunt) == "hunt"
+    assert product_name(.Harden) == "harden"
+    assert product_name(.Contain) == "contain"
+    assert profile_name(.Reader) == "reader"
+    assert profile_name(.Engineer) == "engineer"
+    assert profile_name(.Responder) == "responder"
+}
+
+test "profile: Watch y Hunt comparten perfil pero no herramientas con Contain" {
+    // Watch: leer telemetría cruda y agrupar alertas; nada que actúe.
+    assert product_can(.Watch, .ReadTelemetry)
+    assert product_can(.Watch, .GroupAlerts)
+    assert !product_can(.Watch, .ExecuteApproved)
+    assert !product_can(.Watch, .DraftRules)
+    assert !product_can(.Watch, .Investigate)
+    // Hunt: investigar con consultas de lectura; nada que actúe.
+    assert product_can(.Hunt, .ReadTelemetry)
+    assert product_can(.Hunt, .Investigate)
+    assert !product_can(.Hunt, .ExecuteApproved)
+    assert !product_can(.Hunt, .DraftRules)
+    assert !product_can(.Hunt, .GroupAlerts)
+    // Contain: solo la acción aprobada con su identificador.
+    assert product_can(.Contain, .ExecuteApproved)
+    assert !product_can(.Contain, .ReadTelemetry)
+    assert !product_can(.Contain, .GroupAlerts)
+    assert !product_can(.Contain, .Investigate)
+    assert !product_can(.Contain, .DraftRules)
+    // Denegar por defecto: herramientas que no existen para el producto.
+    assert product_tools(.Contain).len() == 1
+}
+
+test "profile: Harden redacta pero no ve telemetría cruda ni ejecuta" {
+    assert product_can(.Harden, .DraftRules)
+    assert !product_can(.Harden, .ReadTelemetry)
+    assert !product_can(.Harden, .ExecuteApproved)
+    assert !product_can(.Harden, .Investigate)
+}
+
+test "profile: hunt_query_level — VQL de lectura acotada es nivel 0" {
+    let scope = Vec.new<mamori.core.ScopeRule>()
+    scope.push(mamori.core.ScopeRule {
+        resource_type: "host",
+        resource_id: "host-01",
+    })
+    let vql = "SELECT client_id, command_line FROM pslist() WHERE client_id = 'host-01'"
+    assert hunt_query_level(vql, scope) == mamori.core.PermissionLevel.Observe
+}
+
+test "profile: hunt_query_level — VQL con efectos sube a nivel 2" {
+    let scope = Vec.new<mamori.core.ScopeRule>()
+    scope.push(mamori.core.ScopeRule {
+        resource_type: "host",
+        resource_id: "host-01",
+    })
+    // hunt() toca el endpoint: ya no es nivel 0, exige aprobación.
+    let vql = "SELECT * FROM hunt(artifacts='x')"
+    assert hunt_query_level(vql, scope) == mamori.core.PermissionLevel.ActApproved
+}
+
+test "profile: hunt_query_level — sin alcance explícito es nivel 2" {
+    // Denegar por defecto: una consulta sin alcance explícito no está
+    // acotada — puede tocar cualquier endpoint.
+    let vql = "SELECT client_id, command_line FROM pslist()"
+    assert hunt_query_level(vql, Vec.new<mamori.core.ScopeRule>())
+        == mamori.core.PermissionLevel.ActApproved
+}
+
+test "profile: hunt_query_level — consulta fuera del alcance es nivel 2" {
+    let scope = Vec.new<mamori.core.ScopeRule>()
+    scope.push(mamori.core.ScopeRule {
+        resource_type: "host",
+        resource_id: "host-01",
+    })
+    // Lee a host-02, que no está en el alcance del caso.
+    let vql = "SELECT client_id, command_line FROM pslist() WHERE client_id = 'host-02'"
+    assert hunt_query_level(vql, scope) == mamori.core.PermissionLevel.ActApproved
+}
+
+test "profile: contain rechaza id vacío (denegar por defecto)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let gate = test_gate()?
+        let outcome = try {
+            ContainAgent.run(mut gate, "   ")?
+            "ok"
+        } catch {
+            mamori.core.ApprovalError.ProposalMissing { .. } => "missing",
+            _ => ?,
+        }
+        assert outcome == "missing"
+    }
+}
+
+test "profile: contain ejecuta la acción aprobada solo por identificador" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let gate = test_gate()?
+        let node = gate.propose(mamori.core.ProposalSpec {
+            case_id: "case-001",
+            action_type: "isolate_host",
+            target_type: "host",
+            target_id: "host-01",
+        })?
+        gate.approve(node.id, "ana")?
+        // Contain no ve texto libre: solo el identificador de la acción
+        // aprobada. Ejecuta y deja el rastro en la auditoría.
+        let exec = ContainAgent.run(mut gate, node.id)?
+        assert exec.status == "executed"
+        assert exec.result == "stub-ok"
+        assert gate.audit.verify_chain()?
+    }
+}
+
+test "profile: ningún nombre de producto puede aprobar (ni los históricos)" {
+    // Defensa en profundidad: la lista prohibida cubre agentes y modelos.
+    assert mamori.core.is_forbidden_approver("watch")
+    assert mamori.core.is_forbidden_approver("hunt")
+    assert mamori.core.is_forbidden_approver("harden")
+    assert mamori.core.is_forbidden_approver("contain")
+    assert mamori.core.is_forbidden_approver("reader")
+    assert mamori.core.is_forbidden_approver("responder")
+    // Un humano identificado sí puede.
+    assert mamori.core.is_forbidden_approver("ana") == false
+}

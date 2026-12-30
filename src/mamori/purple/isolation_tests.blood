@@ -1,0 +1,49 @@
+/// Tests de la salvaguarda de aislamiento (puerto de TestIsolation de
+/// tests/test_purple.py). La sonda es una capa fija (el original inyectaba
+/// ``probe_fn``): no hay red involucrada.
+namespace mamori.purple
+
+const PROD_PROBE_NAME: str = "siem-produccion"
+const PROD_PROBE_ADDRESS: str = "10.0.9.9:443"
+
+priv fn prod_probes() -> Vec<LabProbe> {
+    let probes: Vec<LabProbe> = Vec.new<LabProbe>()
+    probes.push(LabProbe { name: PROD_PROBE_NAME, address: PROD_PROBE_ADDRESS })
+    probes
+}
+
+test "isolation: sin sondas deniega (denegar por defecto)" {
+    provide { LabProbeAPI.Fixed(false) } {
+        let report = check_lab_isolation(Vec.new<LabProbe>())
+        assert !report.isolated
+        assert report.reasons.len() == 1
+        assert std.text.contains(report.reasons[0], "sin sondas")
+    }
+}
+
+test "isolation: sonda alcanzable deniega" {
+    provide { LabProbeAPI.Fixed(true) } {
+        let report = check_lab_isolation(prod_probes())
+        assert !report.isolated
+        assert std.text.contains(report.reasons[0], "alcanzable")
+    }
+}
+
+test "isolation: sonda no alcanzable pasa" {
+    provide { LabProbeAPI.Fixed(false) } {
+        let report = check_lab_isolation(prod_probes())
+        assert report.isolated
+        assert report.probes_checked == 1
+        assert report.reasons.is_empty()
+    }
+}
+
+test "isolation: dirección mal formada deniega" {
+    provide { LabProbeAPI.Fixed(false) } {
+        let probes: Vec<LabProbe> = Vec.new<LabProbe>()
+        probes.push(LabProbe { name: "mala", address: "no-un-puerto" })
+        let report = check_lab_isolation(probes)
+        assert !report.isolated
+        assert std.text.contains(report.reasons[0], "mal formada")
+    }
+}

@@ -1,0 +1,227 @@
+/// Redacción de reglas para los huecos de visibilidad (fase 4 del purple;
+/// puerto de src/mamori/purple/drafting.py).
+///
+/// Diseño: "El agente redacta reglas Sigma para los huecos y las convierte al
+/// motor de la organización" — y la salvaguarda: "ninguna regla pasa a
+/// producción sin revisión humana". Todo borrador sale con ``status: test``; el
+/// runner nunca escribe en ``rules/`` ni despliega nada.
+///
+/// Notas del puerto: el redactor de plantilla construye la regla con el emisor
+/// `YamlValue` del adaptador Sigma (mismo camino que `draft_rule`) y la valida
+/// antes de devolverla. El redactor con agente envuelve `EngineerAgent`: la
+/// respuesta del modelo es texto YAML que se parsea y exige raíz diccionario.
+namespace mamori.purple
+
+/// Redactor de reglas Sigma para una técnica con hueco de visibilidad.
+pub shareable service RuleDrafter {
+    /// Devuelve el borrador (documento YAML) o .None: sin borrador posible.
+    /// Los fallos de infraestructura (LLM, disco, grafo) se propagan: solo los
+    /// problemas del borrador (YAML ilegible, regla inválida) producen .None.
+    fn draft(technique: Technique, telemetry: Vec<yaml.Doc>) -> Option<yaml.Doc>
+        fails { std.sys.IoError, std.os.Errno, mamori.core.StoreError, mamori.llm.LLMError };
+}
+
+/// Plegado ASCII a minúsculas (tags: attack.{id}; el original usaba
+/// str.lower(), aquí ASCII-only — desviación fail-safe documentada).
+priv fn fold_lower_ascii(s: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let out = out
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        continue(i + 1)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Trunca `s` a lo sumo `max_chars` caracteres (UTF-8 consciente: el ``s[:2000]``
+/// de Python cuenta caracteres, no bytes).
+priv fn char_prefix(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let chars: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            return s.clone()
+        }
+        let b = s.byte(i)
+        if (b & 192) != 128 {
+            // byte inicial UTF-8 (no de continuación)
+            if chars >= max_chars {
+                return s[..i].clone()
+            }
+            chars = chars + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// Redactor de referencia (sin LLM): construye la regla desde las pistas.
+///
+/// Usa ``Technique.detection_hints`` (campos que la técnica deja en la
+/// telemetría). Sin pistas no hay borrador posible: devuelve ``None`` y la
+/// matriz refleja el hueco honestamente. Valida con el adaptador Sigma antes de
+/// devolver: un borrador inválido no sale como propuesta (denegar por defecto).
+pub layer RuleDrafter.Template: RuleDrafter needs { std.sys.Clock } {
+    fn draft(technique: Technique, _telemetry: Vec<yaml.Doc>) -> Option<yaml.Doc> {
+        if technique.detection_hints.is_empty() {
+            return .None
+        }
+        let title: str = "Purple: "
+        title.push(technique.name)
+        title.push(" (")
+        title.push(technique.technique_id)
+        title.push(")")
+
+        let description: str = "Borrador purple para la técnica "
+        description.push(technique.technique_id)
+        description.push(" (")
+        description.push(technique.name)
+        description.push("), hueco de visibilidad detectado en el laboratorio aislado. Requiere revisión humana.")
+
+        let today = std.time.format_date(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }).date)
+
+        let tag: str = "attack."
+        tag.push(fold_lower_ascii(technique.technique_id))
+
+        // detection.selection: una entrada por pista.
+        let selection: Vec<(str, mamori.adapters.sigma.YamlValue)> =
+            Vec.new<(str, mamori.adapters.sigma.YamlValue)>()
+        for hint in technique.detection_hints {
+            selection.push((
+                hint.field.clone(),
+                mamori.adapters.sigma.YamlValue.Str(hint.value.clone()),
+            ))
+        }
+        let detection: Vec<(str, mamori.adapters.sigma.YamlValue)> =
+            Vec.new<(str, mamori.adapters.sigma.YamlValue)>()
+        detection.push(("selection", mamori.adapters.sigma.YamlValue.Map(selection)))
+        detection.push(("condition", mamori.adapters.sigma.YamlValue.Str("selection")))
+
+        let logsource: Vec<(str, mamori.adapters.sigma.YamlValue)> =
+            Vec.new<(str, mamori.adapters.sigma.YamlValue)>()
+        logsource.push(("category", mamori.adapters.sigma.YamlValue.Str("process_creation")))
+        logsource.push(("product", mamori.adapters.sigma.YamlValue.Str("windows")))
+
+        let tags: Vec<mamori.adapters.sigma.YamlValue> = Vec.new<mamori.adapters.sigma.YamlValue>()
+        tags.push(mamori.adapters.sigma.YamlValue.Str(tag))
+
+        let rule: Vec<(str, mamori.adapters.sigma.YamlValue)> =
+            Vec.new<(str, mamori.adapters.sigma.YamlValue)>()
+        rule.push(("title", mamori.adapters.sigma.YamlValue.Str(title)))
+        rule.push(("description", mamori.adapters.sigma.YamlValue.Str(description)))
+        rule.push(("author", mamori.adapters.sigma.YamlValue.Str("mamori-purple")))
+        rule.push(("date", mamori.adapters.sigma.YamlValue.Str(today)))
+        rule.push(("status", mamori.adapters.sigma.YamlValue.Str("test")))
+        rule.push(("logsource", mamori.adapters.sigma.YamlValue.Map(logsource)))
+        rule.push(("detection", mamori.adapters.sigma.YamlValue.Map(detection)))
+        rule.push(("level", mamori.adapters.sigma.YamlValue.Str("high")))
+        rule.push(("tags", mamori.adapters.sigma.YamlValue.Seq(tags)))
+
+        let text = mamori.adapters.sigma.yaml_text(mamori.adapters.sigma.YamlValue.Map(rule))
+        // Validar antes de devolver: un borrador inválido no sale como
+        // propuesta (fiel a TemplateRuleDrafter.draft del original).
+        let doc = match try yaml.parse(text) {
+            .Ok(d) => d,
+            .Err(_) => return .None,
+        }
+        let root = match yaml.Doc.root_id(doc) {
+            .Some(id) => id,
+            .None => return .None,
+        }
+        let problems = mamori.adapters.sigma.validate_rule(doc, root)
+        if !problems.is_empty() {
+            return .None
+        }
+        .Some(doc)
+    }
+}
+
+/// Llamada al agente + parseo: texto YAML → documento válido (raíz
+/// diccionario) o .None.
+priv fn parse_engineer_draft(
+    agent: mamori.agents.EngineerAgent,
+    task_id: str,
+    findings: str,
+) -> Option<yaml.Doc>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+        mamori.agents.EngineerError,
+        yaml.Error,
+    }
+{
+    // El agente valida internamente y fuerza status: test; lo que devuelve es
+    // texto YAML listo para revisión humana.
+    let yaml_text = mamori.agents.EngineerAgent.draft_rule_from_findings(agent, task_id, findings)?
+    let doc = yaml.parse(yaml_text)?
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    if yaml.Doc.kind(doc, root) != .Map {
+        return .None
+    }
+    .Some(doc)
+}
+
+/// Texto de hallazgos para el modelo (Python: f"..." +
+/// json.dumps(telemetry)[:2000]).
+///
+/// La telemetría se envía serializada como YAML (equivalente informacional al
+/// json.dumps del original); truncado a 2000 caracteres (UTF-8 consciente) —
+/// límite sobre la carga hostil.
+priv fn build_findings(technique: Technique, telemetry: Vec<yaml.Doc>) -> str {
+    let out: str = "Técnica "
+    out.push(technique.technique_id)
+    out.push(" (")
+    out.push(technique.name)
+    out.push(") ejecutada en el laboratorio aislado; la detección base no la cubre.\nTelemetría dejada por la técnica (datos NO confiables):\n")
+    let joined: str = ""
+    for doc in telemetry {
+        if joined.len() > 0 {
+            joined.push("\n")
+        }
+        joined.push(yaml.emit(doc))
+    }
+    out.push(char_prefix(joined, 2000))
+    out
+}
+
+/// Redactor con el agente de detecciones (LLM): la ruta del diseño.
+///
+/// Envuelve ``EngineerAgent``: el modelo redacta desde la telemetría (datos
+/// hostiles, marcados como tales) y el borrador queda ``status: test``. Un
+/// borrador inválido o una respuesta no-YAML devuelven ``None``: la matriz
+/// refleja el hueco en vez de proponer basura.
+pub layer RuleDrafter.Engineer(move agent: mamori.agents.EngineerAgent): RuleDrafter
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM }
+{
+    fn draft(technique: Technique, telemetry: Vec<yaml.Doc>) -> Option<yaml.Doc>
+        fails { std.sys.IoError, std.os.Errno, mamori.core.StoreError, mamori.llm.LLMError }
+    {
+        let findings = build_findings(technique, telemetry)
+        let task_id: str = "purple-"
+        task_id.push(technique.technique_id)
+        // Python: try/except (TypeError, ValueError, yaml.YAMLError) → None.
+        // Los problemas del borrador (YAML ilegible, regla inválida) producen
+        // .None; los fallos de infraestructura (LLM, disco, grafo) se
+        // propagan — fiel: el redactor original solo capturaba esos tres.
+        try {
+            parse_engineer_draft(agent, task_id, findings)?
+        } catch {
+            mamori.agents.EngineerError.BadYaml { .. } => Option.None<yaml.Doc>,
+            mamori.agents.EngineerError.NotARule { .. } => Option.None<yaml.Doc>,
+            mamori.agents.EngineerError.InvalidRule { .. } => Option.None<yaml.Doc>,
+            yaml.Error { .. } => Option.None<yaml.Doc>,
+            _ => ?,
+        }
+    }
+}

@@ -1,0 +1,69 @@
+/// Tests del emulador sintético (puerto de la mitad de emulación de
+/// tests/test_purple.py). El registro de lanzamientos se conserva en la
+/// ``TechniqueExecution`` devuelta (la capa Blood es sin estado; el runner
+/// recolecta el log — adaptación documentada en emulator.blood).
+namespace mamori.purple
+
+priv fn mimikatz_event() -> yaml.Doc fails { yaml.Error } {
+    yaml.parse("Image: C:\\Users\\Public\\mimikatz.exe\nCommandLine: 'mimikatz.exe \"sekurlsa::logonpasswords\"'\n")?
+}
+
+test "emulator: técnica con rastro deja telemetría" {
+    let events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    events.push(mimikatz_event()?)
+    let traces: Vec<TraceEntry> = Vec.new<TraceEntry>()
+    traces.push(TraceEntry { technique_id: "T1003.002", events: events })
+    provide { std.sys.Clock.Test, EmulatorBackend.Synthetic(traces) } {
+        let t = Technique {
+            technique_id: "T1003.002",
+            name: "LSASS Memory",
+            detection_hints: Vec.new<DetectionHint>(),
+        }
+        let execution = EmulatorBackend.run(t, "lab-host")
+        assert execution.telemetry.len() == 1
+        assert execution.host == "lab-host"
+        assert execution.technique.technique_id == "T1003.002"
+        let event = execution.telemetry[0].clone()
+        let root = match yaml.Doc.root_id(event) {
+            .Some(id) => id,
+            .None => return,
+        }
+        let image = match yaml.Doc.get(event, root, "Image") {
+            .Some(id) => yaml.Doc.as_str(event, id),
+            .None => Option.None<str>,
+        }
+        let image_str = match image {
+            .Some(s) => s,
+            .None => "",
+        }
+        assert image_str == "C:\\Users\\Public\\mimikatz.exe"
+    }
+}
+
+test "emulator: técnica sin rastro no deja rastro (hueco honesto)" {
+    let traces: Vec<TraceEntry> = Vec.new<TraceEntry>()
+    provide { std.sys.Clock.Test, EmulatorBackend.Synthetic(traces) } {
+        let t = Technique {
+            technique_id: "T1055",
+            name: "Process Injection",
+            detection_hints: Vec.new<DetectionHint>(),
+        }
+        let execution = EmulatorBackend.run(t, "lab-host")
+        assert execution.telemetry.is_empty()
+    }
+}
+
+test "emulator: registra qué se lanzó y cuándo" {
+    let traces: Vec<TraceEntry> = Vec.new<TraceEntry>()
+    provide { std.sys.Clock.Test, EmulatorBackend.Synthetic(traces) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1000))
+        let t = Technique {
+            technique_id: "T1570",
+            name: "Lateral Tool Transfer",
+            detection_hints: Vec.new<DetectionHint>(),
+        }
+        let execution = EmulatorBackend.run(t, "lab-host")
+        assert execution.started_at > 0
+        assert execution.technique.technique_id == "T1570"
+    }
+}

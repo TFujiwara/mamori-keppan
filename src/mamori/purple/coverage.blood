@@ -1,0 +1,190 @@
+/// Matriz de cobertura por técnica ATT&CK (informe final del modo purple;
+/// puerto de src/mamori/purple/coverage.py).
+///
+/// Diseño, fase 6: "Matriz de cobertura por técnica ATT&CK: ejecutada,
+/// detectada, regla propuesta, validada".
+///
+/// Notas del puerto: el dict original por technique_id es un ``Vec`` ordenado
+/// (orden de inserción = orden del dict de Python). ``gaps``/``uncovered``
+/// devuelven índices de fila: las filas se mutan en sitio sobre la matriz,
+/// igual que las filas del dict original.
+namespace mamori.purple
+
+/// Estado de una técnica a lo largo de las seis fases del purple.
+pub struct CoverageRow {
+    pub technique_id: str
+    pub technique_name: str
+    pub executed: bool
+    /// la detección base ya cubría la técnica (fase 3)
+    pub detected: bool
+    /// borrador propuesto (fase 4), status: test
+    pub rule: Option<yaml.Doc>
+    /// la regla alerta en la re-emulación sin FPs (fase 5)
+    pub validated: bool
+    pub notes: Vec<str>
+}
+
+/// Matriz acumulada por técnica, con exportación Markdown.
+pub struct CoverageMatrix {
+    pub rows: Vec<CoverageRow>
+}
+
+pub fn CoverageMatrix.new() -> CoverageMatrix {
+    CoverageMatrix { rows: Vec.new<CoverageRow>() }
+}
+
+/// Índice de fila de ``technique_id``, o .None (lookup del dict original).
+pub fn CoverageMatrix.index_of(m: CoverageMatrix, technique_id: str) -> Option<u64> {
+    for i in 0..m.rows.len() {
+        if m.rows[i].technique_id == technique_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// ``_row`` del original: obtiene la fila (creándola si no existe) y rellena el
+/// nombre si llega después de los primeros registros.
+priv fn row_for(mut m: CoverageMatrix, technique_id: str, technique_name: str) -> u64 {
+    for i in 0..m.rows.len() {
+        if m.rows[i].technique_id == technique_id {
+            if technique_name.len() > 0 && m.rows[i].technique_name.len() == 0 {
+                m.rows[i].technique_name = technique_name.clone()
+            }
+            return i
+        }
+    }
+    m.rows.push(CoverageRow {
+        technique_id: technique_id.clone(),
+        technique_name: technique_name.clone(),
+        executed: false,
+        detected: false,
+        rule: Option.None,
+        validated: false,
+        notes: Vec.new<str>(),
+    })
+    m.rows.len() - 1
+}
+
+pub fn CoverageMatrix.record_execution(
+    mut m: CoverageMatrix,
+    technique_id: str,
+    technique_name: str,
+) {
+    let i = row_for(mut m, technique_id, technique_name)
+    m.rows[i].executed = true
+}
+
+pub fn CoverageMatrix.record_detection(mut m: CoverageMatrix, technique_id: str, detected: bool) {
+    let i = row_for(mut m, technique_id, "")
+    m.rows[i].detected = detected
+}
+
+pub fn CoverageMatrix.record_rule(mut m: CoverageMatrix, technique_id: str, rule: yaml.Doc) {
+    let i = row_for(mut m, technique_id, "")
+    m.rows[i].rule = Option.Some(rule.clone())
+}
+
+pub fn CoverageMatrix.record_validation(
+    mut m: CoverageMatrix,
+    technique_id: str,
+    validated: bool,
+    note: str,
+) {
+    let i = row_for(mut m, technique_id, "")
+    m.rows[i].validated = validated
+    if note.len() > 0 {
+        m.rows[i].notes.push(note.clone())
+    }
+}
+
+/// Técnicas ejecutadas que la detección base no cubre (huecos). Devuelve
+/// índices de fila (las filas se mutan en sitio sobre la matriz).
+pub fn CoverageMatrix.gaps(m: CoverageMatrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..m.rows.len() {
+        if m.rows[i].executed && !m.rows[i].detected {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Huecos que además siguen sin validación tras la ingeniería.
+pub fn CoverageMatrix.uncovered(m: CoverageMatrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let gaps = CoverageMatrix.gaps(m)
+    for i in 0..m.rows.len() {
+        if !m.rows[i].validated && gaps.contains(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Título de la regla propuesta (si existe; propiedad ``rule_title`` del
+/// original).
+pub fn CoverageRow.rule_title(row: CoverageRow) -> Option<str> {
+    let doc = match row.rule {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let root = match yaml.Doc.root_id(doc) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let title_id = match yaml.Doc.get(doc, root, "title") {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    yaml.Doc.as_str(doc, title_id)
+}
+
+pub fn CoverageMatrix.to_markdown(m: CoverageMatrix) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# Matriz de cobertura purple")
+    lines.push("")
+    lines.push("| Técnica | Nombre | Ejecutada | Detectada (base) | Regla propuesta | Validada |")
+    lines.push("|---------|--------|-----------|------------------|-----------------|----------|")
+    for i in 0..m.rows.len() {
+        let title = match CoverageRow.rule_title(m.rows[i]) {
+            .Some(t) => t,
+            .None => "—",
+        }
+        let line: str = "| "
+        line.push(m.rows[i].technique_id.clone())
+        line.push(" | ")
+        line.push(m.rows[i].technique_name.clone())
+        line.push(" | ")
+        if m.rows[i].executed {
+            line.push("✅")
+        } else {
+            line.push("—")
+        }
+        line.push(" | ")
+        if m.rows[i].detected {
+            line.push("✅")
+        } else {
+            line.push("❌")
+        }
+        line.push(" | ")
+        line.push(title)
+        line.push(" | ")
+        if m.rows[i].validated {
+            line.push("✅")
+        } else {
+            line.push("❌")
+        }
+        line.push(" |")
+        lines.push(line)
+        for note in m.rows[i].notes {
+            let note_line: str = "| | | | | | ⚠️ "
+            note_line.push(note)
+            note_line.push(" |")
+            lines.push(note_line)
+        }
+    }
+    lines.push("")
+    lines.push("Las reglas propuestas son borradores (`status: test`): ninguna pasa a producción sin revisión humana.")
+    std.text.join(lines, "\n")
+}

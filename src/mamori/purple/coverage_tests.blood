@@ -1,0 +1,60 @@
+/// Tests de la matriz de cobertura (puerto de la mitad de matriz de
+/// tests/test_purple.py).
+namespace mamori.purple
+
+test "coverage: record_execution crea fila y marca ejecutada" {
+    let matrix = CoverageMatrix.new()
+    matrix.record_execution("T1003.002", "LSASS Memory")
+    assert matrix.rows.len() == 1
+    assert matrix.rows[0].technique_id == "T1003.002"
+    assert matrix.rows[0].technique_name == "LSASS Memory"
+    assert matrix.rows[0].executed
+    assert !matrix.rows[0].detected
+    assert matrix.rows[0].rule.is_none()
+}
+
+test "coverage: el nombre llega después (relleno posterior)" {
+    let matrix = CoverageMatrix.new()
+    matrix.record_detection("T1055", false)
+    matrix.record_execution("T1055", "Process Injection")
+    assert matrix.rows.len() == 1
+    assert matrix.rows[0].technique_name == "Process Injection"
+}
+
+test "coverage: gaps y uncovered" {
+    let matrix = CoverageMatrix.new()
+    matrix.record_execution("T1003.002", "LSASS Memory")
+    matrix.record_detection("T1003.002", false)
+    matrix.record_execution("T1570", "Lateral Tool Transfer")
+    matrix.record_detection("T1570", true)
+    let gaps = CoverageMatrix.gaps(matrix)
+    assert gaps.len() == 1
+    assert matrix.rows[gaps[0]].technique_id == "T1003.002"
+    // hueco sin validar → uncovered
+    assert CoverageMatrix.uncovered(matrix).len() == 1
+    matrix.record_validation("T1003.002", true, "")
+    assert CoverageMatrix.uncovered(matrix).is_empty()
+}
+
+test "coverage: record_validation añade nota" {
+    let matrix = CoverageMatrix.new()
+    matrix.record_execution("T1110", "Brute Force")
+    matrix.record_validation("T1110", false, "falso positivo sobre el entorno limpio: no validada")
+    assert !matrix.rows[0].validated
+    assert matrix.rows[0].notes.len() == 1
+    assert std.text.contains(matrix.rows[0].notes[0], "falso positivo")
+    // nota vacía no se añade
+    matrix.record_validation("T1110", false, "")
+    assert matrix.rows[0].notes.len() == 1
+}
+
+test "coverage: markdown de la tabla" {
+    let matrix = CoverageMatrix.new()
+    matrix.record_execution("T1003.002", "LSASS Memory")
+    matrix.record_detection("T1003.002", false)
+    let md = CoverageMatrix.to_markdown(matrix)
+    assert std.text.contains(md, "# Matriz de cobertura purple")
+    assert std.text.contains(md, "| T1003.002 |")
+    assert std.text.contains(md, "LSASS Memory")
+    assert std.text.contains(md, "revisión humana")
+}

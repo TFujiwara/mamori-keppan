@@ -1,0 +1,130 @@
+/// Comprobación de aislamiento del laboratorio (salvaguarda de arranque;
+/// puerto de src/mamori/purple/isolation.py).
+///
+/// Diseño (modo purple): "el modo purple se niega a arrancar si el laboratorio
+/// no demuestra aislamiento (comprobación de red al inicio)". Denegar por
+/// defecto: sin sondas configuradas no se puede demostrar aislamiento y el modo
+/// se niega.
+///
+/// Las sondas son direcciones de producción que el laboratorio NO debe poder
+/// alcanzar. Si alguna responde, el laboratorio tiene salida y el modo se niega.
+///
+/// Adaptación: la sonda TCP real del original (`default_probe` vía
+/// socket.create_connection) no es portable — std no expone TCP crudo. El
+/// sondeo vive detrás del servicio `LabProbeAPI` (como el transporte gRPC de
+/// Velociraptor): sin capa provista no hay camino (denegar por defecto). Las
+/// pruebas inyectan una sonda fija, igual que el original inyectaba `probe_fn`.
+namespace mamori.purple
+
+/// Una dirección de producción que el laboratorio no debe poder alcanzar.
+pub struct LabProbe {
+    pub name: str
+    /// "host:puerto"
+    pub address: str
+}
+
+/// Resultado de la comprobación de red al inicio.
+pub struct IsolationReport {
+    pub isolated: bool
+    pub reasons: Vec<str>
+    pub probes_checked: u64
+}
+
+/// Sonda de alcanzabilidad de producción (TCP real en el original;
+/// responsabilidad del operador aquí — std no expone TCP crudo).
+pub shareable service LabProbeAPI {
+    /// True si `address` (host:puerto) es alcanzable. Los errores de conexión
+    /// cuentan como no alcanzable (decide la capa).
+    fn reachable(address: str) -> bool;
+}
+
+/// Capa de pruebas: respuesta fija sea cual sea la dirección (puerto del
+/// `probe_fn` constante del original).
+pub layer LabProbeAPI.Fixed(move reply: bool): LabProbeAPI {
+    fn reachable(_address: str) -> bool {
+        reply
+    }
+}
+
+/// Índice del último ':' de `s` (equivalente a rpartition(":") de Python).
+priv fn last_colon(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        if s.byte(i) == 58 {
+            // ':'
+            found = .Some(i)
+        }
+        continue(i + 1)
+    }
+    found
+}
+
+/// No vacía y todos dígitos ASCII (str.isdigit de Python; plegado ASCII-only:
+/// dígitos unicode se rechazan — desviación fail-safe documentada).
+priv fn is_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+/// Comprueba que el laboratorio no puede alcanzar la producción.
+///
+/// Denegar por defecto: sin sondas, o con sondas mal formadas, el aislamiento
+/// no queda demostrado y `isolated` es False.
+pub fn check_lab_isolation(probes: Vec<LabProbe>) -> IsolationReport
+    needs { LabProbeAPI }
+{
+    let reasons: Vec<str> = Vec.new<str>()
+    let checked: u64 = 0
+    if probes.is_empty() {
+        reasons.push("sin sondas de producción configuradas: el aislamiento no se puede demostrar (denegar por defecto)")
+    }
+    for p in probes {
+        let ok: bool = match last_colon(p.address) {
+            .None => false,
+            .Some(i) => {
+                let host = p.address[..i].clone()
+                let port = p.address[i + 1..].clone()
+                host.len() > 0 && is_digits(port)
+            }
+        }
+        if !ok {
+            let msg: str = "sonda "
+            msg.push(p.name)
+            msg.push(": dirección mal formada '")
+            msg.push(p.address)
+            msg.push("'")
+            reasons.push(msg)
+        } else {
+            checked = checked + 1
+            if LabProbeAPI.reachable(p.address) {
+                let msg: str = "sonda "
+                msg.push(p.name)
+                msg.push(" (")
+                msg.push(p.address)
+                msg.push(") alcanzable: el laboratorio tiene salida")
+                reasons.push(msg)
+            }
+        }
+    }
+    let isolated = reasons.is_empty()
+    IsolationReport {
+        isolated: isolated,
+        reasons: reasons,
+        probes_checked: checked,
+    }
+}

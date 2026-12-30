@@ -1,0 +1,88 @@
+/// Emulación de adversario en el laboratorio aislado (puerto de
+/// src/mamori/purple/emulator.py).
+///
+/// Diseño: "Una herramienta externa (Atomic Red Team, Caldera o una herramienta
+/// agéntica como ARTEX, instalada como dependencia aparte) ejecuta técnicas
+/// ATT&CK concretas y registra qué lanzó y cuándo". El arsenal ofensivo NO vive
+/// en este repositorio (principio 6): aquí está el contrato (`EmulatorBackend`)
+/// como servicio — los backends reales (ART, Caldera, ARTEX) son responsabilidad
+/// del operador — y un emulador sintético de referencia, sin estado, que genera
+/// telemetría sintética para el bucle completo sin herramientas externas.
+///
+/// Adaptación: el `SyntheticEmulator` original acumulaba un log `executions`.
+/// La capa Blood es sin estado: cada lanzamiento devuelve su
+/// `TechniqueExecution` (la trazabilidad de qué se lanzó y cuándo se conserva
+/// en el valor devuelto) y el runner recolecta el log. Misma intención que el
+/// token de wazuh: el estado pasa al llamador.
+namespace mamori.purple
+
+/// Una técnica ATT&CK a emular, con pistas de detección opcionales.
+pub struct Technique {
+    /// p. ej. "T1003.002"
+    pub technique_id: str
+    pub name: str
+    /// Campos de telemetría que la técnica deja (p. ej. field
+    /// "Image|endswith", value "\\mimikatz.exe"). El orden de `detection_hints`
+    /// es el orden de inserción del dict original. El redactor de plantilla los
+    /// usa para proponer reglas; vacío = sin pistas.
+    pub detection_hints: Vec<DetectionHint>
+}
+
+/// Un campo de detección: nombre (con modificador Sigma) y valor esperado.
+pub struct DetectionHint {
+    /// p. ej. "Image|endswith"
+    pub field: str
+    /// p. ej. "\\mimikatz.exe"
+    pub value: str
+}
+
+/// Registro de qué se lanzó y cuándo (trazabilidad de la emulación).
+/// `started_at` son nanosegundos de pared (Clock.wall): equivalente
+/// informacional al float de time.time() del original.
+pub struct TechniqueExecution {
+    pub technique: Technique
+    pub host: str
+    pub started_at: i64
+    /// Telemetría que la técnica dejó en el laboratorio (documentos YAML,
+    /// equivalentes a los list[dict[str, Any]] del original).
+    pub telemetry: Vec<yaml.Doc>
+}
+
+/// Una técnica y los eventos que deja en la telemetría (fixtures del
+/// emulador sintético).
+pub struct TraceEntry {
+    pub technique_id: str
+    pub events: Vec<yaml.Doc>
+}
+
+/// Contrato de un backend de emulación (ART, Caldera, ARTEX, sintético).
+pub shareable service EmulatorBackend {
+    fn run(technique: Technique, host: str) -> TechniqueExecution;
+}
+
+/// Backend de referencia: emulación sintética sin herramientas externas.
+///
+/// `traces` mapea technique_id → eventos de telemetría que la técnica deja.
+/// Una técnica ausente del mapa (o con lista vacía) no deja rastro: es un
+/// hueco de visibilidad honesto que la matriz debe reflejar. Cada lanzamiento
+/// copia los eventos (el `dict(event)` por run del original).
+pub layer EmulatorBackend.Synthetic(move traces: Vec<TraceEntry>): EmulatorBackend
+    needs { std.sys.Clock }
+{
+    fn run(technique: Technique, host: str) -> TechniqueExecution {
+        let telemetry: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+        for entry in traces {
+            if entry.technique_id == technique.technique_id {
+                for event in entry.events {
+                    telemetry.push(event.clone())
+                }
+            }
+        }
+        TechniqueExecution {
+            technique: technique.clone(),
+            host: host.clone(),
+            started_at: std.time.wall_ns(),
+            telemetry: telemetry,
+        }
+    }
+}

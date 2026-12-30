@@ -1,0 +1,296 @@
+/// Detección y validación de reglas en el laboratorio (fases 3 y 5 del
+/// purple; puerto de src/mamori/purple/detection.py).
+///
+/// El buscador de rastros (fase 3) y el validador (fase 5) comparten el mismo
+/// evaluador: un intérprete mínimo de la especificación Sigma (selecciones con
+/// modificadores contains/startswith/endswith/equals y condiciones planas
+/// ``and``/``or``). Es una referencia honesta para el laboratorio, no un motor
+/// completo: sin paréntesis, ni negación, ni correlaciones — para eso está el
+/// motor de la organización tras la revisión humana.
+///
+/// Notas del puerto: regla y eventos son documentos YAML (``yaml.Doc``,
+/// equivalentes a los dicts parseados del original). El original stringificaba
+/// todos los valores (``str(raw)``); aquí los escalares se comparan como texto
+/// y los no escalares no coinciden (dirección fail-safe: mejor un hueco que una
+/// alerta inventada). Modificador desconocido nunca coincide (conservador,
+/// igual que el original).
+namespace mamori.purple
+
+/// Primer índice del byte `target` en `s`, o .None.
+priv fn first_byte(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        if s.byte(i) == target && found.is_none() {
+            found = .Some(i)
+        }
+        continue(i + 1)
+    }
+    found
+}
+
+/// ¿`sub` coincide con `s` a partir del byte `from`?
+priv fn byte_slice_eq(s: str, from: u64, sub: str) -> bool {
+    if from + sub.len() > s.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= sub.len() {
+            return true
+        }
+        if s.byte(from + i) != sub.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+/// Primer índice de la substring `sub` en `s`, o .None.
+priv fn first_sub(s: str, sub: str) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i + sub.len() > s.len() {
+            break
+        }
+        if byte_slice_eq(s, i, sub) {
+            return .Some(i)
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+/// ¿`s` contiene `sub` (``sub in s`` de Python)?
+priv fn contains_sub(s: str, sub: str) -> bool {
+    first_sub(s, sub).is_some()
+}
+
+/// Divide `s` por `sep` (``s.split(sep)`` de Python). En los sitios de llamada
+/// `sep` nunca es vacío; con sep vacío se devuelve la cadena entera (defensivo:
+/// evita un bucle infinito).
+priv fn split_sub(s: str, sep: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new<str>()
+    if sep.len() == 0 {
+        parts.push(s.clone())
+        return parts
+    }
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            parts.push(s[start..].clone())
+            break
+        }
+        if byte_slice_eq(s, i, sep) {
+            parts.push(s[start..i].clone())
+            start = i + sep.len()
+            continue(i + sep.len())
+        }
+        continue(i + 1)
+    }
+    parts
+}
+
+/// Evalúa ``Campo|modificador: valor`` contra un evento de telemetría.
+///
+/// Modificador desconocido → no coincide (conservador: mejor un hueco que
+/// una alerta inventada).
+priv fn field_matches(event: yaml.Doc, field_spec: str, expected: str) -> bool {
+    let root = match yaml.Doc.root_id(event) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    // split "|" en la primera aparición (Python: split("|", 1)).
+    let bar = first_byte(field_spec, 124)
+    let name = match bar {
+        .Some(i) => field_spec[..i].clone(),
+        .None => field_spec.clone(),
+    }
+    let modifier = match bar {
+        .Some(i) => field_spec[i + 1..].clone(),
+        .None => "equals",
+    }
+    name = name.trim()
+    let val_id = match yaml.Doc.get(event, root, name) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let value = match yaml.Doc.as_str(event, val_id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if modifier == "contains" {
+        return contains_sub(value, expected)
+    }
+    if modifier == "startswith" {
+        return value.starts_with(expected)
+    }
+    if modifier == "endswith" {
+        return value.ends_with(expected)
+    }
+    if modifier == "equals" {
+        return value == expected
+    }
+    false
+}
+
+/// Una selección coincide con un evento si cumple TODOS sus campos. La
+/// selección pertenece a la cinta del documento de la regla; el evento se
+/// evalúa contra sus campos (los NodeIds son específicos de su documento).
+priv fn selection_hits(rule: yaml.Doc, sel: yaml.NodeId, event: yaml.Doc) -> bool {
+    if yaml.Doc.kind(rule, sel) != .Map {
+        return false
+    }
+    let pairs = yaml.Doc.pair_count(rule, sel)
+    if pairs == 0 {
+        return false
+    }
+    for i in 0..pairs {
+        let key_id = match yaml.Doc.at(rule, sel, 2 * i) {
+            .Some(id) => id,
+            .None => return false,
+        }
+        let field_spec = match yaml.Doc.as_str(rule, key_id) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        let val_id = match yaml.Doc.at(rule, sel, 2 * i + 1) {
+            .Some(id) => id,
+            .None => return false,
+        }
+        let expected = match yaml.Doc.as_str(rule, val_id) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        if !field_matches(event, field_spec, expected) {
+            return false
+        }
+    }
+    true
+}
+
+/// ¿La selección llamada `name` golpea `event`? (selección ausente = vacía =
+/// no golpea, igual que selections.get(name, {}) del original).
+priv fn selection_named(
+    rule: yaml.Doc,
+    names: Vec<str>,
+    sels: Vec<yaml.NodeId>,
+    name: str,
+    event: yaml.Doc,
+) -> bool {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return selection_hits(rule, sels[i], event)
+        }
+    }
+    false
+}
+
+/// Evalúa la condición contra UN evento (semántica Sigma: cada selección se
+/// evalúa sobre el mismo evento; nada de coincidencias divididas entre
+/// eventos distintos).
+priv fn condition_hits(
+    rule: yaml.Doc,
+    event: yaml.Doc,
+    condition: str,
+    names: Vec<str>,
+    sels: Vec<yaml.NodeId>,
+) -> bool {
+    if contains_sub(condition, " and ") {
+        for name in split_sub(condition, " and ") {
+            let trimmed = name.trim()
+            if !selection_named(rule, names, sels, trimmed, event) {
+                return false
+            }
+        }
+        return true
+    }
+    if contains_sub(condition, " or ") {
+        for name in split_sub(condition, " or ") {
+            let trimmed = name.trim()
+            if selection_named(rule, names, sels, trimmed, event) {
+                return true
+            }
+        }
+        return false
+    }
+    selection_named(rule, names, sels, condition.trim(), event)
+}
+
+/// True si la regla Sigma genera alerta sobre `events` (referencia lab).
+///
+/// Soporta condiciones planas: ``selection``, ``a and b``, ``a or b``.
+pub fn rule_matches(rule: yaml.Doc, events: Vec<yaml.Doc>) -> bool {
+    let root = match yaml.Doc.root_id(rule) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let detection = match yaml.Doc.get(rule, root, "detection") {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if yaml.Doc.kind(rule, detection) != .Map {
+        return false
+    }
+    let cond_id = match yaml.Doc.get(rule, detection, "condition") {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let condition = match yaml.Doc.as_str(rule, cond_id) {
+        .Some(s) => s.trim(),
+        .None => return false,
+    }
+    if condition.len() == 0 {
+        return false
+    }
+    // Selecciones: todos los hijos de detection menos "condition"
+    // (dict comprehension del original).
+    let names: Vec<str> = Vec.new<str>()
+    let sels: Vec<yaml.NodeId> = Vec.new<yaml.NodeId>()
+    let pairs = yaml.Doc.pair_count(rule, detection)
+    for i in 0..pairs {
+        let key_id = match yaml.Doc.at(rule, detection, 2 * i) {
+            .Some(id) => id,
+            .None => return false,
+        }
+        let key = match yaml.Doc.as_str(rule, key_id) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        if key != "condition" {
+            let val_id = match yaml.Doc.at(rule, detection, 2 * i + 1) {
+                .Some(id) => id,
+                .None => return false,
+            }
+            names.push(key)
+            sels.push(val_id)
+        }
+    }
+    for event in events {
+        if condition_hits(rule, event, condition, names, sels) {
+            return true
+        }
+    }
+    false
+}
+
+/// Buscador de rastros: ¿la telemetría contiene rastros de la técnica?
+pub shareable service DetectionBackend {
+    fn search(technique: Technique, telemetry: Vec<yaml.Doc>) -> bool;
+}
+
+/// Detección base: ¿alguna regla del conjunto ya alerta sobre la técnica?
+///
+/// Con el conjunto de reglas vigente del laboratorio (antes de que purple
+/// proponga nuevas), una técnica no detectada por este buscador es un hueco de
+/// visibilidad real.
+pub layer DetectionBackend.RuleSet(move rules: Vec<yaml.Doc>): DetectionBackend {
+    fn search(_technique: Technique, telemetry: Vec<yaml.Doc>) -> bool {
+        for rule in rules {
+            if rule_matches(rule, telemetry) {
+                return true
+            }
+        }
+        false
+    }
+}

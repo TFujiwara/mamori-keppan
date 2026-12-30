@@ -1,0 +1,210 @@
+/// Sesión purple: el bucle completo en el laboratorio aislado (puerto de
+/// src/mamori/purple/runner.py).
+///
+/// Fases (documento de diseño, "Modo purple team"):
+///
+/// 0. **Aislamiento** — salvaguarda de arranque: sin aislamiento demostrado no
+///    se ejecuta nada (``LabIsolationError``).
+/// 1. **Emulación** — cada técnica se lanza y se registra qué se lanzó y
+///    cuándo.
+/// 2. **Detección** — el buscador base intenta encontrar rastros; lo que no
+///    encuentra es un hueco de visibilidad.
+/// 3. **Ingeniería** — por cada hueco, el redactor propone un borrador Sigma
+///    (``status: test``); nunca se despliega nada (revisión humana).
+/// 4. **Validación** — re-emulación con la regla activa: debe alertar, y el
+///    entorno limpio (línea base sin ataque) no debe generar falsos positivos.
+/// 5. **Informe** — matriz de cobertura Markdown.
+///
+/// El modo purple vive fuera del núcleo: el núcleo no lo importa nunca.
+///
+/// Adaptaciones del puerto:
+/// - Los backends del original (emulador, buscador, redactor, sonda) se
+///   inyectan como servicios (``provide``), igual que LLM — la sesión solo
+///   guarda datos del laboratorio.
+/// - El validador Sigma es una función pura (``validate_rule``): no hace falta
+///   una instancia de adaptador (el campo ``sigma`` del original desaparece;
+///   ``list_rules`` lo llama quien quiera verificar que ``rules/`` quedó
+///   intacto).
+namespace mamori.purple
+
+/// El laboratorio no demostró aislamiento: el purple se niega a arrancar.
+pub enum LabIsolationError {
+    /// Negativa a arrancar con la lista de motivos.
+    Refused { detail: str }
+}
+
+/// Regla borrada y su técnica (fase 3 → fase 4).
+pub struct DraftedRule {
+    pub technique: Technique
+    pub rule: yaml.Doc
+}
+
+/// Resultado de la sesión: matriz + markdown + diagnóstico.
+pub struct PurpleReport {
+    pub matrix: CoverageMatrix
+    pub markdown: str
+    pub isolation_reasons: Vec<str>
+    pub emulated: u64
+    pub gaps_found: u64
+    pub rules_proposed: u64
+    pub validated: u64
+}
+
+/// Ejecuta el bucle purple sobre un laboratorio ya demostrado aislado.
+pub struct PurpleSession {
+    /// Sondas de producción que el laboratorio no debe poder alcanzar.
+    pub lab_probes: Vec<LabProbe>
+    pub lab_host: str
+    /// Telemetría del entorno SIN ataque: la regla validada no debe alertar
+    /// aquí.
+    pub clean_baseline: Vec<yaml.Doc>
+}
+
+/// Técnica por id (dict ``by_id`` del original). Las filas siempre salen de
+/// técnicas, así que .None es inesperado; defensivamente: sin borrador (el
+/// hueco queda).
+priv fn find_technique(techniques: Vec<Technique>, technique_id: str) -> Option<Technique> {
+    for i in 0..techniques.len() {
+        if techniques[i].technique_id == technique_id {
+            return .Some(techniques[i].clone())
+        }
+    }
+    .None
+}
+
+/// Registro de ejecución por id de técnica (dict ``executions`` del original).
+priv fn find_execution(
+    executions: Vec<TechniqueExecution>,
+    technique_id: str,
+) -> Option<TechniqueExecution> {
+    for i in 0..executions.len() {
+        if executions[i].technique.technique_id == technique_id {
+            return .Some(executions[i].clone())
+        }
+    }
+    .None
+}
+
+/// Ejecuta el bucle purple completo sobre ``techniques``.
+pub fn PurpleSession.run(
+    session: PurpleSession,
+    techniques: Vec<Technique>,
+) -> PurpleReport
+    needs { EmulatorBackend, DetectionBackend, RuleDrafter, LabProbeAPI }
+    fails {
+        LabIsolationError,
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+    }
+{
+    let matrix = CoverageMatrix.new()
+    // ── Fase 0: salvaguarda de aislamiento ────────────────────────────────
+    let isolation = check_lab_isolation(session.lab_probes)
+    if !isolation.isolated {
+        let detail: str = "el modo purple se niega a arrancar: "
+        detail.push(std.text.join(isolation.reasons, "; "))
+        fail LabIsolationError.Refused { detail: detail }
+    }
+    // ── Fase 1: emulación (qué se lanzó y cuándo) ────────────────────────
+    let executions: Vec<TechniqueExecution> = Vec.new<TechniqueExecution>()
+    for t in techniques {
+        let execution = EmulatorBackend.run(t, session.lab_host)
+        executions.push(execution)
+        matrix.record_execution(t.technique_id, t.name)
+    }
+    // ── Fase 2: detección base → huecos de visibilidad ───────────────────
+    for i in 0..techniques.len() {
+        let detected = DetectionBackend.search(techniques[i], executions[i].telemetry)
+        matrix.record_detection(techniques[i].technique_id, detected)
+    }
+    // ── Fase 3: ingeniería de detección sobre los huecos ─────────────────
+    let gaps = matrix.gaps()
+    let drafted: Vec<DraftedRule> = Vec.new<DraftedRule>()
+    for gi in gaps {
+        let tid = matrix.rows[gi].technique_id.clone()
+        let telemetry = match find_execution(executions, tid) {
+            .Some(e) => e.telemetry,
+            .None => Vec.new<yaml.Doc>(),
+        }
+        let rule = match find_technique(techniques, tid) {
+            .Some(t) => RuleDrafter.draft(t, telemetry)?,
+            .None => Option.None<yaml.Doc>,
+        }
+        match rule {
+            .None => {
+                matrix.rows[gi].notes.push("sin borrador posible (sin pistas o respuesta inválida)")
+            }
+            .Some(doc) => {
+                // Salvaguarda: el borrador debe ser válido y salir como test.
+                let accepted = match yaml.Doc.root_id(doc) {
+                    .None => false,
+                    .Some(root) => {
+                        let problems = mamori.adapters.sigma.validate_rule(doc, root)
+                        if !problems.is_empty() {
+                            false
+                        } else {
+                            let status = match yaml.Doc.get(doc, root, "status") {
+                                .Some(sid) => yaml.Doc.as_str(doc, sid),
+                                .None => Option.None<str>,
+                            }
+                            match status {
+                                .Some(s) => s == "test",
+                                .None => false,
+                            }
+                        }
+                    }
+                }
+                if accepted {
+                    matrix.record_rule(tid, doc)
+                    // La técnica origen siempre existe (la fila salió de una
+                    // técnica); el lookup repetido evita depender de si la
+                    // match anterior consumió `technique`.
+                    match find_technique(techniques, tid) {
+                        .Some(t) => drafted.push(DraftedRule { technique: t.clone(), rule: doc }),
+                        .None => (),
+                    }
+                } else {
+                    matrix.rows[gi].notes.push("borrador rechazado (inválido o no 'test')")
+                }
+            }
+        }
+    }
+    // ── Fase 4: validación (re-emulación + control de falsos positivos) ──
+    for d in drafted {
+        let reexecution = EmulatorBackend.run(d.technique, session.lab_host)
+        let alerts = rule_matches(d.rule, reexecution.telemetry)
+        let false_positive = rule_matches(d.rule, session.clean_baseline)
+        let tid = d.technique.technique_id.clone()
+        if false_positive {
+            matrix.record_validation(tid, false, "falso positivo sobre el entorno limpio: no validada")
+        } else {
+            let note = if alerts { "" } else { "la regla no alertó en la re-emulación" }
+            matrix.record_validation(tid, alerts, note)
+        }
+    }
+    // Técnicas cubiertas por la detección base ya están cubiertas.
+    for i in 0..matrix.rows.len() {
+        if matrix.rows[i].detected && matrix.rows[i].rule.is_none() {
+            matrix.rows[i].validated = true
+        }
+    }
+    let markdown = CoverageMatrix.to_markdown(matrix)
+    let gaps_found = gaps.len()
+    let validated_count: u64 = 0
+    for i in 0..matrix.rows.len() {
+        if matrix.rows[i].validated {
+            validated_count = validated_count + 1
+        }
+    }
+    PurpleReport {
+        matrix: matrix,
+        markdown: markdown,
+        isolation_reasons: isolation.reasons,
+        emulated: techniques.len(),
+        gaps_found: gaps_found,
+        rules_proposed: drafted.len(),
+        validated: validated_count,
+    }
+}

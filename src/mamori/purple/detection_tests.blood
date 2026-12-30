@@ -1,0 +1,87 @@
+/// Tests del evaluador de reglas (puerto de TestRuleMatching de
+/// tests/test_purple.py) y del detector base. Regla y eventos son documentos
+/// YAML (equivalentes a los dicts parseados del original).
+namespace mamori.purple
+
+const BASELINE_RULE: str = "title: Psexec execution\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    Image|endswith: '\\psexec.exe'\n  condition: selection\n"
+
+priv fn doc_of(text: str) -> yaml.Doc fails { yaml.Error } {
+    yaml.parse(text)?
+}
+
+test "detection: modificadores de campo" {
+    let event = doc_of("Image: C:\\mimikatz.exe\nCommandLine: 'sekurlsa::logonpasswords'\n")?
+    let events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    events.push(event.clone())
+    // endswith
+    let r1 = doc_of("detection:\n  selection:\n    Image|endswith: '.exe'\n  condition: selection\n")?
+    assert rule_matches(r1, events)
+    // contains
+    let r2 = doc_of("detection:\n  selection:\n    CommandLine|contains: 'sekurlsa'\n  condition: selection\n")?
+    assert rule_matches(r2, events)
+    // startswith que no coincide
+    let r3 = doc_of("detection:\n  selection:\n    Image|startswith: 'D:\\'\n  condition: selection\n")?
+    assert !rule_matches(r3, events)
+    // equals (sin modificador)
+    let r4 = doc_of("detection:\n  selection:\n    Image: 'C:\\mimikatz.exe'\n  condition: selection\n")?
+    assert rule_matches(r4, events)
+}
+
+test "detection: condiciones and/or (semántica Sigma: mismo evento)" {
+    let ev1 = doc_of("Image: a.exe\nCommandLine: x\n")?
+    let ev2 = doc_of("Image: b.exe\nCommandLine: y\n")?
+    let one: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    one.push(ev1.clone())
+    let both: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    both.push(ev1.clone())
+    both.push(ev2.clone())
+    let rule_and = doc_of("detection:\n  s1:\n    Image|endswith: a.exe\n  s2:\n    CommandLine: y\n  condition: s1 and s2\n")?
+    assert !rule_matches(rule_and, one)
+    // ninguna evento cumple ambos (sin coincidencias divididas)
+    assert !rule_matches(rule_and, both)
+    let rule_or = doc_of("detection:\n  s1:\n    Image|endswith: a.exe\n  s2:\n    Image|endswith: b.exe\n  condition: s1 or s2\n")?
+    assert rule_matches(rule_or, one)
+}
+
+test "detection: modificador desconocido nunca coincide" {
+    let event = doc_of("Image: x.exe\n")?
+    let events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    events.push(event)
+    let rule = doc_of("detection:\n  selection:\n    Image|regex: '.*'\n  condition: selection\n")?
+    assert !rule_matches(rule, events)
+}
+
+test "detection: telemetría vacía nunca coincide" {
+    let rule = doc_of("detection:\n  selection:\n    Image|endswith: '.exe'\n  condition: selection\n")?
+    assert !rule_matches(rule, Vec.new<yaml.Doc>())
+}
+
+test "detection: regla mal formada nunca coincide" {
+    let event = doc_of("Image: x\n")?
+    let events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    events.push(event)
+    let sin_detections = doc_of("title: sin detection\n")?
+    assert !rule_matches(sin_detections, events)
+    let condition_vacia = doc_of("detection:\n  selection:\n    Image: x\n  condition: ''\n")?
+    assert !rule_matches(condition_vacia, events)
+}
+
+test "detection: el detector base cubre psexec pero no mimikatz" {
+    let baseline: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+    baseline.push(doc_of(BASELINE_RULE)?)
+    provide { DetectionBackend.RuleSet(baseline) } {
+        let t = Technique {
+            technique_id: "T1003.002",
+            name: "LSASS Memory",
+            detection_hints: Vec.new<DetectionHint>(),
+        }
+        let mimi = doc_of("Image: C:\\Users\\Public\\mimikatz.exe\nCommandLine: 'mimikatz.exe \"sekurlsa::logonpasswords\"'\n")?
+        let mimi_events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+        mimi_events.push(mimi)
+        assert !DetectionBackend.search(t, mimi_events)
+        let psexec = doc_of("Image: C:\\Tools\\psexec.exe\nCommandLine: psexec.exe \\\\lab-pc cmd\n")?
+        let psexec_events: Vec<yaml.Doc> = Vec.new<yaml.Doc>()
+        psexec_events.push(psexec)
+        assert DetectionBackend.search(t, psexec_events)
+    }
+}

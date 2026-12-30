@@ -14,8 +14,12 @@ del autor antes del primer commit público.
 - [x] **Declaración defensiva:** el repositorio no contiene capacidades
       ofensivas; el arsenal de emulación (Atomic Red Team, Caldera, ARTEX) es
       dependencia externa, nunca código del framework.
-- [x] **CI** (`.github/workflows/ci.yml`): ruff, mypy, batería obligatoria
-      `tests/injection`, suite completa y análisis de dependencias (`pip-audit`).
+- [x] **Verificación local** (`blood check`, `blood test`, `blood lint`):
+      suite Blood completa + batería obligatoria de inyección espejada
+      (`src/mamori/injection/`). La CI de GitHub (`.github/workflows/ci.yml`:
+      ruff, mypy, batería `tests/injection`, suite completa, `pip-audit`)
+      vive en el repo Python; la CI de este repo queda pendiente de decidir
+      el instalador de blood en runners (no se inventa uno no verificable).
 - [x] **Plugins firmados:** manifiesto + firma HMAC-SHA256 con clave del
       operador; denegar por defecto; el código de un plugin rechazado no se
       importa nunca (`src/mamori/plugins/`, `docs/writing-an-adapter.md`).

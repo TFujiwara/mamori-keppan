@@ -4,8 +4,8 @@ Si has encontrado una vulnerabilidad en Mamori, por favor repórtala de forma pr
 
 ## Canales
 
-- **Email:** security@mamori.dev (placeholder — configurar antes de publicar)
-- **GitHub Security Advisory:** [Report a vulnerability](https://github.com/USERNAME/mamori/security/advisories/new)
+- **Email:** cgarciaquevedo94@gmail.com
+- **GitHub Security Advisory:** [Report a vulnerability](https://github.com/TFujiwara/mamori-keppan/security/advisories/new)
 
 ## Qué incluir
 

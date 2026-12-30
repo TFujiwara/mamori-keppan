@@ -65,16 +65,17 @@ del autor antes del primer commit público.
       `mamori.xyz` (whitepaper de smart contracts) y un proyecto homónimo en
       DevPost también existen; `mamori.dev` resuelve pero sin página visible
       (no se puede confirmar disponibilidad). El nombre queda fijo
-      (`mamori`); decide el usuario de GitHub, el dominio y el correo de
-      contacto.
+      (`mamori`); usuario de GitHub resuelto (`TFujiwara`, repos públicos) y
+      correo de contacto resuelto; queda el dominio.
 - [ ] **Batería de inyección contra modelo real:** la batería obligatoria
       (`tests/injection/`, espejo en `src/mamori/injection/`) corre con LLM
       de prueba determinista; el entorno de desarrollo **no tiene Ollama
       instalado** (comprobado 2026-12-30), así que la batería contra un
       modelo real queda pendiente de entorno con Ollama u OpenAI activo.
-- [ ] **Rellenar placeholders de SECURITY.md:** el email de contacto
-      (`security@mamori.dev`) y el `USERNAME` de GitHub son marcadores;
-      depende de la decisión de dominio/usuario de arriba.
+- [x] **Rellenar placeholders de SECURITY.md:** hecho (2026-12-30). Email de
+      contacto `cgarciaquevedo94@gmail.com` y `USERNAME` resuelto a `TFujiwara`
+      (SECURITY.md y CONTRIBUTING.md); el dominio sigue pendiente pero ya no
+      bloquea estos placeholders.
 - [x] **Identidad de git:** resuelta (2026-12-30). Identidad fija
       `Cristian Garcia Quevedo <TFujiwara@users.noreply.github.com>`; historial
       entero reescrito con `git filter-repo --mailmap` (árbol intacto). Remoto

@@ -12,8 +12,8 @@
 
 ```bash
 # Clona el repositorio
-git clone https://github.com/USERNAME/mamori.git
-cd mamori
+git clone https://github.com/TFujiwara/mamori-keppan.git
+cd mamori-keppan
 
 # Crea el entorno virtual
 python -m venv .venv

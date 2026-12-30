@@ -75,8 +75,8 @@ del autor antes del primer commit público.
 - [ ] **Rellenar placeholders de SECURITY.md:** el email de contacto
       (`security@mamori.dev`) y el `USERNAME` de GitHub son marcadores;
       depende de la decisión de dominio/usuario de arriba.
-- [ ] **Identidad de git:** el commit inicial usa una identidad local de
-      marcador (`Mamori (identidad pendiente de autor)`). Antes del primer
-      push: `git config user.name/user.email` con tu identidad real y
-      `git commit --amend --reset-author --no-edit` (repo local, sin remoto:
-      reversible).
+- [x] **Identidad de git:** resuelta (2026-12-30). Identidad fija
+      `Cristian Garcia Quevedo <TFujiwara@users.noreply.github.com>`; historial
+      entero reescrito con `git filter-repo --mailmap` (árbol intacto). Remoto
+      `github.com/TFujiwara/mamori-keppan` (público): `main` subido,
+      `origin/main` en seguimiento y en sincronía.

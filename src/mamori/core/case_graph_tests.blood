@@ -1,0 +1,159 @@
+/// Tests del grafo del caso (puerto de tests/test_case_graph.py).
+///
+/// MemFs: sin disco. Clock.Test + Random.Fixed + store_id(seq): ids únicos
+/// deterministas.
+namespace mamori.core
+
+test "graph: create_case y get_case" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        let case = g.create_case("case-001", "Investigar host-01", Vec.new<str>())?
+        assert case.id == "case-001"
+        assert case.node_type == NODE_TYPE_CASE
+        assert case.source_agent == "system"
+        assert case.parent_hash == ZERO_HASH
+        let found = g.get_case("case-001")?
+        assert found.is_some()
+        let missing = g.get_case("inexistente")?
+        assert missing.is_none()
+    }
+}
+
+test "graph: add_node encadena procedencia" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        let case = g.create_case("case-001", "obj", Vec.new<str>())?
+        let n1 = g.add_node(NODE_TYPE_ALERT, "{\"ip\": \"10.0.0.1\"}", "reader")?
+        let n2 = g.add_node(NODE_TYPE_HOST, "{\"name\": \"host-01\"}", "engineer", Option.Some("velociraptor"))?
+        // Cada nodo cuelga del chain_hash del anterior.
+        assert n1.parent_hash == case.chain_hash
+        assert n2.parent_hash == n1.chain_hash
+        assert n1.node_hash != n2.node_hash
+        assert g.verify_chain(n1.id)?
+        assert g.verify_chain(n2.id)?
+    }
+}
+
+test "graph: query_nodes filtra por tipo y agente" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        g.create_case("case-001", "obj", Vec.new<str>())?
+        g.add_node(NODE_TYPE_ALERT, "{}", "reader")?
+        g.add_node(NODE_TYPE_HOST, "{}", "engineer")?
+        let alerts = g.query_nodes(Option.Some(NODE_TYPE_ALERT))?
+        assert alerts.len() == 1
+        let by_agent = g.query_nodes(Option.None, Option.Some("engineer"))?
+        assert by_agent.len() == 1
+        assert by_agent[0].node_type == NODE_TYPE_HOST
+        let all = g.query_nodes()?
+        assert all.len() == 3
+    }
+}
+
+test "graph: add_edge valida claves foráneas" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        g.create_case("case-001", "obj", Vec.new<str>())?
+        let alert = g.add_node(NODE_TYPE_ALERT, "{}", "reader")?
+        let host = g.add_node(NODE_TYPE_HOST, "{}", "reader")?
+        let edge = g.add_edge(EdgeSpec {
+            source_id: alert.id.clone(),
+            target_id: host.id.clone(),
+            relation: "evidencia de",
+            agent: "reader",
+        })?
+        assert edge.relation == "evidencia de"
+        assert edge.source_id == alert.id
+        // Extremo inexistente: denegar por defecto (MissingNode).
+        let outcome = try {
+            g.add_edge(EdgeSpec {
+                source_id: alert.id.clone(),
+                target_id: "no-existe",
+                relation: "x",
+                agent: "reader",
+            })?
+            "ok"
+        } catch {
+            StoreError.MissingNode { .. } => "missing",
+            _ => ?,
+        }
+        assert outcome == "missing"
+    }
+}
+
+test "graph: get_related sigue aristas salientes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        g.create_case("case-001", "obj", Vec.new<str>())?
+        let alert = g.add_node(NODE_TYPE_ALERT, "{}", "reader")?
+        let host = g.add_node(NODE_TYPE_HOST, "{}", "reader")?
+        let proc = g.add_node(NODE_TYPE_PROCESS, "{}", "reader")?
+        g.add_edge(EdgeSpec {
+            source_id: alert.id.clone(),
+            target_id: host.id.clone(),
+            relation: "afecta a",
+            agent: "reader",
+        })?
+        g.add_edge(EdgeSpec {
+            source_id: alert.id.clone(),
+            target_id: proc.id.clone(),
+            relation: "ejecutó",
+            agent: "reader",
+        })?
+        g.add_edge(EdgeSpec {
+            source_id: alert.id.clone(),
+            target_id: host.id.clone(),
+            relation: "ejecutó",
+            agent: "reader",
+        })?
+        let all = g.get_related(alert.id)?
+        assert all.len() == 2
+        let exec = g.get_related(alert.id, Option.Some("ejecutó"))?
+        assert exec.len() == 2
+        let affected = g.get_related(alert.id, Option.Some("afecta a"))?
+        assert affected.len() == 1
+        assert affected[0].node_type == NODE_TYPE_HOST
+        let inbound = g.get_related(host.id)?
+        assert inbound.len() == 0
+    }
+}
+
+test "graph: verify_chain detecta manipulación" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+        g.create_case("case-001", "obj", Vec.new<str>())?
+        let n1 = g.add_node(NODE_TYPE_ALERT, "{}", "reader")?
+        let n2 = g.add_node(NODE_TYPE_HOST, "{}", "reader")?
+        assert g.verify_chain(n2.id)?
+        // Manipulación: reescribir el data de n1 sin recalcular sus hashes.
+        let nodes = load_nodes(g.nodes_path)?
+        let text = ""
+        for n in nodes {
+            if n.id == n1.id {
+                let mutated = CaseNode {
+                    seq: n.seq,
+                    id: n.id.clone(),
+                    node_type: n.node_type.clone(),
+                    data: "{\"ip\": \"10.9.9.9\"}",
+                    source_agent: n.source_agent.clone(),
+                    source_tool: n.source_tool.clone(),
+                    source_query: n.source_query.clone(),
+                    source_raw_ref: n.source_raw_ref.clone(),
+                    created_at: n.created_at.clone(),
+                    model_used: n.model_used.clone(),
+                    parent_hash: n.parent_hash.clone(),
+                    node_hash: n.node_hash.clone(),
+                    chain_hash: n.chain_hash.clone(),
+                }
+                text.push(std.json.encode(mutated))
+            } else {
+                text.push(std.json.encode(n))
+            }
+            text.push("\n")
+        }
+        std.sys.Fs.write(g.nodes_path, std.bytes.of_str(text))?
+        assert !g.verify_chain(n2.id)?
+        // Desde n1 la cadena tampoco cuadra: su propio hash ya no cuadra.
+        assert !g.verify_chain(n1.id)?
+    }
+}

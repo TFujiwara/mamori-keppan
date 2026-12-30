@@ -1,0 +1,118 @@
+/// Tests del log de auditoría (puerto de la sección audit de la suite Python).
+///
+/// MemFs: sin disco. Clock.Test: timestamps deterministas. Random.Fixed +
+/// store_id(seq): ids únicos aun con azar fijo (la parte seq garantiza la
+/// unicidad dentro del almacén).
+namespace mamori.core
+
+test "audit: registra y verifica la cadena" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        let e1 = log.record("agent", "triage")?
+        let e2 = log.record(
+            "operator",
+            "approve",
+            Option.Some("host-01"),
+            Option.Some("riesgo bajo"),
+            Option.Some("approved"),
+            Option.Some("ana"),
+        )?
+        // Encadenado: cada entrada lleva el hash de la anterior.
+        assert e1.prev_hash == ZERO_HASH
+        assert e2.prev_hash == e1.entry_hash
+        assert e1.id != e2.id
+        assert log.verify_chain()?
+    }
+}
+
+test "audit: entries_for filtra por objetivo en orden" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        log.record("agent", "isolate", Option.Some("host-01"))?
+        log.record("agent", "block", Option.Some("host-02"))?
+        log.record("agent", "isolate", Option.Some("host-01"))?
+        let entries = log.entries_for("host-01")?
+        assert entries.len() == 2
+        assert entries[0].action == "isolate"
+        assert entries[1].seq == 2
+    }
+}
+
+test "audit: entrada con encadenado roto se detecta" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        log.record("agent", "triage")?
+        // Forja: entrada con prev_hash que no corresponde a la cadena real.
+        let forged = AuditEntry {
+            seq: 1,
+            id: "forjada",
+            timestamp: "2020-01-01T00:00:00Z",
+            actor: "attacker",
+            action: "isolate",
+            target: Option.None,
+            detail: Option.None,
+            decision: Option.None,
+            approver: Option.None,
+            prev_hash: ZERO_HASH,
+            entry_hash: "cualquier-cosa",
+            signature: Option.None,
+        }
+        append_line(log.path, std.json.encode(forged))?
+        assert !log.verify_chain()?
+    }
+}
+
+test "audit: firma HMAC autentica (sin clave no se forja)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let key = std.bytes.of_str("clave-del-operador")
+        let log = AuditLog { path: "audit.jsonl", signing_key: Option.Some(key) }
+        let e1 = log.record("agent", "triage")?
+        assert e1.signature.is_some()
+        assert log.verify_chain()?
+        // Atacante con escritura en el almacén pero SIN la clave: puede
+        // encadenar y hashear (sha256 es público) pero no firmar. Entrada
+        // con cadena y hash válidos pero firma ajena → rechazada.
+        let payload = AuditPayload {
+            ts: "2020-01-01T00:00:00Z",
+            actor: "attacker",
+            action: "isolate",
+            target: Option.None,
+            detail: Option.None,
+            decision: Option.None,
+            approver: Option.None,
+            prev: e1.entry_hash.clone(),
+        }
+        let forged = AuditEntry {
+            seq: 1,
+            id: "forjada",
+            timestamp: "2020-01-01T00:00:00Z",
+            actor: "attacker",
+            action: "isolate",
+            target: Option.None,
+            detail: Option.None,
+            decision: Option.None,
+            approver: Option.None,
+            prev_hash: e1.entry_hash.clone(),
+            entry_hash: sha256_hex(std.json.encode(payload)),
+            signature: Option.Some("firma-falsa"),
+        }
+        append_line(log.path, std.json.encode(forged))?
+        assert !log.verify_chain()?
+    }
+}
+
+test "audit: línea corrupta es StoreError (denegar por defecto)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        log.record("agent", "triage")?
+        append_line(log.path, "esto-no-es-json")?
+        let outcome = try {
+            log.verify_chain()?
+            "ok"
+        } catch {
+            StoreError.CorruptLine { .. } => "corrupt",
+            _ => ?,
+        }
+        assert outcome == "corrupt"
+    }
+}

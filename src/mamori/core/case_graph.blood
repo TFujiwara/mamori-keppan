@@ -1,0 +1,408 @@
+/// Grafo del caso: memoria compartida con procedencia (puerto de
+/// src/mamori/core/case_graph.py).
+///
+/// Cada nodo almacena qué agente lo creó, qué herramienta usó, la consulta
+/// exacta, el resultado bruto (como referencia a datos), la marca de tiempo y
+/// el modelo; las aristas llevan relación y procedencia. La cadena hash
+/// (parent_hash → node_hash → chain_hash) da evidencia de manipulación:
+/// alterar un nodo rompe su auto-consistencia y todos los eslabones
+/// siguientes.
+///
+/// El puerto sustituye SQLite por dos JSONL append-only (nodos y aristas):
+/// el grafo del original ya era de solo añadir en la práctica (v0.4: el grafo
+/// guarda la propuesta inmutable; el estado vivo se deriva del log firmado).
+namespace mamori.core
+
+// Tipos de nodo (mismas constantes que el original).
+pub const NODE_TYPE_CASE: str = "case"
+pub const NODE_TYPE_ALERT: str = "alert"
+pub const NODE_TYPE_HOST: str = "host"
+pub const NODE_TYPE_ACCOUNT: str = "account"
+pub const NODE_TYPE_PROCESS: str = "process"
+pub const NODE_TYPE_ARTIFACT: str = "artifact"
+pub const NODE_TYPE_INDICATOR: str = "indicator"
+pub const NODE_TYPE_MITRE: str = "technique"
+pub const NODE_TYPE_HYPOTHESIS: str = "hypothesis"
+pub const NODE_TYPE_ACTION: str = "action"
+/// Borrador de regla Sigma (agente de detecciones).
+pub const NODE_TYPE_RULE: str = "rule"
+
+/// Nodo del grafo con procedencia completa (una línea JSONL).
+@derive(std.Json)
+pub struct CaseNode {
+    pub seq: u64
+    pub id: str
+    pub node_type: str
+    /// Campos propios del tipo: JSON serializado como dato opaco.
+    pub data: str
+    pub source_agent: str
+    pub source_tool: Option<str>
+    pub source_query: Option<str>
+    pub source_raw_ref: Option<str>
+    pub created_at: str
+    pub model_used: Option<str>
+    pub parent_hash: str
+    pub node_hash: str
+    pub chain_hash: str
+}
+
+/// Arista con relación y procedencia (una línea JSONL).
+@derive(std.Json)
+pub struct CaseEdge {
+    pub seq: u64
+    pub id: str
+    pub source_id: str
+    pub target_id: str
+    pub relation: str
+    pub source_agent: str
+    pub source_tool: Option<str>
+    pub created_at: str
+}
+
+/// Payload hasheado del nodo (orden de campos fijado por la declaración;
+/// serialización canónica propia del puerto, como AuditPayload).
+@derive(std.Json)
+pub struct NodeHashPayload {
+    pub id: str
+    pub kind: str
+    pub data: str
+    pub agent: str
+    pub tool: Option<str>
+    pub query: Option<str>
+    pub created: str
+}
+
+/// Datos del caso que serializa create_case como data del nodo.
+@derive(std.Json)
+pub struct CaseData {
+    pub case_id: str
+    pub objective: str
+    pub scope: Vec<str>
+    pub status: str
+}
+
+/// Acceso al grafo del caso (JSONL append-only de nodos y aristas).
+pub struct CaseGraph {
+    pub nodes_path: str
+    pub edges_path: str
+}
+
+/// Carga y decodifica todos los nodos. Denegar por defecto: una línea
+/// ilegible es CorruptLine.
+priv fn load_nodes(path: str) -> Vec<CaseNode>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let lines = load_lines(path)?
+    let out = Vec.new<CaseNode>()
+    for line in lines {
+        let decoded = try std.json.decode<CaseNode>(line)
+        let n = match decoded {
+            .Ok(n) => n,
+            .Err(_) => fail StoreError.CorruptLine { detail: "nodo del grafo ilegible" },
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// Carga y decodifica todas las aristas.
+priv fn load_edges(path: str) -> Vec<CaseEdge>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let lines = load_lines(path)?
+    let out = Vec.new<CaseEdge>()
+    for line in lines {
+        let decoded = try std.json.decode<CaseEdge>(line)
+        let e = match decoded {
+            .Ok(e) => e,
+            .Err(_) => fail StoreError.CorruptLine { detail: "arista del grafo ilegible" },
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// Hash propio del nodo: sha256 del payload canónico (id, tipo, data,
+/// agente, herramienta, consulta, creado) — fiel a _compute_hash.
+pub fn node_self_hash(n: CaseNode) -> str {
+    let payload = NodeHashPayload {
+        id: n.id.clone(),
+        kind: n.node_type.clone(),
+        data: n.data.clone(),
+        agent: n.source_agent.clone(),
+        tool: n.source_tool.clone(),
+        query: n.source_query.clone(),
+        created: n.created_at.clone(),
+    }
+    sha256_hex(std.json.encode(payload))
+}
+
+/// Hash de cadena: sha256(parent + propio) — fiel a _hash(parent, node_hash).
+pub fn chain_hash_of(parent: str, node_hash: str) -> str {
+    sha256_hex("${parent}${node_hash}")
+}
+
+/// Crea el nodo-raiz del caso (id = case_id, como el original).
+pub fn CaseGraph.create_case(
+    mut g: CaseGraph,
+    case_id: str,
+    objective: str,
+    scope: Vec<str>,
+) -> CaseNode
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let seq: u64 = nodes.len()
+    let data = std.json.encode(CaseData {
+        case_id: case_id.clone(),
+        objective: objective.clone(),
+        scope: scope.clone(),
+        status: "open",
+    })
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let node = CaseNode {
+        seq: seq,
+        id: case_id.clone(),
+        node_type: NODE_TYPE_CASE,
+        data: data,
+        source_agent: "system",
+        source_tool: Option.Some("mamori"),
+        source_query: Option.None,
+        source_raw_ref: Option.None,
+        model_used: Option.None,
+        created_at: created_at.clone(),
+        parent_hash: ZERO_HASH,
+        node_hash: "",
+        chain_hash: "",
+    }
+    let self_hash = node_self_hash(node)
+    node.node_hash = self_hash
+    let chain = chain_hash_of(node.parent_hash, node.node_hash)
+    node.chain_hash = chain
+    append_line(g.nodes_path, std.json.encode(node.clone()))?
+    node
+}
+
+/// Devuelve el nodo del caso (o None si no existe).
+pub fn CaseGraph.get_case(g: CaseGraph, case_id: str) -> Option<CaseNode>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let out: Option<CaseNode> = Option.None
+    for n in nodes {
+        if n.id == case_id && n.node_type == NODE_TYPE_CASE {
+            out = Option.Some(n.clone())
+            break
+        }
+    }
+    out
+}
+
+/// Añade un nodo con procedencia completa: lo encadena con el chain_hash del
+/// último nodo y lo añade al JSONL de nodos.
+pub fn CaseGraph.add_node(
+    mut g: CaseGraph,
+    node_type: str,
+    data: str,
+    agent: str,
+    tool: Option<str> = Option.None,
+    query: Option<str> = Option.None,
+    raw_ref: Option<str> = Option.None,
+    model: Option<str> = Option.None,
+) -> CaseNode
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let seq: u64 = nodes.len()
+    let parent: str = if nodes.is_empty() {
+        ZERO_HASH
+    } else {
+        nodes[nodes.len() - 1].chain_hash.clone()
+    }
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let node = CaseNode {
+        seq: seq,
+        id: store_id(seq)?,
+        node_type: node_type.clone(),
+        data: data.clone(),
+        source_agent: agent.clone(),
+        source_tool: tool.clone(),
+        source_query: query.clone(),
+        source_raw_ref: raw_ref.clone(),
+        model_used: model.clone(),
+        created_at: created_at.clone(),
+        parent_hash: parent.clone(),
+        node_hash: "",
+        chain_hash: "",
+    }
+    let self_hash = node_self_hash(node)
+    node.node_hash = self_hash
+    let chain = chain_hash_of(node.parent_hash, node.node_hash)
+    node.chain_hash = chain
+    append_line(g.nodes_path, std.json.encode(node.clone()))?
+    node
+}
+
+/// Nodos filtrados por tipo y/o agente (None = sin filtro, como el original).
+pub fn CaseGraph.query_nodes(
+    g: CaseGraph,
+    node_type: Option<str> = Option.None,
+    agent: Option<str> = Option.None,
+) -> Vec<CaseNode>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let out = Vec.new<CaseNode>()
+    for n in nodes {
+        let type_ok = node_type.is_none() || n.node_type == (node_type ?? "")
+        let agent_ok = agent.is_none() || n.source_agent == (agent ?? "")
+        if type_ok && agent_ok {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Especificación de una arista. Agrupa los strings relacionados en un struct
+/// con nombre: cuatro `str` consecutivos en la firma son propensos a
+/// transposición en el call site (lint swappable_str_params), y una arista
+/// escrita al revés es un grafo corrupto en silencio.
+pub struct EdgeSpec {
+    pub source_id: str
+    pub target_id: str
+    pub relation: str
+    pub agent: str
+    pub tool: Option<str> = Option.None
+}
+
+/// Añade una arista con relación y procedencia. Claves foráneas: ambos
+/// extremos deben existir (denegar por defecto: MissingNode).
+pub fn CaseGraph.add_edge(mut g: CaseGraph, spec: EdgeSpec) -> CaseEdge
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let src_ok: bool = false
+    let tgt_ok: bool = false
+    for n in nodes {
+        if n.id == spec.source_id {
+            src_ok = true
+        }
+        if n.id == spec.target_id {
+            tgt_ok = true
+        }
+    }
+    if !src_ok {
+        fail StoreError.MissingNode { id: spec.source_id.clone() }
+    }
+    if !tgt_ok {
+        fail StoreError.MissingNode { id: spec.target_id.clone() }
+    }
+    let edges = load_edges(g.edges_path)?
+    let seq: u64 = edges.len()
+    let created_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let edge = CaseEdge {
+        seq: seq,
+        id: store_id(seq)?,
+        source_id: spec.source_id.clone(),
+        target_id: spec.target_id.clone(),
+        relation: spec.relation.clone(),
+        source_agent: spec.agent.clone(),
+        source_tool: spec.tool.clone(),
+        created_at: created_at,
+    }
+    append_line(g.edges_path, std.json.encode(edge.clone()))?
+    edge
+}
+
+/// Nodos relacionados con `node_id` como destino de una arista saliente,
+/// opcionalmente filtrados por relación.
+pub fn CaseGraph.get_related(
+    g: CaseGraph,
+    node_id: str,
+    relation: Option<str> = Option.None,
+) -> Vec<CaseNode>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let edges = load_edges(g.edges_path)?
+    let nodes = load_nodes(g.nodes_path)?
+    let targets = Vec.new<str>()
+    for e in edges {
+        if e.source_id == node_id && (relation.is_none() || e.relation == (relation ?? "")) {
+            targets.push(e.target_id.clone())
+        }
+    }
+    let out = Vec.new<CaseNode>()
+    for n in nodes {
+        if targets.contains(n.id.clone()) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Verifica que la cadena hasta `node_id` es consistente: cada nodo es
+/// auto-consistente (node_hash recalculado desde sus campos y chain_hash
+/// cuadra con parent + node_hash) y los eslabones están unidos (cada
+/// parent_hash es el chain_hash de un nodo real). Denegar por defecto: nodo
+/// inexistente, auto-consistencia rota o eslabón huérfano son false.
+pub fn CaseGraph.verify_chain(g: CaseGraph, node_id: str) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let nodes = load_nodes(g.nodes_path)?
+    let start: Option<CaseNode> = Option.None
+    for n in nodes {
+        if n.id == node_id {
+            start = Option.Some(n.clone())
+            break
+        }
+    }
+    let .Some(cur) = start else {
+        return false
+    }
+    let ok: bool = true
+    loop (hops: u64 = 0) {
+        // El puerto recalcula node_hash desde los campos del nodo. El original
+        // Python sólo comparaba chain_hash con parent+node_hash, lo que dejaba
+        // manipular `data` sin tocar los hashes: aquí la evidencia de
+        // manipulación es real (cualquier campo alterado rompe la cadena).
+        if cur.node_hash != node_self_hash(cur) {
+            ok = false
+            break
+        }
+        if cur.chain_hash != chain_hash_of(cur.parent_hash, cur.node_hash) {
+            ok = false
+            break
+        }
+        if cur.parent_hash == ZERO_HASH {
+            break
+        }
+        if hops >= nodes.len() {
+            // Más saltos que nodos: la cadena cicla (manipulación).
+            ok = false
+            break
+        }
+        let parent: Option<CaseNode> = Option.None
+        for n in nodes {
+            if n.chain_hash == cur.parent_hash {
+                parent = Option.Some(n.clone())
+                break
+            }
+        }
+        if parent.is_none() {
+            ok = false
+            break
+        }
+        cur = parent.unwrap_or(cur)
+        continue(hops + 1)
+    }
+    ok
+}

@@ -1,0 +1,118 @@
+/// Primitivas de almacenamiento e integridad del núcleo (fase 2b del puerto).
+///
+/// SHA-256 y HMAC-SHA-256 vía std.crypto, codificación hex en minúsculas
+/// (fiel al hexdigest de Python) y lectura/escapado de logs JSONL de solo
+/// añadir sobre std.sys.Fs. El puerto sustituye SQLite por JSONL: grafo y log
+/// son append-only por diseño (v0.4: el grafo guarda la propuesta inmutable;
+/// el estado vivo se deriva del log firmado), y JSONL es la capa más simple
+/// que honra eso — misma filosofía que el "almacenamiento reemplazable" del
+/// original Python.
+namespace mamori.core
+
+/// Cadena de ceros de 64 caracteres: eslabón inicial de las cadenas hash.
+pub const ZERO_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Errores del almacén: línea corrupta o recurso inexistente.
+/// Denegar por defecto: un log ilegible no se "repara" aceptándolo.
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    /// Una línea del JSONL no es el JSON esperado.
+    CorruptLine { detail: str }
+    /// Un recurso referenciado (nodo del grafo) no existe.
+    MissingNode { id: str }
+}
+
+/// Codifica 32 bytes como hex en minúsculas (equivalente a hexdigest).
+pub fn hex_digest(digest: [u8; 32]) -> str {
+    let nibbles = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..64 {
+        let byte = digest[i / 2]
+        let nibble = if i % 2 == 0 { byte / 16 } else { byte % 16 }
+        out.push(nibbles[nibble..nibble + 1].clone())
+    }
+    out
+}
+
+/// SHA-256 de `data` en hex (equivalente a hashlib.sha256(...).hexdigest()).
+pub fn sha256_hex(data: str) -> str {
+    hex_digest(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+/// HMAC-SHA-256 de `data` con la clave `key`, en hex.
+/// La clave es material de bytes (la clave del operador viaja como bytes).
+pub fn hmac_sha256_hex(key: [u8], data: str) -> str {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(std.bytes.of_str(data))
+    hex_digest(mac.finish())
+}
+
+/// Firma `data` si hay clave; None si el log no está firmado (compatibilidad
+/// con el original: sin clave, sólo cadena de hashes).
+pub fn sign_if_keyed(key: Option<Vec<u8>>, data: str) -> Option<str> {
+    match key {
+        .Some(k) => Option.Some(hmac_sha256_hex(k.view_of(), data)),
+        .None => Option.None,
+    }
+}
+
+/// Carga las líneas de un JSONL. Si el fichero no existe, log vacío
+/// (crear al primer append). Un IoError de lectura se propaga: no se finge
+/// un log vacío cuando el disco falla. Un fichero con bytes no-UTF8 es
+/// CorruptLine (denegar por defecto: no se "repara" aceptándolo).
+pub fn load_lines(path: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    if !(std.sys.Fs.exists(path)?) {
+        Vec.new<str>()
+    } else {
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed { .. } => fail StoreError.CorruptLine {
+                detail: "JSONL con bytes no-UTF8"
+            },
+            _ => ?,
+        }
+        text.lines()
+    }
+}
+
+/// Añade una línea (con su salto) al final del JSONL, creando el fichero si
+/// falta. Solo añadir: nunca reescribe ni trunca.
+pub fn append_line(path: str, line: str) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let text = line.clone()
+    text.push("\n")
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Encoda bytes como hex en minúsculas (cualquier longitud).
+pub fn hex_bytes(bytes: Vec<u8>) -> str {
+    let nibbles = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let hi = b / 16
+        let lo = b % 16
+        out.push(nibbles[hi..hi + 1].clone())
+        out.push(nibbles[lo..lo + 1].clone())
+    }
+    out
+}
+
+/// Identificador único de recurso: 8 bytes aleatorios + índice de inserción,
+/// en hex. El azar aporta la parte no adivinable (producción: Random.Live);
+/// el índice garantiza unicidad dentro del almacén aunque la fuente de azar
+/// sea fija (capas de test, p.ej. Random.Fixed). El original Python usaba
+/// uuid4 puro; el puerto conserva la intención: id único y no adivinable.
+pub fn store_id(seq: u64) -> str
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+{
+    "${hex_bytes(std.sys.Random.bytes(8)?)}-${seq}"
+}

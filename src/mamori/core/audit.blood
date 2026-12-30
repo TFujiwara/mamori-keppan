@@ -1,0 +1,177 @@
+/// Log de auditoría encadenado y firmado (puerto de src/mamori/core/audit.py).
+///
+/// Solo añadir: cada entrada contiene el hash de la anterior y, si hay clave
+/// de operador, una firma HMAC-SHA256. La cadena detecta manipulaciones
+/// estructurales; la firma autentica quién escribió la entrada (quien tenga
+/// acceso de escritura al almacén pero no la clave no puede forjar entradas
+/// válidas).
+///
+/// El puerto sustituye SQLite por JSONL append-only (store.blood): la cadena
+/// de hashes aporta la integridad que en el original daban las transacciones,
+/// y JSONL es la capa de almacenamiento más simple que honra el "solo añadir".
+namespace mamori.core
+
+/// Una entrada del log (una línea JSONL).
+@derive(std.Json)
+pub struct AuditEntry {
+    pub seq: u64
+    pub id: str
+    pub timestamp: str
+    pub actor: str
+    pub action: str
+    pub target: Option<str>
+    pub detail: Option<str>
+    pub decision: Option<str>
+    pub approver: Option<str>
+    pub prev_hash: str
+    pub entry_hash: str
+    pub signature: Option<str>
+}
+
+/// Payload cuyo hash forma entry_hash. El orden de campos lo fija la
+/// declaración: el puerto hashea su serialización canónica propia (el original
+/// usaba json.dumps(sort_keys=True) de Python; la compatibilidad de hashes no
+/// es necesario, sólo la integridad interna de la cadena).
+@derive(std.Json)
+pub struct AuditPayload {
+    pub ts: str
+    pub actor: str
+    pub action: str
+    pub target: Option<str>
+    pub detail: Option<str>
+    pub decision: Option<str>
+    pub approver: Option<str>
+    pub prev: str
+}
+
+/// Log de auditoría encadenado, de solo escritura append-only.
+///
+/// `signing_key`: material de bytes de la clave del operador. Sin clave, el
+/// log sólo encadena hashes (compatibilidad con el original); con clave, cada
+/// entrada se firma HMAC-SHA256.
+pub struct AuditLog {
+    pub path: str
+    pub signing_key: Option<Vec<u8>> = Option.None
+}
+
+/// Decodifica una línea JSONL del log. Denegar por defecto: una línea
+/// ilegible es CorruptLine, nunca una entrada vacía interpretada.
+priv fn decode_entry(line: str) -> AuditEntry fails { StoreError } {
+    let decoded = try std.json.decode<AuditEntry>(line)
+    match decoded {
+        .Ok(e) => e,
+        .Err(_) => fail StoreError.CorruptLine { detail: "entrada de auditoría ilegible" },
+    }
+}
+
+/// Registra una entrada: la encadena con la anterior, la firma si hay clave y
+/// la añade al final del JSONL. Solo añadir.
+pub fn AuditLog.record(
+    mut log: AuditLog,
+    actor: str,
+    action: str,
+    target: Option<str> = Option.None,
+    detail: Option<str> = Option.None,
+    decision: Option<str> = Option.None,
+    approver: Option<str> = Option.None,
+) -> AuditEntry
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreError }
+{
+    let lines = load_lines(log.path)?
+    let seq: u64 = lines.len()
+    let prev: str = if lines.is_empty() {
+        ZERO_HASH
+    } else {
+        decode_entry(lines[lines.len() - 1].clone())?.entry_hash.clone()
+    }
+    let timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let payload = AuditPayload {
+        ts: timestamp.clone(),
+        actor: actor.clone(),
+        action: action.clone(),
+        target: target.clone(),
+        detail: detail.clone(),
+        decision: decision.clone(),
+        approver: approver.clone(),
+        prev: prev.clone(),
+    }
+    let entry_hash = sha256_hex(std.json.encode(payload))
+    let signature = sign_if_keyed(log.signing_key, entry_hash)
+    let entry = AuditEntry {
+        seq: seq,
+        id: store_id(seq)?,
+        timestamp: timestamp,
+        actor: actor.clone(),
+        action: action.clone(),
+        target: target.clone(),
+        detail: detail.clone(),
+        decision: decision.clone(),
+        approver: approver.clone(),
+        prev_hash: prev,
+        entry_hash: entry_hash,
+        signature: signature,
+    }
+    append_line(log.path, std.json.encode(entry.clone()))?
+    entry
+}
+
+/// Entradas cuyo objetivo es `target`, en orden de inserción.
+pub fn AuditLog.entries_for(log: AuditLog, target: str) -> Vec<AuditEntry>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let lines = load_lines(log.path)?
+    let out = Vec.new<AuditEntry>()
+    for line in lines {
+        let e = decode_entry(line)?
+        if (e.target ?? "") == target {
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// Verifica integridad y autenticidad de toda la cadena: cada entry_hash
+/// cuadra con su payload re-canonicalizado, el encadenado une cada entrada
+/// con la anterior y, si el log se firmó, cada firma HMAC con la clave.
+/// Denegar por defecto: cualquier discrepancia es false.
+pub fn AuditLog.verify_chain(log: AuditLog) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StoreError }
+{
+    let lines = load_lines(log.path)?
+    let ok: bool = true
+    let prev: str = ZERO_HASH
+    loop (i: u64 = 0) {
+        if i >= lines.len() {
+            break
+        }
+        let e = decode_entry(lines[i].clone())?
+        let payload = AuditPayload {
+            ts: e.timestamp.clone(),
+            actor: e.actor.clone(),
+            action: e.action.clone(),
+            target: e.target.clone(),
+            detail: e.detail.clone(),
+            decision: e.decision.clone(),
+            approver: e.approver.clone(),
+            prev: prev.clone(),
+        }
+        let expected = sha256_hex(std.json.encode(payload))
+        if e.entry_hash != expected {
+            ok = false
+            break
+        }
+        if log.signing_key.is_some() {
+            let expected_sig = sign_if_keyed(log.signing_key, e.entry_hash) ?? ""
+            if expected_sig != (e.signature ?? "") {
+                ok = false
+                break
+            }
+        }
+        prev = e.entry_hash.clone()
+        continue(i + 1)
+    }
+    ok
+}

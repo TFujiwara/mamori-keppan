@@ -1,0 +1,143 @@
+/// Tests de la telemetría de PCs (assets + eventos de software desde el
+/// indexer). Sin red: Client.Stub determinista para el transporte y cuerpos
+/// JSON fijos para los parsers puros. Denegar por defecto: ids que rompen
+/// la consulta, JSON ilegible y documentos que no identifican el evento se
+/// rechazan o descartan — nunca se fabrican datos.
+namespace mamori.telemetry
+
+/// Config de prueba del indexer (sin credenciales, base propia).
+priv fn cfg_test() -> TelemetryConfig {
+    TelemetryConfig {
+        store: store_cfg("https://search.local:9200"),
+        assets_index: "wat-syscollector",
+        packages_index: "wat-logs",
+    }
+}
+
+/// Atajo de configuración del adaptador OpenSearch (mismo patrón que
+/// opensearch_tests: spread de la instancia por defecto).
+priv fn store_cfg(base: str) -> mamori.adapters.opensearch.OpenSearchConfig {
+    mamori.adapters.opensearch.OpenSearchConfig {
+        base: base.clone(),
+        ..mamori.adapters.opensearch.OpenSearchConfig { base: base.clone() }
+    }
+}
+
+test "telemetry: build_asset_query filtra por agent.id y ordena por timestamp" {
+    let q = build_asset_query("001", 25)?
+    // El query lleva el tamaño, el filtro por agente y el orden recientes.
+    assert q.contains("\"size\": 25")
+    assert q.contains("\"term\": {\"agent.id\": \"001\"}")
+    assert q.contains("\"sort\": [{\"@timestamp\": {\"order\": \"desc\"}}]")
+}
+
+test "telemetry: un id que rompería el JSON es BadAgentId (denegar por defecto)" {
+    let outcome = try {
+        build_asset_query("00\"1", 10)?
+        "NO_FALLÓ"
+    } catch {
+        TelemetryError.BadAgentId { .. } => "bad-id",
+        TelemetryError.BadBody { .. } => "bad-body",
+    }
+    assert outcome == "bad-id"
+    // La barra invertida y los bytes de control también se rechazan.
+    let outcome2 = try {
+        build_package_query("a\\b", 10)?
+        "NO_FALLÓ"
+    } catch {
+        TelemetryError.BadAgentId { .. } => "bad-id",
+        TelemetryError.BadBody { .. } => "bad-body",
+    }
+    assert outcome2 == "bad-id"
+}
+
+test "telemetry: parse_assets lee identidad del endpoint y descarta lo no identificable" {
+    let body = "{\"hits\": {\"hits\": [{\"_source\": {\"agent\": {\"id\": \"001\"}, \"hostname\": \"prod-web-server\", \"user.name\": \"admin\", \"host.ip\": \"10.0.0.15\", \"host.mac\": \"52:54:00:12:34:56\"}}, {\"_source\": {\"agent\": {\"id\": 7}, \"hostname\": \"db-01\"}}, {\"_source\": {\"sin-agente\": true}}, {\"sin_source\": true}], \"total\": {\"value\": 4}}}"
+    let assets = parse_assets(body)?
+    // Documento completo: identidad entera.
+    assert assets.len() == 2u64
+    assert assets[0].agent_id == "001"
+    assert assets[0].hostname == Option.Some("prod-web-server")
+    assert assets[0].user == Option.Some("admin")
+    assert assets[0].ip == Option.Some("10.0.0.15")
+    assert assets[0].mac == Option.Some("52:54:00:12:34:56")
+    // agent.id numérico se formatea; campos ausentes quedan None.
+    assert assets[1].agent_id == "7"
+    assert assets[1].user == Option.None
+    assert assets[1].ip == Option.None
+    assert assets[1].mac == Option.None
+}
+
+test "telemetry: parse_packages lee eventos de software y descarta lo no clasificable" {
+    let body = "{\"hits\": {\"hits\": [{\"_source\": {\"agent\": {\"id\": \"001\"}, \"package.action\": \"update\", \"package.name\": \"openssl\", \"package.version\": \"3.0.11\", \"@timestamp\": \"2024-06-01T10:00:00Z\"}}, {\"_source\": {\"agent\": {\"id\": \"001\"}, \"package.name\": \"sin-accion\"}}, {\"_source\": {\"agent\": {\"id\": \"001\"}, \"package.action\": \"install\"}}], \"total\": {\"value\": 3}}}"
+    let events = parse_packages(body)?
+    // Solo el evento con agente + acción + nombre se cita.
+    assert events.len() == 1u64
+    assert events[0].agent_id == "001"
+    assert events[0].action == "update"
+    assert events[0].name == "openssl"
+    assert events[0].version == Option.Some("3.0.11")
+    assert events[0].timestamp == Option.Some("2024-06-01T10:00:00Z")
+}
+
+test "telemetry: JSON ilegible o sin hits es BadBody (denegar por defecto)" {
+    let outcome = try {
+        parse_assets("esto-no-es-json")?
+        "NO_FALLÓ"
+    } catch {
+        TelemetryError.BadBody { .. } => "bad",
+        TelemetryError.BadAgentId { .. } => "id",
+    }
+    assert outcome == "bad"
+    let outcome2 = try {
+        parse_packages("{\"error\": \"no hits\"}")?
+        "NO_FALLÓ"
+    } catch {
+        TelemetryError.BadBody { .. } => "bad",
+        TelemetryError.BadAgentId { .. } => "id",
+    }
+    assert outcome2 == "bad"
+}
+
+test "telemetry: fetch_assets y fetch_packages consultan el índice configurado" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/wat-syscollector/_search" },
+                    200,
+                    "{\"hits\": {\"hits\": [{\"_source\": {\"agent\": {\"id\": \"001\"}, \"hostname\": \"prod-web-server\", \"user.name\": \"admin\", \"host.ip\": \"10.0.0.15\", \"host.mac\": \"52:54:00:12:34:56\"}}]}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/wat-logs/_search" },
+                    200,
+                    "{\"hits\": {\"hits\": [{\"_source\": {\"agent\": {\"id\": \"001\"}, \"package.action\": \"download\", \"package.name\": \"kernel-update\", \"package.version\": \"6.5.0\"}}]}}",
+                ),
+            ],
+        })
+    } {
+        let assets = fetch_assets(cfg_test(), "001")?
+        assert assets.len() == 1u64
+        assert assets[0].ip == Option.Some("10.0.0.15")
+        let events = fetch_packages(cfg_test(), "001")?
+        assert events.len() == 1u64
+        assert events[0].action == "download"
+        assert events[0].name == "kernel-update"
+        // El transporte es POST _search del adaptador sobre la base configurada.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "https://search.local:9200/wat-syscollector/_search"
+        assert reqs[1].clone().url == "https://search.local:9200/wat-logs/_search"
+    }
+}
+
+test "telemetry: los datums llevan procedencia para el agente lector" {
+    let assets = parse_assets("{\"hits\": {\"hits\": [{\"_source\": {\"agent\": {\"id\": \"001\"}, \"user.name\": \"admin\", \"host.ip\": \"10.0.0.15\"}}]}}")?
+    let datums = assets_to_datums(assets)
+    assert datums.len() == 1u64
+    assert datums[0].key == "asset"
+    // El valor es el dato serializado (el agente cita, no reinterpret).
+    assert datums[0].value.contains("\"agent_id\":\"001\"")
+    assert datums[0].value.contains("10.0.0.15")
+}

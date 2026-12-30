@@ -1,0 +1,316 @@
+/// Telemetría de PCs — identidad de endpoint y ciclo de software desde el
+/// indexer de Wazuh.
+///
+/// El manager Wazuh (mamori.adapters.wazuh) reporta agentes y alertas; la
+/// identidad de la máquina (usuario conectado, IP, MAC) y el ciclo de
+/// software (descarga de repos, instalaciones, actualizaciones, borrados)
+/// viven en el indexer como documentos de syscollector/auditoría. Este
+/// módulo consulta ese almacén a través del adaptador de solo lectura
+/// (mamori.adapters.opensearch): lectura nivel 0, denegar por defecto —
+/// los campos que el despliegue no reporta quedan Option.None; nunca se
+/// fabrican datos.
+///
+/// El mapeo de campos (`agent.id`, `hostname`, `user.name`, `host.ip`,
+/// `host.mac`, `package.action`, `package.name`, `@timestamp`) es el
+/// habitual en despliegues Wazuh con syscollector; los despliegues con
+/// decodificaciones personalizadas ajustan el índice y, si hiciera falta,
+/// este mapeo. Las consultas se construyen aquí y pasan por el adaptador:
+/// el transporte (http.Client) y las credenciales son del adaptador.
+namespace mamori.telemetry
+
+/// Errores de la telemetría (tipados, denegar por defecto).
+@derive(std.Eq, std.Show)
+pub enum TelemetryError {
+    /// El identificador de agente rompería la serialización JSON de la
+    /// consulta (comillas, barra invertida o bytes de control): no se
+    /// interpola datos que rompen el query.
+    BadAgentId { detail: str }
+    /// La respuesta del indexer no es JSON legible o no trae hits.
+    BadBody { detail: str }
+}
+
+/// Configuración de la telemetría: conexión al indexer + nombres de índice.
+/// Los nombres de índice dependen de la configuración syscollector del
+/// despliegue (p. ej. "wat-syscollector", "wat-logs-*").
+pub struct TelemetryConfig {
+    /// Conexión al indexer (adaptador OpenSearch de solo lectura).
+    pub store: mamori.adapters.opensearch.OpenSearchConfig
+    /// Índice de identidad de endpoints (syscollector/auditoría).
+    pub assets_index: str
+    /// Índice de eventos de software (paquetes: descargas, updates,
+    /// instalaciones, borrados).
+    pub packages_index: str
+}
+
+/// Asset de endpoint reportado por la telemetría del indexer.
+@derive(std.Json, std.Show)
+pub struct AgentAsset {
+    /// Identificador del agente (agent.id del documento).
+    pub agent_id: str
+    /// Nombre de host reportado.
+    pub hostname: Option<str>
+    /// Usuario conectado reportado.
+    pub user: Option<str>
+    /// IP del endpoint reportada.
+    pub ip: Option<str>
+    /// Dirección MAC reportada.
+    pub mac: Option<str>
+}
+
+/// Evento de software (descarga de repos, instalación, actualización,
+/// borrado) reportado por la telemetría del indexer.
+@derive(std.Json, std.Show)
+pub struct PackageEvent {
+    /// Identificador del agente.
+    pub agent_id: str
+    /// Acción del evento (tal como la reporta el despliegue: download,
+    /// install, update, remove...).
+    pub action: str
+    /// Nombre del paquete.
+    pub name: str
+    /// Versión del paquete (si el documento la reporta).
+    pub version: Option<str>
+    /// Marca temporal del evento (si el documento la trae).
+    pub timestamp: Option<str>
+}
+
+/// Denegar por defecto: bytes que romperían la serialización JSON de la
+/// consulta (comilla, barra invertida, control < 0x20). El id llega del
+/// manager (datos internos), pero la consulta se interpola y un id roto
+/// corrupta el query en vez de fallar limpiamente.
+priv fn check_json_safe(s: str) -> () fails { TelemetryError } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            fail TelemetryError.BadAgentId {
+                detail: "el id del agente contiene caracteres que romperían la consulta JSON",
+            }
+        }
+    }
+}
+
+/// Consulta del indexer para los assets de un agente: filtro por agent.id,
+/// documentos más recientes primero.
+pub fn build_asset_query(agent_id: str, limit: u64) -> str
+    fails { TelemetryError }
+{
+    check_json_safe(agent_id)?
+    let limit_msg: str = ""
+    std.text.push_u64(mut limit_msg, limit)
+    "{\"size\": ${limit_msg}, \"query\": {\"bool\": {\"filter\": [{\"term\": {\"agent.id\": \"${agent_id}\"}}]}}, \"sort\": [{\"@timestamp\": {\"order\": \"desc\"}}]}"
+}
+
+/// Consulta del indexer para los eventos de software de un agente: mismo
+/// filtro, mismos ordenamientos; el análisis (descargas vs updates) lo
+/// hace el agente sobre los eventos crudos.
+pub fn build_package_query(agent_id: str, limit: u64) -> str
+    fails { TelemetryError }
+{
+    check_json_safe(agent_id)?
+    let limit_msg: str = ""
+    std.text.push_u64(mut limit_msg, limit)
+    "{\"size\": ${limit_msg}, \"query\": {\"bool\": {\"filter\": [{\"term\": {\"agent.id\": \"${agent_id}\"}}]}}, \"sort\": [{\"@timestamp\": {\"order\": \"desc\"}}]}"
+}
+
+/// Lee un campo de texto opcional de un `_source` (ausente o no-cadena →
+/// None: nunca se inventa).
+priv fn opt_str(source: std.json.DocNode, key: str) -> Option<str> {
+    match source.get(key) {
+        .Some(n) => n.as_str(),
+        .None => Option.None,
+    }
+}
+
+/// Lee el primer campo de texto presente entre dos claves alternativas.
+priv fn str_field(source: std.json.DocNode, k1: str, k2: str) -> Option<str> {
+    match source.get(k1) {
+        .Some(n) => match n.as_str() {
+            .Some(s) => return Option.Some(s),
+            .None => {},
+        },
+        .None => {},
+    }
+    opt_str(source, k2)
+}
+
+/// Identificador de agente de un `_source`: `agent.id` anidado (cadena o
+/// número) con respaldo plano (`agent_id`). None si el documento no
+/// identifica agente: se descarta, nunca se rellena.
+priv fn agent_id_of(source: std.json.DocNode) -> Option<str> {
+    match source.get("agent") {
+        .Some(a) => match a.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => Option.Some(s),
+                .None => match v.as_u64() {
+                    .Some(n) => {
+                        let out: str = ""
+                        std.text.push_u64(mut out, n)
+                        Option.Some(out)
+                    },
+                    .None => Option.None,
+                },
+            },
+            .None => Option.None,
+        },
+        .None => opt_str(source, "agent_id"),
+    }
+}
+
+/// Parsea la respuesta de un `_search` de assets: un AgentAsset por
+/// documento identificable. Denegar por defecto: JSON ilegible o respuesta
+/// sin hits son BadBody; documentos sin `_source` o sin agente
+/// identificable se descartan; campos ausentes quedan Option.None.
+pub fn parse_assets(body: str) -> Vec<AgentAsset> fails { TelemetryError } {
+    let doc = try { std.json.Doc.parse(body)? }
+        catch { std.json.Bad { .. } => fail TelemetryError.BadBody {
+            detail: "la respuesta del indexer no es JSON válido",
+        } }
+    let root = doc.root()
+    let hits_node = match root.get("hits") {
+        .Some(h) => h,
+        .None => fail TelemetryError.BadBody {
+            detail: "respuesta del indexer sin hits",
+        },
+    }
+    let hits = match hits_node.get("hits") {
+        .Some(arr) => arr,
+        .None => fail TelemetryError.BadBody {
+            detail: "respuesta del indexer sin hits.hits",
+        },
+    }
+    let count = hits.len()
+    let out: Vec<AgentAsset> = Vec.new<AgentAsset>()
+    for i in 0..count {
+        match hits.at(i) {
+            .Some(hit) => match hit.get("_source") {
+                .Some(source) => match agent_id_of(source) {
+                    .Some(agent_id) => out.push(AgentAsset {
+                        agent_id: agent_id,
+                        hostname: str_field(source, "hostname", "host.name"),
+                        user: str_field(source, "user.name", "user"),
+                        ip: str_field(source, "host.ip", "agent.ip"),
+                        mac: str_field(source, "host.mac", "mac"),
+                    }),
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Parsea la respuesta de un `_search` de software: un PackageEvent por
+/// documento identificable con acción y nombre. Denegar por defecto:
+/// documentos sin agente, sin acción o sin paquete se descartan (no se
+/// puede citar un evento que no se puede clasificar).
+pub fn parse_packages(body: str) -> Vec<PackageEvent> fails { TelemetryError } {
+    let doc = try { std.json.Doc.parse(body)? }
+        catch { std.json.Bad { .. } => fail TelemetryError.BadBody {
+            detail: "la respuesta del indexer no es JSON válido",
+        } }
+    let root = doc.root()
+    let hits_node = match root.get("hits") {
+        .Some(h) => h,
+        .None => fail TelemetryError.BadBody {
+            detail: "respuesta del indexer sin hits",
+        },
+    }
+    let hits = match hits_node.get("hits") {
+        .Some(arr) => arr,
+        .None => fail TelemetryError.BadBody {
+            detail: "respuesta del indexer sin hits.hits",
+        },
+    }
+    let count = hits.len()
+    let out: Vec<PackageEvent> = Vec.new<PackageEvent>()
+    for i in 0..count {
+        match hits.at(i) {
+            .Some(hit) => match hit.get("_source") {
+                .Some(source) => match agent_id_of(source) {
+                    .Some(agent_id) => match str_field(
+                        source,
+                        "package.action",
+                        "event.action",
+                    ) {
+                        .Some(action) => match str_field(source, "package.name", "package") {
+                            .Some(name) => out.push(PackageEvent {
+                                agent_id: agent_id,
+                                action: action,
+                                name: name,
+                                version: opt_str(source, "package.version"),
+                                timestamp: str_field(source, "@timestamp", "timestamp"),
+                            }),
+                            .None => {},
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Lee los assets de un agente desde el indexer (syscollector/auditoría).
+pub fn fetch_assets(cfg: TelemetryConfig, agent_id: str) -> Vec<AgentAsset>
+    needs { http.Client }
+    fails {
+        http.ClientError,
+        mamori.adapters.opensearch.OpenSearchError,
+        TelemetryError,
+    }
+{
+    let body = build_asset_query(agent_id, 50)?
+    let raw = mamori.adapters.opensearch.search(cfg.store, cfg.assets_index, body)?
+    parse_assets(raw)?
+}
+
+/// Lee los eventos de software de un agente desde el indexer (descargas de
+/// repos, instalaciones, actualizaciones, borrados).
+pub fn fetch_packages(cfg: TelemetryConfig, agent_id: str) -> Vec<PackageEvent>
+    needs { http.Client }
+    fails {
+        http.ClientError,
+        mamori.adapters.opensearch.OpenSearchError,
+        TelemetryError,
+    }
+{
+    let body = build_package_query(agent_id, 100)?
+    let raw = mamori.adapters.opensearch.search(cfg.store, cfg.packages_index, body)?
+    parse_packages(raw)?
+}
+
+/// Convierte assets a TelemetryDatum para el agente lector (key/value con
+/// procedencia: el agente cita el dato serializado, no lo reinterpret
+/// — el mismo contrato que la alerta cruda de Wazuh).
+pub fn assets_to_datums(assets: Vec<AgentAsset>) -> Vec<mamori.agents.TelemetryDatum> {
+    let out: Vec<mamori.agents.TelemetryDatum> = Vec.new<mamori.agents.TelemetryDatum>()
+    for i in 0..assets.len() {
+        let a = assets[i].clone()
+        let datum = mamori.agents.TelemetryDatum {
+            key: "asset",
+            value: std.json.encode(a),
+        }
+        out.push(datum)
+    }
+    out
+}
+
+/// Convierte eventos de software a TelemetryDatum (mismo contrato).
+pub fn packages_to_datums(events: Vec<PackageEvent>) -> Vec<mamori.agents.TelemetryDatum> {
+    let out: Vec<mamori.agents.TelemetryDatum> = Vec.new<mamori.agents.TelemetryDatum>()
+    for i in 0..events.len() {
+        let e = events[i].clone()
+        let datum = mamori.agents.TelemetryDatum {
+            key: "software",
+            value: std.json.encode(e),
+        }
+        out.push(datum)
+    }
+    out
+}

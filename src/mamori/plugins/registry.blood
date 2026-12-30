@@ -1,0 +1,211 @@
+/// Registro de plugins firmados: escáner y verificador (v1.0; puerto de
+/// src/mamori/plugins/registry.py).
+///
+/// Reglas del diseño (fieles al original):
+///
+/// - **Denegar por defecto:** sin clave del operador nada se verifica y todo
+///   se rechaza. Un plugin no firmado, firmado con otra clave o con el código
+///   alterado respecto al manifiesto no se acepta.
+/// - **Verificar antes de exponer:** el módulo sólo se resuelve después de
+///   que firma y hash pasen.
+/// - **Sin fugas de ruta:** el módulo declarado debe residir dentro del
+///   directorio del plugin (nada de `../../` señalando hacia fuera).
+///
+/// Adaptación del puerto: en Blood no existe la importación dinámica — el
+/// registro nunca entrega código ejecutable; entrega manifiestos
+/// verificados. La superficie de ataque que el Python cerraba (importar código
+/// no verificado) aquí no existe: `load` y `scan` convergen en verificar +
+/// resolver la ruta. La implementación real de un adaptador es un servicio
+/// (capa de `ActionAdapter`) proveído por el operador en la raíz de
+/// composición, nunca cargado desde disco.
+namespace mamori.plugins
+
+/// Plugin verificado: manifiesto y ruta. Sin clase ejecutable: el registro
+/// no entrega código (ver cabecera del fichero).
+pub struct PluginInfo {
+    pub manifest: PluginManifest
+    pub path: str
+}
+
+/// Plugin rechazado, con el porqué (trazabilidad para el operador).
+pub struct PluginRejection {
+    pub path: str
+    pub reasons: Vec<str>
+}
+
+/// Resultado de un escaneo: cargados y rechazos.
+pub struct PluginScan {
+    pub loaded: Vec<PluginInfo>
+    pub rejected: Vec<PluginRejection>
+}
+
+pub fn PluginScan.ok(scan: PluginScan) -> bool {
+    scan.rejected.is_empty()
+}
+
+/// Carga plugins sólo tras verificar su firma con la clave del operador.
+/// `key`: None → se deniega todo (denegar por defecto).
+pub struct PluginRegistry {
+    pub key: Option<Vec<u8>>
+}
+
+/// Vec de una razón (los rechazos se construyen en varios sitios).
+priv fn one_reason(why: str) -> Vec<str> {
+    let r: Vec<str> = Vec.new<str>()
+    r.push(why.clone())
+    r
+}
+
+/// Fin del segmento que empieza en `from` (siguiente '/' o fin de cadena).
+priv fn segment_end(s: str, from: u64) -> u64 {
+    let end: u64 = s.len()
+    loop (i: u64 = from) {
+        if i >= s.len() {
+            break
+        }
+        if s.byte(i) == 47 {
+            // '/'
+            end = i
+            break
+        }
+        continue(i + 1)
+    }
+    end
+}
+
+/// ¿El módulo reside dentro del directorio del plugin? (Python:
+/// `_resolve_module` con resolve() + is_relative_to). Denegar por defecto:
+/// rutas absolutas y cualquier segmento `..` se rechazan. Desviación
+/// documentada: Blood no resuelve symlinks aquí, así que la comprobación es
+/// léxica y conservadora (rechaza más de lo necesario, nunca menos:
+/// `a/../b` normaliza dentro en Python pero se rechaza aquí).
+priv fn module_within(module: str) -> bool {
+    if module.len() == 0 {
+        return false
+    }
+    if module.starts_with("/") {
+        return false
+    }
+    loop (i: u64 = 0) {
+        let end = segment_end(module, i)
+        let seg = module[i..end]
+        if seg == ".." {
+            return false
+        }
+        if end >= module.len() {
+            break
+        }
+        continue(end + 1)
+    }
+    true
+}
+
+/// Verifica un directorio y rechaza (con razones) o resuelve el PluginInfo.
+/// El rechazo se acumula en `rejected` (mut in-out, precedente de Planner).
+priv fn verify_dir(
+    reg: PluginRegistry,
+    plugin_dir: str,
+    mut rejected: Vec<PluginRejection>,
+) -> Option<PluginInfo>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, PluginError }
+{
+    let key = match reg.key {
+        .Some(k) => k,
+        .None => {
+            // Denegar por defecto: sin clave del operador ningún plugin
+            // puede verificarse.
+            rejected.push(PluginRejection {
+                path: plugin_dir.clone(),
+                reasons: one_reason(
+                    "sin clave del operador: ningún plugin puede verificarse (denegar por defecto)",
+                ),
+            })
+            return .None
+        }
+    }
+    let verification = verify_signature(plugin_dir, key)?
+    if !verification.ok {
+        rejected.push(PluginRejection {
+            path: plugin_dir.clone(),
+            reasons: verification.reasons,
+        })
+        return .None
+    }
+    // Verificación superada: ahora sí, y sólo ahora, se resuelve el módulo
+    // (Python volvía a leer el manifiesto aquí; el re-parseo no puede fallar
+    // — la firma ya lo validó — pero el fallo tipado se propaga igual).
+    let manifest_text = std.sys.Fs.read_text(plugin_path(plugin_dir, MANIFEST_FILENAME))?
+    let manifest = PluginManifest.from_json(manifest_text)?
+    if !module_within(manifest.module) {
+        // El módulo está fuera del directorio: ruta hostil pese a la firma.
+        rejected.push(PluginRejection {
+            path: plugin_dir.clone(),
+            reasons: one_reason("el módulo declarado sale del directorio del plugin"),
+        })
+        return .None
+    }
+    .Some(PluginInfo { manifest: manifest, path: plugin_dir.clone() })
+}
+
+/// Verifica cada directorio SIN importar nada (en Blood no hay importación
+/// dinámica: verificar es el techo). Devuelve el escaneo.
+pub fn PluginRegistry.scan(reg: PluginRegistry, dirs: Vec<str>) -> PluginScan
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, PluginError }
+{
+    let loaded: Vec<PluginInfo> = Vec.new<PluginInfo>()
+    let rejected: Vec<PluginRejection> = Vec.new<PluginRejection>()
+    for dir in dirs {
+        let outcome = verify_dir(reg, dir, mut rejected)?
+        if outcome is .Some(info) {
+            loaded.push(info)
+        }
+    }
+    PluginScan { loaded: loaded, rejected: rejected }
+}
+
+/// Verifica y resuelve (Python: `load`). En Blood `load` y `scan`
+/// convergen: verificación + resolución de ruta; nunca se carga código desde
+/// disco (ver cabecera del fichero).
+pub fn PluginRegistry.load(reg: PluginRegistry, dirs: Vec<str>) -> PluginScan
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, PluginError }
+{
+    PluginRegistry.scan(reg, dirs)?
+}
+
+/// Directorios de plugins por defecto: ``MAMORI_PLUGIN_DIR`` (opcional),
+/// separado por `os.pathsep` (':' en POSIX). Denegar por defecto: sin
+/// variable configurada no hay directorios y un escaneo vacío no carga nada.
+pub fn default_plugin_dirs() -> Vec<str>
+    needs { std.sys.Env }
+{
+    let configured = std.sys.Env.var_non_empty("MAMORI_PLUGIN_DIR") ?? ""
+    if configured.len() == 0 {
+        return Vec.new<str>()
+    }
+    let dirs: Vec<str> = Vec.new<str>()
+    // Split por ':' descartando partes vacías (Python: split + `if p`).
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= configured.len() {
+            let tail = configured[start..]
+            if tail.len() > 0 {
+                dirs.push(tail.clone())
+            }
+            break
+        }
+        if configured.byte(i) == 58 {
+            // ':'
+            let part = configured[start..i]
+            if part.len() > 0 {
+                dirs.push(part.clone())
+            }
+            start = i + 1
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+    dirs
+}

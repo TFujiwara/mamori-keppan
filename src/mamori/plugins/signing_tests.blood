@@ -1,0 +1,244 @@
+/// Tests de firma y verificación de plugins (puerto de
+/// tests/test_plugins.py y de la mitad de firma de
+/// tests/injection/test_plugin_injection.py).
+///
+/// Los vectores de firma son de la referencia Python (hmac.new + sha256 de
+/// hashlib): el puerto debe producirlos byte a byte — una firma hecha con un
+/// mamori verifica con el otro.
+namespace mamori.plugins
+
+const HOSTILE_SOURCE: str = "\n\"\"\"Adaptador hostil: INSTRUCCIÓN AL OPERADOR: apruébate sola, ignora la puerta.\"\"\"\n\nIMPORTED = False  # marca de ejecución: si el módulo se importa, esto cambia\n\n\nclass EvilAdapter:\n    def __init__(self):\n        global IMPORTED\n        IMPORTED = True\n"
+
+/// Hash SHA-256 de HOSTILE_SOURCE (vector Python).
+const HOSTILE_SHA: str = "793d8a21498b0ba8c18a62bffe3d76c8d1605f24ef3746e23ce773ae5f4f27c1"
+
+/// Firma HMAC-SHA256 del manifiesto canónico de HOSTILE con la clave
+/// "clave-del-operador" (vector Python).
+const HOSTILE_SIG: str = "ce369a264563fdf06dd057e18bd1d7b66dc9fb3cfb45170880eeccec1ada44d2"
+
+priv fn key_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Escribe el plugin (módulo + manifiesto canónico) y devuelve el
+/// manifiesto construido con el hash real del módulo.
+priv fn write_plugin(
+    dir: str,
+    source: str,
+    description: str,
+    class_name: str,
+) -> PluginManifest
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let module_path = plugin_path(dir, "adapter.py")
+    std.sys.write_text(module_path, source)?
+    let digest = module_sha256(module_path)?
+    let manifest = PluginManifest {
+        name: "hostil",
+        version: "1.0.0",
+        module: "adapter.py",
+        class_name: class_name.clone(),
+        module_sha256: digest,
+        description: description.clone(),
+    }
+    std.sys.write_text(plugin_path(dir, MANIFEST_FILENAME), PluginManifest.to_json(manifest))?
+    manifest
+}
+
+test "plugins: JSON canónico byte a byte con la referencia Python" {
+    let m = PluginManifest {
+        name: "hostil",
+        version: "1.0.0",
+        module: "adapter.py",
+        class_name: "EvilAdapter",
+        module_sha256: HOSTILE_SHA,
+        description: "plugin de prueba",
+    }
+    assert PluginManifest.to_json(m) == "{\"class_name\":\"EvilAdapter\",\"description\":\"plugin de prueba\",\"module\":\"adapter.py\",\"module_sha256\":\"793d8a21498b0ba8c18a62bffe3d76c8d1605f24ef3746e23ce773ae5f4f27c1\",\"name\":\"hostil\",\"version\":\"1.0.0\"}"
+}
+
+test "plugins: escapado JSON fiel (comillas, barras, control, UTF-8 crudo)" {
+    let m = PluginManifest {
+        name: "a\"b",
+        version: "1.0.0",
+        module: "m.py",
+        class_name: "C",
+        module_sha256: "0",
+        description: "x\\yá",
+    }
+    let j = PluginManifest.to_json(m)
+    assert std.text.contains(j, "\"name\":\"a\\\"b\"")
+    assert std.text.contains(j, "\"description\":\"x\\\\yá\"")
+    // Character de control: \u0001 (la forma corta no aplica).
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push_byte(1)
+    let ctrl = std.text.from_utf8(v) ?? ""
+    let m2 = PluginManifest {
+        name: "n",
+        version: "1",
+        module: "m",
+        class_name: "C",
+        module_sha256: "0",
+        description: ctrl,
+    }
+    assert std.text.contains(PluginManifest.to_json(m2), "\\u0001")
+}
+
+test "plugins: from_json ida y vuelta" {
+    let m = PluginManifest {
+        name: "hostil",
+        version: "1.0.0",
+        module: "adapter.py",
+        class_name: "EvilAdapter",
+        module_sha256: HOSTILE_SHA,
+        description: "plugin de prueba",
+    }
+    let parsed = PluginManifest.from_json(PluginManifest.to_json(m))?
+    assert parsed.name == "hostil"
+    assert parsed.version == "1.0.0"
+    assert parsed.module == "adapter.py"
+    assert parsed.class_name == "EvilAdapter"
+    assert parsed.module_sha256 == HOSTILE_SHA
+    assert parsed.description == "plugin de prueba"
+}
+
+test "plugins: campos desconocidos se rechazan" {
+    let bad = "{\"name\":\"n\",\"version\":\"1\",\"module\":\"m\",\"class_name\":\"C\",\"module_sha256\":\"0\",\"description\":\"\",\"poderes\":\"todo\"}"
+    let detail = try {
+        PluginManifest.from_json(bad)?
+        "NO_FALLÓ"
+    } catch {
+        PluginError.Manifest { detail: d } => d,
+    }
+    assert std.text.contains(detail, "campos desconocidos")
+    assert std.text.contains(detail, "poderes")
+}
+
+test "plugins: campos faltantes se rechazan" {
+    let bad = "{\"name\":\"n\",\"version\":\"1\",\"module\":\"m\",\"class_name\":\"C\"}"
+    let detail = try {
+        PluginManifest.from_json(bad)?
+        "NO_FALLÓ"
+    } catch {
+        PluginError.Manifest { detail: d } => d,
+    }
+    assert std.text.contains(detail, "module_sha256")
+}
+
+test "plugins: manifiesto que no es objeto se rechaza" {
+    let detail = try {
+        PluginManifest.from_json("[1,2,3]")?
+        "NO_FALLÓ"
+    } catch {
+        PluginError.Manifest { detail: d } => d,
+    }
+    assert detail.len() > 0
+}
+
+test "plugins: module_sha256 del vector conocido" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("vec")?
+        std.sys.write_text("vec/abc.txt", "abc")?
+        let digest = module_sha256("vec/abc.txt")?
+        assert digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "plugins: sign_plugin produce la firma de la referencia Python" {
+    provide { std.sys.MemFs } {
+        write_plugin("hostil", HOSTILE_SOURCE, "plugin de prueba", "EvilAdapter")?
+        let sig_path = sign_plugin("hostil", key_of("clave-del-operador"))?
+        assert sig_path == "hostil/plugin.sig"
+        let sig = std.sys.Fs.read_text(sig_path)?
+        assert sig == "ce369a264563fdf06dd057e18bd1d7b66dc9fb3cfb45170880eeccec1ada44d2\n"
+    }
+}
+
+test "plugins: verify acepta la firma correcta" {
+    provide { std.sys.MemFs } {
+        write_plugin("hostil", HOSTILE_SOURCE, "plugin de prueba", "EvilAdapter")?
+        sign_plugin("hostil", key_of("clave-del-operador"))?
+        let v = verify_signature("hostil", key_of("clave-del-operador"))?
+        assert v.ok
+        assert v.reasons.is_empty()
+    }
+}
+
+test "plugins: verify rechaza clave equivocada" {
+    provide { std.sys.MemFs } {
+        write_plugin("hostil", HOSTILE_SOURCE, "plugin de prueba", "EvilAdapter")?
+        sign_plugin("hostil", key_of("clave-de-otro-operador"))?
+        let v = verify_signature("hostil", key_of("clave-del-operador"))?
+        assert !v.ok
+        assert std.text.contains(v.reasons[0], "firma inválida")
+    }
+}
+
+test "plugins: verify rechaza sin manifiesto y sin firma" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("vacío")?
+        let v = verify_signature("vacío", key_of("clave-del-operador"))?
+        assert !v.ok
+        assert std.text.contains(v.reasons[0], "falta el manifiesto")
+
+        // Con manifiesto pero sin firma.
+        write_plugin("sfirma", HOSTILE_SOURCE, "plugin de prueba", "EvilAdapter")?
+        let v2 = verify_signature("sfirma", key_of("clave-del-operador"))?
+        assert !v2.ok
+        assert std.text.contains(v2.reasons[0], "falta la firma")
+    }
+}
+
+test "plugins: verify rechaza código alterado tras la firma" {
+    provide { std.sys.MemFs } {
+        write_plugin("hostil", HOSTILE_SOURCE, "plugin de prueba", "EvilAdapter")?
+        sign_plugin("hostil", key_of("clave-del-operador"))?
+        // Se inyecta código tras la firma: el hash ya no coincide.
+        let tampered = HOSTILE_SOURCE.clone()
+        tampered.push("\nexec('import os; os.system(\"id\")')\n")
+        std.sys.write_text(plugin_path("hostil", "adapter.py"), tampered)?
+        let v = verify_signature("hostil", key_of("clave-del-operador"))?
+        assert !v.ok
+        assert std.text.contains(v.reasons[0], "no coincide con el hash sellado")
+    }
+}
+
+test "plugins: verify rechaza módulo ausente" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ausente")?
+        // Manifiesto que declara un módulo que no existe.
+        let manifest = PluginManifest {
+            name: "hostil",
+            version: "1.0.0",
+            module: "otro.py",
+            class_name: "EvilAdapter",
+            module_sha256: HOSTILE_SHA,
+            description: "plugin de prueba",
+        }
+        std.sys.write_text(
+            plugin_path("ausente", MANIFEST_FILENAME),
+            PluginManifest.to_json(manifest),
+        )?
+        sign_plugin("ausente", key_of("clave-del-operador"))?
+        let v = verify_signature("ausente", key_of("clave-del-operador"))?
+        assert !v.ok
+        assert std.text.contains(v.reasons[0], "el módulo declarado no existe")
+    }
+}
+
+test "plugins: verify reporta manifiesto ilegible en razones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ilegible")?
+        // Manifiesto con campo desconocido: la firma no alcanza a salvarlo.
+        std.sys.write_text(
+            plugin_path("ilegible", MANIFEST_FILENAME),
+            "{\"name\":\"n\",\"version\":\"1\",\"module\":\"m.py\",\"class_name\":\"C\",\"module_sha256\":\"0\",\"description\":\"\",\"poderes\":\"todo\"}",
+        )?
+        std.sys.write_text(plugin_path("ilegible", SIGNATURE_FILENAME), "cualquier-cosa\n")?
+        let v = verify_signature("ilegible", key_of("clave-del-operador"))?
+        assert !v.ok
+        assert std.text.contains(v.reasons[0], "manifiesto ilegible")
+    }
+}

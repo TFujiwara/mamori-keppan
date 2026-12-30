@@ -103,3 +103,23 @@ test "engineer: la inyección en hallazgos no se autonomina en rules/" {
         assert nodes.len() == 2 // caso + borrador; nada se autonomina
     }
 }
+
+test "engineer: harden solo recibe hechos validados (JSON con procedencia)" {
+    // Hecho validado del grafo: objeto JSON.
+    assert harden_facts_ok("{\"indicator\": \"mimikatz.exe\", \"source\": \"wazuh\", \"case\": \"case-1\"}")
+    // Binario en crudo (bytes NUL): Harden nunca recibe el binario.
+    let raw = Vec.new<u8>()
+    raw.push(87) // 'W'
+    raw.push(0) // NUL: marca de contenido binario
+    raw.push(88) // 'X'
+    let binary = std.text.from_utf8_slice(raw) ?? ""
+    assert !harden_facts_ok(binary)
+    // Prosa y YAML sin validar: tampoco son hechos validados.
+    assert !harden_facts_ok("mimikatz detectado en prod-web-server")
+    assert !harden_facts_ok("title: regla\nstatus: test\n")
+    // JSON que no es objeto (array, cadena suelta): denegar por defecto.
+    assert !harden_facts_ok("[1, 2, 3]")
+    assert !harden_facts_ok("\"solo una cadena\"")
+    // Ilegible: denegar por defecto.
+    assert !harden_facts_ok("")
+}

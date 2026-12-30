@@ -157,7 +157,9 @@ pub fn PurpleSession.run(
                     }
                 }
                 if accepted {
-                    matrix.record_rule(tid, doc)
+                    // El purple redacta Sigma: la regla propuesta lleva su
+                    // tipo en la abstracción v1.0 (sigma|yara).
+                    matrix.record_rule(tid, ProposedRule { rule_type: "sigma", doc: doc.clone() })
                     // La técnica origen siempre existe (la fila salió de una
                     // técnica); el lookup repetido evita depender de si la
                     // match anterior consumió `technique`.

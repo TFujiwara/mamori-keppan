@@ -1,0 +1,195 @@
+/// Adaptador YARA — segundo tipo de regla junto a Sigma, con la misma
+/// tubería: borrador, prueba y aprobación humana. Nada se activa solo.
+///
+/// Blood no trae motor YARA: ni la prueba contra el corpus legítimo ni el
+/// escaneo de endpoints los ejecuta este repo — son responsabilidad del
+/// operador detrás del servicio `YaraEngine` (como el transporte gRPC de
+/// Velociraptor: capa Live fuera del repo). Sin capa provista no hay camino:
+/// denegar por defecto.
+///
+/// - `validate_yara_rule`: validación estructural pura (sin regex, como la
+///   guarda VQL): palabra clave `rule`, nombre, llaves balanceadas y sección
+///   `condition:`. Denegar por defecto: cualquier forma ilegible es problema.
+/// - `propose_yara_rule`: antes de proponer una regla YARA se prueba contra
+///   un corpus de ficheros legítimos del entorno; si salta en alguno, NO
+///   llega a la bandeja (YaraError.FalsePositive).
+/// - `scan_params_ok`: tope de CPU y de tiempo obligatorio en params de un
+///   escaneo de endpoint (acción de nivel 2).
+/// - Escanear con YARA en endpoints es una acción de nivel 2 (registro de
+///   `mamori.core`: yara_scan, con aprobación y alcance limitado a un host o
+///   grupo del caso). Leer resultados de un escaneo ya hecho sigue siendo
+///   nivel 0: leer no toca el endpoint — los resultados son dato, no pasan
+///   por la puerta de aprobación.
+namespace mamori.adapters
+
+/// Errores del adaptador YARA (tipados: denegar por defecto).
+pub enum YaraError {
+    /// La regla no es YARA válido (validación estructural).
+    BadRule { detail: str }
+    /// Fallo del motor (capa de pruebas/escaneo del operador).
+    Engine { detail: str }
+    /// La regla salta en un fichero legítimo del corpus de prueba: falso
+    /// positivo — la regla no llega a la bandeja.
+    FalsePositive { detail: str }
+}
+
+/// Fichero legítimo del corpus de prueba previa: nombre y contenido.
+pub struct LegitFile {
+    pub name: str
+    pub content: str
+}
+
+/// Tope de CPU y de tiempo de un escaneo de endpoint (nivel 2). Los topes
+/// vienen en los params de la acción; `default_scan_limits` es el máximo
+/// permitido: un escaneo pide topes propios, jamás los del framework.
+@derive(Copy)
+pub struct ScanLimits {
+    pub max_cpu_seconds: u64
+    pub max_time_seconds: u64
+}
+
+/// Topes por defecto (el marco máximo): 5 min de CPU, 10 min de wall clock.
+pub fn default_scan_limits() -> ScanLimits {
+    ScanLimits { max_cpu_seconds: 300, max_time_seconds: 600 }
+}
+
+// --------
+// Servicio del motor (capa Live del operador; Fixed para tests).
+// --------
+
+/// Motor YARA del operador: prueba una regla contra ficheros y devuelve los
+/// nombres de los que salta. Quien porta el motor real (binding YARA, capa
+/// Live fuera del repo) provee esta capa; los tests proveen YaraEngine.Fixed.
+pub shareable service YaraEngine {
+    /// Prueba `rule` contra `files`; devuelve el nombre de los ficheros que
+    /// saltan (vacío = la regla no salta en ninguno).
+    fn scan(rule: str, files: Vec<LegitFile>) -> Vec<str> fails { YaraError }
+}
+
+/// Capa de pruebas determinista: devuelve un conjunto fijo de disparos.
+pub layer YaraEngine.Fixed(move hits: Vec<str>): YaraEngine {
+    fn scan(rule: str, files: Vec<LegitFile>) -> Vec<str> fails { YaraError } {
+        hits.clone()
+    }
+}
+
+// --------
+// Validación estructural (sin regex, como la guarda VQL).
+// --------
+
+/// Cuenta un byte ASCII en `text` (sin regex: escaneo manual).
+priv fn count_byte(text: str, b: u8) -> u64 {
+    let n: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= text.len() {
+            break n
+        }
+        if text.byte(i) == b {
+            n = n + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// Devuelve la lista de problemas de la regla YARA en `text`; vacía significa
+/// estructuralmente válida. Denegar por defecto: cualquier forma ilegible es
+/// problema (no una lista vacía que alguien pudiera interpretar como válida).
+///
+/// Chequeos: empieza por `rule`, nombre no vacío, llaves balanceadas y
+/// sección `condition:` (YARA la exige). Los comentarios no se toleran
+/// delante: el borrador sale limpio del redactor.
+pub fn validate_yara_rule(text: str) -> Vec<str> {
+    let problems: Vec<str> = Vec.new<str>()
+    let trimmed = std.text.trim_start(text)
+    if !trimmed.starts_with("rule") {
+        problems.push("la regla no empieza con la palabra clave 'rule'")
+    } else {
+        // Nombre: tras "rule", no vacío y no "{" inmediato.
+        let rest = std.text.trim_start(trimmed[4..])
+        if rest.is_empty() || rest.starts_with("{") {
+            problems.push("falta el nombre de la regla")
+        }
+    }
+    // Llaves balanceadas: cada "{" abre una, cada "}" cierra.
+    let opens = count_byte(text, 123) // '{'
+    let closes = count_byte(text, 125) // '}'
+    if opens != closes {
+        problems.push("las llaves no están balanceadas")
+    }
+    if opens == 0 {
+        problems.push("la regla no tiene cuerpo")
+    }
+    // condition: es obligatorio en YARA.
+    if !text.contains("condition:") {
+        problems.push("falta la sección 'condition:'")
+    }
+    problems
+}
+
+// --------
+// Tubería de borrador YARA (nivel 1): validación + prueba previa.
+// --------
+
+/// Prueba una regla YARA borrador y la deja propuesta si pasa las dos
+/// puertas:
+///
+/// 1. Validación estructural (denegar por defecto: BadRule).
+/// 2. Prueba contra el corpus de ficheros legítimos del entorno: si salta en
+///    alguno, NO llega a la bandeja (FalsePositive). Un borrador que salta en
+///    legítimos es ruido, no una propuesta.
+///
+/// Lo que llega a la bandeja es un borrador para revisión humana: nada se
+/// activa solo (el despliegue de reglas no existe en este adaptador).
+pub fn propose_yara_rule(draft: str, legit: Vec<LegitFile>) -> str
+    needs { YaraEngine }
+    fails { YaraError }
+{
+    let problems = validate_yara_rule(draft)
+    if !problems.is_empty() {
+        fail YaraError.BadRule { detail: std.text.join(problems, "; ") }
+    }
+    let hits = YaraEngine.scan(draft, legit)?
+    if !hits.is_empty() {
+        fail YaraError.FalsePositive {
+            detail: "la regla salta en ficheros legítimos (${std.text.join(hits, ", ")}): no llega a la bandeja"
+        }
+    }
+    draft.clone()
+}
+
+// --------
+// Topes del escaneo de endpoint (nivel 2).
+// --------
+
+/// Forma mínima de los params de un yara_scan: topes de CPU y de tiempo.
+@derive(Copy, std.Json)
+priv struct ScanParamsShape {
+    pub max_cpu_seconds: Option<u64>
+    pub max_time_seconds: Option<u64>
+}
+
+/// ¿Los params del escaneo llevan tope de CPU y de tiempo explícitos,
+/// positivos y dentro del marco máximo? Denegar por defecto: params ilegibles,
+/// ausentes, cero o por encima de `default_scan_limits` son false. Un
+/// escaneo de endpoint pide topes propios; el tope del framework es el
+/// máximo, nunca el valor por defecto en silencio.
+pub fn scan_params_ok(params: str) -> bool {
+    let decoded = try std.json.decode<ScanParamsShape>(params)
+    let d = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let lim = default_scan_limits()
+    let cpu = match d.max_cpu_seconds {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let time = match d.max_time_seconds {
+        .Some(n) => n,
+        .None => return false,
+    }
+    if cpu == 0 || time == 0 {
+        return false
+    }
+    cpu <= lim.max_cpu_seconds && time <= lim.max_time_seconds
+}

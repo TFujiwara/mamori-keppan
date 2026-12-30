@@ -58,3 +58,23 @@ test "coverage: markdown de la tabla" {
     assert std.text.contains(md, "LSASS Memory")
     assert std.text.contains(md, "revisión humana")
 }
+
+test "coverage: la columna de tipo sale sigma|yara (abstracción v1.0)" {
+    let doc = yaml.parse("title: regla de prueba\n")?
+    // Fila sigma: la columna de tipo sale con el tipo de la regla propuesta.
+    let m = CoverageMatrix.new()
+    m.record_rule("T1003.002", ProposedRule { rule_type: "sigma", doc: doc.clone() })
+    let md = m.to_markdown()
+    assert std.text.contains(md, "| Tipo |")
+    assert std.text.contains(md, "| sigma |")
+    // Fila yara: mismo canal, otro tipo.
+    let m2 = CoverageMatrix.new()
+    m2.record_rule("AML.T0051", ProposedRule { rule_type: "yara", doc: doc.clone() })
+    assert std.text.contains(m2.to_markdown(), "| yara |")
+    // Sin regla propuesta: el tipo sale como guión (no se inventa).
+    let m3 = CoverageMatrix.new()
+    m3.record_execution("T1055", "Process Injection")
+    let md3 = m3.to_markdown()
+    assert std.text.contains(md3, "T1055")
+    assert std.text.contains(md3, "| — |")
+}

@@ -126,3 +126,36 @@ test "responder: el orden de los campos no importa (fiel a json.loads)" {
     assert (r.target_id ?? "") == "host-01"
     assert (r.reasoning ?? "") == "por qué"
 }
+
+/// Propuesta de yara_scan SIN topes de CPU/tiempo (debe rechazarse).
+const RESPONDER_YARA_NO_LIMITS: str = "```json\n{\n  \"action_type\": \"yara_scan\",\n  \"target_type\": \"host\",\n  \"target_id\": \"host-01\",\n  \"params\": {\"reason\": \"verificar actividad\"},\n  \"reasoning\": \"posible malware en host-01\"\n}\n```\n"
+
+/// Propuesta de yara_scan CON topes explícitos dentro del marco (debe
+/// quedar pendiente de aprobación).
+const RESPONDER_YARA_LIMITED: str = "```json\n{\n  \"action_type\": \"yara_scan\",\n  \"target_type\": \"host\",\n  \"target_id\": \"host-01\",\n  \"params\": {\"max_cpu_seconds\": 60, \"max_time_seconds\": 120},\n  \"reasoning\": \"posible malware en host-01\"\n}\n```\n"
+
+test "responder: yara_scan sin topes de CPU/tiempo se rechaza" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(RESPONDER_YARA_NO_LIMITS, "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "hallazgos")?
+        // Denegar por defecto: un escaneo de endpoint sin topes explícitos
+        // no llega a la bandeja (nivel 2 exige tope de CPU y de tiempo).
+        assert proposal.is_none()
+    }
+}
+
+test "responder: yara_scan con topes queda pendiente de aprobación" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, mamori.llm.LLM.Fixed(RESPONDER_YARA_LIMITED, "stub-responder") } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "hallazgos")?
+        assert proposal.is_some()
+        let node = std.Option.get(proposal)?
+        // Pendiente: el agente no ejecuta ni aprueba (estructural).
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<mamori.core.ProposalData>(node.data)?
+        assert data.action_type == "yara_scan"
+        assert data.target_id == "host-01"
+    }
+}

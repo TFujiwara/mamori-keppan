@@ -40,3 +40,22 @@ test "action: specs con tipo de objetivo y descripción" {
         .None => assert false,
     }
 }
+test "action: yara_scan está en el registro y es reversible (involución mutua)" {
+    // Escanear endpoints es nivel 2: registro explícito + aprobación.
+    assert is_known_action("yara_scan")
+    assert is_reversible("yara_scan")
+    assert is_reversible("yara_scan_cancel")
+    let spec = std.Option.get(get_action_spec("yara_scan"))?
+    assert spec.target_type == "host"
+    assert spec.inverse_type == "yara_scan_cancel"
+    let cancel = std.Option.get(get_action_spec("yara_scan_cancel"))?
+    assert cancel.inverse_type == "yara_scan"
+    // Alimentar el prompt del proponente: el registro lo incluye.
+    let found = false
+    for s in all_action_specs() {
+        if s.action_type == "yara_scan" {
+            found = true
+        }
+    }
+    assert found
+}

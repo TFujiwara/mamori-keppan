@@ -66,6 +66,23 @@ pub fn get_action_spec(action_type: str) -> Option<ActionSpec> {
             target_type: "account",
             description: "Habilitar de nuevo una cuenta deshabilitada",
         })
+    } else if action_type == "yara_scan" {
+        // Escanear con YARA en endpoints es nivel 2: toca el endpoint, así
+        // que exige aprobación, alcance limitado (un host o un grupo del
+        // caso) y tope de CPU y de tiempo explícitos (scan_params_ok).
+        Option.Some(ActionSpec {
+            action_type: "yara_scan",
+            inverse_type: "yara_scan_cancel",
+            target_type: "host",
+            description: "Escanear un host con YARA (tope de CPU y de tiempo explícito; alcance limitado a un host o grupo del caso)",
+        })
+    } else if action_type == "yara_scan_cancel" {
+        Option.Some(ActionSpec {
+            action_type: "yara_scan_cancel",
+            inverse_type: "yara_scan",
+            target_type: "host",
+            description: "Cancelar un escaneo YARA en curso en un host",
+        })
     } else {
         Option.None
     }
@@ -104,6 +121,8 @@ pub fn all_action_specs() -> Vec<ActionSpec> {
     types.push("unblock_indicator")
     types.push("disable_account")
     types.push("enable_account")
+    types.push("yara_scan")
+    types.push("yara_scan_cancel")
     let specs = Vec.new<ActionSpec>()
     for t in types {
         let .Some(s) = get_action_spec(t) else { continue }

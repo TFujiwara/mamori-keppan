@@ -127,3 +127,37 @@ pub fn EngineerAgent.draft_rule_from_findings(
     }
     draft
 }
+
+// --------
+// Guard de hechos para Harden (v1.0).
+// --------
+
+/// ¿`facts` son hechos ya validados que Harden puede recibir?
+///
+/// Harden nunca recibe el binario ni sus cadenas en crudo: solo hechos ya
+/// validados (el dato JSON con procedencia que guarda el grafo del caso).
+/// Denegar por defecto: contenido binario (bytes NUL) o blobs que no son un
+/// objeto JSON son false — quien redacta reglas YARA/Sigma a partir de un
+/// binario debe pasar primero por el motor (prueba contra el corpus
+/// legítimo) y entregar al agente el hecho validado, no la cadena cruda.
+pub fn harden_facts_ok(facts: str) -> bool {
+    // Bytes NUL: contenido binario, nunca un hecho validado.
+    loop (i: u64 = 0) {
+        if i >= facts.len() {
+            break
+        }
+        if facts.byte(i) == 0 {
+            return false
+        }
+        continue(i + 1)
+    }
+    // Un hecho validado es un objeto JSON (la forma del dato del grafo);
+    // un blob crudo, una cadena suelta o YAML no son hechos validados.
+    let is_object = try {
+        let v = std.json.Value.parse(facts)?
+        std.json.Value.is_object(v)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    is_object
+}

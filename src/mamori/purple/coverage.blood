@@ -10,6 +10,16 @@
 /// igual que las filas del dict original.
 namespace mamori.purple
 
+/// Regla propuesta: segundo tipo de regla junto a Sigma (v1.0). La
+/// abstracción que comparte la tubería borrador→prueba→aprobación: tipo
+/// "sigma" o "yara" + el documento yaml. Nada se activa solo: la regla
+/// propuesta es un borrador para revisión humana.
+pub struct ProposedRule {
+    /// "sigma" o "yara".
+    pub rule_type: str
+    pub doc: yaml.Doc
+}
+
 /// Estado de una técnica a lo largo de las seis fases del purple.
 pub struct CoverageRow {
     pub technique_id: str
@@ -18,7 +28,7 @@ pub struct CoverageRow {
     /// la detección base ya cubría la técnica (fase 3)
     pub detected: bool
     /// borrador propuesto (fase 4), status: test
-    pub rule: Option<yaml.Doc>
+    pub rule: Option<ProposedRule>
     /// la regla alerta en la re-emulación sin FPs (fase 5)
     pub validated: bool
     pub notes: Vec<str>
@@ -80,7 +90,7 @@ pub fn CoverageMatrix.record_detection(mut m: CoverageMatrix, technique_id: str,
     m.rows[i].detected = detected
 }
 
-pub fn CoverageMatrix.record_rule(mut m: CoverageMatrix, technique_id: str, rule: yaml.Doc) {
+pub fn CoverageMatrix.record_rule(mut m: CoverageMatrix, technique_id: str, rule: ProposedRule) {
     let i = row_for(mut m, technique_id, "")
     m.rows[i].rule = Option.Some(rule.clone())
 }
@@ -125,10 +135,11 @@ pub fn CoverageMatrix.uncovered(m: CoverageMatrix) -> Vec<u64> {
 /// Título de la regla propuesta (si existe; propiedad ``rule_title`` del
 /// original).
 pub fn CoverageRow.rule_title(row: CoverageRow) -> Option<str> {
-    let doc = match row.rule {
-        .Some(d) => d,
+    let proposed = match row.rule {
+        .Some(r) => r,
         .None => return .None,
     }
+    let doc = proposed.doc
     let root = match yaml.Doc.root_id(doc) {
         .Some(id) => id,
         .None => return .None,
@@ -144,11 +155,17 @@ pub fn CoverageMatrix.to_markdown(m: CoverageMatrix) -> str {
     let lines: Vec<str> = Vec.new<str>()
     lines.push("# Matriz de cobertura purple")
     lines.push("")
-    lines.push("| Técnica | Nombre | Ejecutada | Detectada (base) | Regla propuesta | Validada |")
-    lines.push("|---------|--------|-----------|------------------|-----------------|----------|")
+    lines.push("| Técnica | Nombre | Ejecutada | Detectada (base) | Regla propuesta | Tipo | Validada |")
+    lines.push("|---------|--------|-----------|------------------|-----------------|------|----------|")
     for i in 0..m.rows.len() {
         let title = match CoverageRow.rule_title(m.rows[i]) {
             .Some(t) => t,
+            .None => "—",
+        }
+        // Tipo de regla propuesta (sigma|yara): la columna que la v1.0 añade
+        // junto a Sigma. Sin regla, sin tipo.
+        let rule_type = match m.rows[i].rule {
+            .Some(r) => r.rule_type.clone(),
             .None => "—",
         }
         let line: str = "| "
@@ -170,6 +187,8 @@ pub fn CoverageMatrix.to_markdown(m: CoverageMatrix) -> str {
         line.push(" | ")
         line.push(title)
         line.push(" | ")
+        line.push(rule_type)
+        line.push(" | ")
         if m.rows[i].validated {
             line.push("✅")
         } else {
@@ -178,7 +197,7 @@ pub fn CoverageMatrix.to_markdown(m: CoverageMatrix) -> str {
         line.push(" |")
         lines.push(line)
         for note in m.rows[i].notes {
-            let note_line: str = "| | | | | | ⚠️ "
+            let note_line: str = "| | | | | | | ⚠️ "
             note_line.push(note)
             note_line.push(" |")
             lines.push(note_line)

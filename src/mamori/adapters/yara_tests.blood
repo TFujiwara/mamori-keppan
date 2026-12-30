@@ -1,0 +1,84 @@
+/// Tests del adaptador YARA (v1.0): validación estructural, prueba previa
+/// contra el corpus legítimo y topes del escaneo de endpoint.
+///
+/// YaraEngine.Fixed: determinista, sin motor real (el motor es capa Live del
+/// operador, fuera del repo — como el transporte gRPC de Velociraptor).
+namespace mamori.adapters
+
+/// Regla YARA estructuralmente válida.
+const YARA_VALID_RULE: str = "rule mamori_test {\nstrings:\n  $$s = \"mimikatz\"\ncondition:\n  $$s at 0\n}\n"
+
+test "yara: validación estructural acepta la válida y rechaza la ilegible" {
+    assert validate_yara_rule(YARA_VALID_RULE).is_empty()
+    // Sin palabra clave rule.
+    assert !validate_yara_rule("strings:\n  $$s = \"x\"\ncondition:\n  $$s\n").is_empty()
+    // Sin nombre de regla.
+    assert !validate_yara_rule("rule {\ncondition:\n  true\n}\n").is_empty()
+    // Llaves desbalanceadas.
+    assert !validate_yara_rule("rule x {\ncondition:\n  true\n").is_empty()
+    // Sin condition: (YARA la exige).
+    assert !validate_yara_rule("rule x {\nstrings:\n  $$s = \"y\"\n}\n").is_empty()
+    // Vacía.
+    assert !validate_yara_rule("").is_empty()
+}
+
+test "yara: propose rechaza la regla ilegible (denegar por defecto)" {
+    provide { YaraEngine.Fixed(Vec.new<str>()) } {
+        let outcome = try {
+            propose_yara_rule("esto no es yara", Vec.new<LegitFile>())?
+            "ok"
+        } catch {
+            YaraError.BadRule { .. } => "bad",
+            _ => ?,
+        }
+        assert outcome == "bad"
+    }
+}
+
+test "yara: la regla llega a la bandeja si no salta en los legítimos" {
+    provide { YaraEngine.Fixed(Vec.new<str>()) } {
+        let legit = Vec.new<LegitFile>()
+        legit.push(LegitFile { name: "notepad.exe", content: "binario legítimo" })
+        legit.push(LegitFile { name: "script.sh", content: "#!/bin/sh\necho legítimo" })
+        let proposed = propose_yara_rule(YARA_VALID_RULE, legit)?
+        // Llega a la bandeja: borrador para revisión humana (nada se activa
+        // solo — el despliegue no existe en este adaptador).
+        assert proposed == YARA_VALID_RULE
+    }
+}
+
+test "yara: si salta en un legítimo NO llega a la bandeja" {
+    let hits = Vec.new<str>()
+    hits.push("notepad.exe")
+    provide { YaraEngine.Fixed(hits) } {
+        let legit = Vec.new<LegitFile>()
+        legit.push(LegitFile { name: "notepad.exe", content: "legítimo" })
+        let outcome = try {
+            propose_yara_rule(YARA_VALID_RULE, legit)?
+            "ok"
+        } catch {
+            YaraError.FalsePositive { .. } => "fp",
+            _ => ?,
+        }
+        // Falso positivo en corpus legítimo: la regla no llega a la bandeja.
+        assert outcome == "fp"
+    }
+}
+
+test "yara: scan_params_ok exige topes explícitos dentro del marco" {
+    // Con topes propios dentro del marco (300s CPU / 600s wall): ok.
+    assert scan_params_ok("{\"max_cpu_seconds\": 60, \"max_time_seconds\": 120}")
+    // Sin topes: denegar por defecto.
+    assert !scan_params_ok("{\"reason\": \"verificar\"}")
+    assert !scan_params_ok("{}")
+    // Cero: denegar por defecto.
+    assert !scan_params_ok("{\"max_cpu_seconds\": 0, \"max_time_seconds\": 0}")
+    // Por encima del marco máximo: denegar por defecto.
+    assert !scan_params_ok("{\"max_cpu_seconds\": 301, \"max_time_seconds\": 600}")
+    assert !scan_params_ok("{\"max_cpu_seconds\": 300, \"max_time_seconds\": 601}")
+    // Solo uno de los dos topes: denegar por defecto.
+    assert !scan_params_ok("{\"max_cpu_seconds\": 60}")
+    // Params ilegibles: denegar por defecto.
+    assert !scan_params_ok("no-es-json")
+    assert !scan_params_ok("[1,2,3]")
+}

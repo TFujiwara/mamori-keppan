@@ -184,6 +184,14 @@ pub fn ResponderAgent.propose_response(
         }
         .None => Option.None,
     }
+    // yara_scan exige tope de CPU y de tiempo explícitos: escanear endpoints
+    // es nivel 2 y un escaneo sin topes (o por encima del marco) se rechaza
+    // (denegar por defecto: la propuesta no llega a la bandeja).
+    if action_type == "yara_scan" {
+        if !mamori.adapters.scan_params_ok(params.clone() ?? "{}") {
+            return Option.None
+        }
+    }
     // La puerta valida y registra; sus ApprovalError vuelven la propuesta a
     // None (fiel al except ApprovalError del original).
     try {

@@ -73,7 +73,8 @@ audita con `pip-audit`.
 - **Referencia criptográfica**: Python firma con `hashlib` (battle-tested);
   Blood con `std.crypto` (pre-alpha según la guía del toolchain). Revisión
   diferencial y vectores de referencia en [`crypto-review.md`](crypto-review.md);
-  hasta auditoría aguas arriba, esta versión es experimental.
+  hasta auditoría aguas arriba, esta versión es experimental (el criterio de
+  salida de la etiqueta está escrito en la revisión).
 
 ## Cómo verificar cada afirmación
 

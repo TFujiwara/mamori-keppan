@@ -49,7 +49,10 @@ del autor antes del primer commit público.
       referencia pasa (9/9, `src/mamori/core/crypto_kat_tests.blood`,
       2026-12-30) pero no audita la implementación. Hasta confirmación aguas
       arriba la versión Blood es **experimental**
-      (`docs/crypto-review.md`) y se mantiene la Python como referencia.
+      (`docs/crypto-review.md`) y se mantiene la Python como referencia. El
+      criterio de salida de la etiqueta está escrito en esa revisión:
+      auditoría aguas upstream de `std.crypto` o firma con librería auditada;
+      si no, se queda.
 - [ ] **Identidad de GitHub y dominio:** en GitHub ya existen varios
       proyectos "mamori" (bajo otros dueños: rbah31, OTA-EITA, xavidop,
       mamori-io, hayderali1, datenwissenschaften) — entre ellos un benchmark

@@ -71,3 +71,20 @@ pasa — el valor que devolvió la toolchain coincidía con `hashlib`.
   hasta confirmación aguas arriba.
 - El KAT queda como test permanente: si un toolchain futuro cambia
   `std.crypto`, la suite se pone roja y el cambio se ve el mismo día.
+
+## Criterio de salida de «experimental»
+
+Refina la decisión de arriba: la etiqueta se quita sólo por alguna de estas
+dos vías, y ninguna fecha ni versión la retira por sí sola.
+
+1. **Auditoría aguas upstream**: Blood publica una auditoría de `std.crypto`
+   (fuente disponible y revisada por un tercero independiente) y el KAT
+   diferencial sigue en verde contra la versión auditada.
+2. **Firma con librería auditada**: esta versión pasa a sellar la cadena con
+   una librería de implementación madura y revisable, manteniendo la cadena
+   interoperable con la versión Python (prueba cruzada:
+   `tests/fixtures/` y `src/mamori/core/interop_tests.blood`).
+
+Si ninguna de las dos vías se cumple, **la etiqueta se queda para siempre**:
+mientras dure, la versión Python sigue siendo la referencia y la firma Blood
+no se usa como única evidencia en producción.

@@ -166,3 +166,134 @@ test "audit: manipular la firma se detecta" {
         assert !log.verify_chain()?
     }
 }
+
+test "audit: esquema 2 guarda agente concreto y perfil de permisos" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        let e = log.record(
+            "contain",
+            "execute_action",
+            Option.Some("p1"),
+            Option.None,
+            Option.Some("executed"),
+            Option.None,
+            Option.Some("contain"),
+            Option.Some("responder"),
+        )?
+        assert e.schema == Option.Some(2)
+        assert (e.agent ?? "") == "contain"
+        assert (e.profile ?? "") == "responder"
+        assert log.verify_chain()?
+        // Denegar por defecto: agente sin perfil (o viceversa) no declara
+        // procedencia de agente → forma histórica.
+        let partial = log.record("watch", "triage", Option.None, Option.None, Option.None, Option.None, Option.Some("watch"), Option.None)?
+        assert partial.schema.is_none()
+        assert log.verify_chain()?
+    }
+}
+
+test "audit: la cadena verifica igual sobre registros antiguos y nuevos" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        // Registro ANTIGUO real: línea JSONL sin los campos de esquema 2
+        // (como los que dejó la v1.0). El hash se recalcula con el payload
+        // legacy para que la entrada antigua sea auténtica.
+        let payload = AuditPayload {
+            ts: "2020-01-01T00:00:00Z",
+            actor: "reader",
+            action: "triage",
+            target: Option.None,
+            detail: Option.None,
+            decision: Option.None,
+            approver: Option.None,
+            prev: ZERO_HASH,
+        }
+        let h = sha256_hex(std.json.encode(payload))
+        let legacy = "{\"seq\":0,\"id\":\"legacy-1\",\"timestamp\":\"2020-01-01T00:00:00Z\",\"actor\":\"reader\",\"action\":\"triage\",\"target\":null,\"detail\":null,\"decision\":null,\"approver\":null,\"prev_hash\":\"${ZERO_HASH}\",\"entry_hash\":\"${h}\",\"signature\":null}"
+        append_line(log.path, legacy)?
+        // Lo antiguo decodifica (los campos ausentes son None) y verifica.
+        assert log.verify_chain()?
+        // Registro NUEVO encima: esquema 2 con agente y perfil.
+        let e = log.record(
+            "watch",
+            "group_alerts",
+            Option.Some("case-001"),
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.Some("watch"),
+            Option.Some("reader"),
+        )?
+        assert e.schema == Option.Some(2)
+        assert e.prev_hash != ZERO_HASH
+        // Antiguos y nuevos verifican igual: nada se reescribió.
+        assert log.verify_chain()?
+    }
+}
+
+test "audit: la tabla de equivalencias resuelve los nombres antiguos al leer" {
+    // reader → watch o hunt, según el caso.
+    assert audit_actor_equivalent("reader", "triage", Option.None) == "watch"
+    assert audit_actor_equivalent("reader", "group_alerts", Option.None) == "watch"
+    assert audit_actor_equivalent("reader", "hunt_case", Option.None) == "hunt"
+    assert audit_actor_equivalent("reader", "query", Option.Some("VQL sobre host-01")) == "hunt"
+    assert audit_actor_equivalent("reader", "analizar", Option.Some("investiga el host-01")) == "hunt"
+    // engineer → harden; responder → contain.
+    assert audit_actor_equivalent("engineer", "draft_rule", Option.None) == "harden"
+    assert audit_actor_equivalent("responder", "propose_action", Option.None) == "contain"
+    // Los demás se dejan tal cual (humanos, sistema, puerta).
+    assert audit_actor_equivalent("ana", "approve_action", Option.None) == "ana"
+    assert audit_actor_equivalent("system", "startup", Option.None) == "system"
+    assert audit_actor_equivalent("approval_gate", "execute_action", Option.None) == "approval_gate"
+    // El resolvedor de entrada usa la tabla sobre actor+action+detail.
+    let e = AuditEntry {
+        seq: 0,
+        id: "x",
+        timestamp: "2020-01-01T00:00:00Z",
+        actor: "engineer",
+        action: "draft_rule",
+        target: Option.None,
+        detail: Option.None,
+        decision: Option.None,
+        approver: Option.None,
+        prev_hash: ZERO_HASH,
+        entry_hash: "h",
+        signature: Option.None,
+    }
+    assert e.actor_equivalent() == "harden"
+}
+
+test "audit: borrar una entrada se detecta (la cadena queda rota)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        log.record("agent", "triage")?
+        log.record("agent", "isolate", Option.Some("host-01"))?
+        assert log.verify_chain()?
+        // Manipulación: borrar la primera línea (la entrada restante lleva
+        // prev_hash de la borrada; la verificación arranca en ZERO_HASH).
+        let text = std.sys.Fs.read_text("audit.jsonl")?
+        let lines = text.lines()
+        assert lines.len() == 2
+        std.sys.write_text("audit.jsonl", lines[1].clone())?
+        assert !log.verify_chain()?
+    }
+}
+
+test "audit: reordenar entradas se detecta (el encadenado no cuadra)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let log = AuditLog { path: "audit.jsonl" }
+        log.record("agent", "triage")?
+        log.record("agent", "block", Option.Some("host-02"))?
+        log.record("agent", "isolate", Option.Some("host-01"))?
+        assert log.verify_chain()?
+        // Manipulación: intercambiar las dos primeras líneas.
+        let text = std.sys.Fs.read_text("audit.jsonl")?
+        let lines = text.lines()
+        let reordered: Vec<str> = Vec.new<str>()
+        reordered.push(lines[1].clone())
+        reordered.push(lines[0].clone())
+        reordered.push(lines[2].clone())
+        std.sys.write_text("audit.jsonl", std.text.join(reordered, "\n"))?
+        assert !log.verify_chain()?
+    }
+}

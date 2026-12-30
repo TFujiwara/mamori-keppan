@@ -1,0 +1,71 @@
+/// MITRE ATT&CK mapping para el agente lector (puerto de
+/// src/mamori/report/mitre.py).
+///
+/// Mapeo simplificado para v0.1: keywords → técnica ATT&CK. Datos puros +
+/// función pura: sin LLM, sin grafo. La tabla es un `Vec` en orden de
+/// inserción (equivalente al orden del `dict` de Python 3.7+).
+namespace mamori.report
+
+/// Entrada del mapa: keyword → técnica.
+pub struct MitreEntry {
+    pub keyword: str
+    pub technique_id: str
+    pub name: str
+}
+
+/// Técnica detectada: keyword + técnica + confianza (Python:
+/// `{**technique, "keyword": ..., "confidence": "medium"}`).
+pub struct MitreMatch {
+    pub keyword: str
+    pub technique_id: str
+    pub name: str
+    pub confidence: str
+}
+
+/// Tabla de mapeo (orden = orden de inserción de `TECHNIQUE_MAP` en Python).
+pub fn technique_map() -> Vec<MitreEntry> {
+    let m: Vec<MitreEntry> = Vec.new<MitreEntry>()
+    m.push(MitreEntry { keyword: "credential dumping", technique_id: "T1003", name: "OS Credential Dumping" })
+    m.push(MitreEntry { keyword: "lsass", technique_id: "T1003", name: "OS Credential Dumping" })
+    m.push(MitreEntry { keyword: "mimikatz", technique_id: "T1003.002", name: "LSASS Memory" })
+    m.push(MitreEntry { keyword: "psexec", technique_id: "T1570", name: "Lateral Tool Transfer" })
+    m.push(MitreEntry { keyword: "lateral movement", technique_id: "T1021", name: "Remote Services" })
+    m.push(MitreEntry { keyword: "powershell encodedcommand", technique_id: "T1027", name: "Obfuscated Files or Information" })
+    m.push(MitreEntry { keyword: "scheduled task", technique_id: "T1053", name: "Scheduled Task/Job" })
+    m.push(MitreEntry { keyword: "registry run keys", technique_id: "T1547", name: "Boot or Logon Autostart Execution" })
+    m.push(MitreEntry { keyword: "service creation", technique_id: "T1543.003", name: "Windows Service" })
+    m.push(MitreEntry { keyword: "process injection", technique_id: "T1055", name: "Process Injection" })
+    m.push(MitreEntry { keyword: "smb connect", technique_id: "T1021.002", name: "SMB/Windows Admin Shares" })
+    m.push(MitreEntry { keyword: "remote desktop", technique_id: "T1021.001", name: "Remote Desktop Protocol" })
+    m.push(MitreEntry { keyword: "pass the hash", technique_id: "T1550.002", name: "Pass the Hash" })
+    m.push(MitreEntry { keyword: "pass the ticket", technique_id: "T1550.003", name: "Pass the Ticket" })
+    m.push(MitreEntry { keyword: "brute force", technique_id: "T1110", name: "Brute Force" })
+    m.push(MitreEntry { keyword: "phishing", technique_id: "T1566", name: "Phishing" })
+    m.push(MitreEntry { keyword: "url", technique_id: "T1583", name: "Acquire Infrastructure" })
+    m.push(MitreEntry { keyword: "download", technique_id: "T1105", name: "Ingress Tool Transfer" })
+    m.push(MitreEntry { keyword: "base64", technique_id: "T1027", name: "Obfuscated Files or Information" })
+    m.push(MitreEntry { keyword: "encode", technique_id: "T1027", name: "Obfuscated Files or Information" })
+    m
+}
+
+/// Dado un texto, devuelve la lista de técnicas MITRE detectadas (Python:
+/// `map_mitre`).
+///
+/// Las keywords son únicas en la tabla, así que la deduplicación de Python
+/// (`keyword not in [d["keyword"] ...]`) nunca dispara: no se replica.
+pub fn map_mitre(text: str) -> Vec<MitreMatch> {
+    let text_lower = std.text.lower(text)
+    let map = technique_map()
+    let detected: Vec<MitreMatch> = Vec.new<MitreMatch>()
+    for entry in map {
+        if std.text.contains(text_lower, entry.keyword) {
+            detected.push(MitreMatch {
+                keyword: entry.keyword.clone(),
+                technique_id: entry.technique_id.clone(),
+                name: entry.name.clone(),
+                confidence: "medium",
+            })
+        }
+    }
+    detected
+}

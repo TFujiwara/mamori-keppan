@@ -1,0 +1,118 @@
+/// Tests del generador de informes (puerto de la cobertura de
+/// ReportGenerator; el original no tenía tests directos — estos fijan el
+/// contrato del informe: estructura, procedencia, estado vivo y evidencia).
+namespace mamori.report
+
+priv fn graph() -> mamori.core.CaseGraph {
+    mamori.core.CaseGraph { nodes_path: "nodes.jsonl", edges_path: "edges.jsonl" }
+}
+
+test "report: caso inexistente" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let md = generate("caso-x", graph())?
+        assert md == "## Error: Caso caso-x no encontrado"
+    }
+}
+
+test "report: informe con evidencia, procedencia y cadena verificada" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-1", "Triaje de alerta Wazuh 777", Vec.new<str>())?
+        let alert = g.add_node(
+            "alert",
+            "{\"indicator\": \"mimikatz.exe\", \"task_id\": \"task_analyze\"}",
+            "reader",
+            .Some("wazuh"),
+            .Some("datos_inyectados:alerta"),
+            Option.None,
+            .Some("mistral"),
+        )?
+        let artifact = g.add_node(
+            "artifact",
+            "{\"path\": \"C:\\\\temp\\\\a.xml\"}",
+            "reader",
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        )?
+        g.add_edge(mamori.core.EdgeSpec {
+            source_id: alert.id,
+            target_id: artifact.id,
+            relation: "evidencia de",
+            agent: "reader",
+            tool: Option.None,
+        })?
+        let md = generate("case-1", g)?
+        assert std.text.contains(md, "# Informe del caso case-1")
+        assert std.text.contains(md, "## Objetivo")
+        assert std.text.contains(md, "### [alert]")
+        assert std.text.contains(md, "*Creado por reader con wazuh*")
+        assert std.text.contains(md, "*Modelo: mistral*")
+        assert std.text.contains(md, "*Procedencia: datos_inyectados:alerta*")
+        assert std.text.contains(md, "- **indicator:** mimikatz.exe")
+        assert std.text.contains(md, "**Tarea:** task_analyze")
+        assert std.text.contains(md, "✓ Cadena de integridad verificada")
+        assert std.text.contains(md, "- alert → evidencia de → artifact")
+    }
+}
+
+test "report: procedencia interna cuando no hay consulta" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-interna", "Objetivo", Vec.new<str>())?
+        g.add_node("host", "{\"name\": \"lab-01\"}", "reader")?
+        let md = generate("case-interna", g)?
+        assert std.text.contains(md, "*Procedencia: consulta interna*")
+        assert std.text.contains(md, "*Creado por reader con None*")
+    }
+}
+
+test "report: análisis en bloque de código" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-4", "Objetivo", Vec.new<str>())?
+        g.add_node(
+            "alert",
+            "{\"analysis\": \"lsass.exe anómalo\", \"host\": \"lab-01\"}",
+            "reader",
+        )?
+        let md = generate("case-4", g)?
+        assert std.text.contains(md, "**Análisis:**")
+        assert std.text.contains(md, "```\nlsass.exe anómalo\n```")
+        assert std.text.contains(md, "- **host:** lab-01")
+    }
+}
+
+test "report: acciones con estado vivo del log firmado" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let g = graph()
+        g.create_case("case-2", "Contención", Vec.new<str>())?
+        let action = g.add_node(
+            "action",
+            "{\"action_type\": \"isolate_host\", \"target_type\": \"host\", \"target_id\": \"host-01\", \"inverse_type\": \"unisolate_host\", \"status\": \"proposed\"}",
+            "responder",
+        )?
+        let audit = mamori.core.AuditLog { path: "audit.jsonl", signing_key: Option.None }
+        audit.record("gate", "propose", .Some(action.id.clone()), Option.None, .Some("proposed"), Option.None)?
+        audit.record("gate", "approve", .Some(action.id.clone()), Option.None, .Some("approved"), .Some("cristian"))?
+
+        // Sin audit: el estado es el del dato de la propuesta.
+        let md0 = generate("case-2", g)?
+        assert std.text.contains(md0, "estado: **proposed**")
+        // Con audit: el estado es el vivo (última decisión del log firmado).
+        let md1 = generate("case-2", g, .Some(audit))?
+        assert std.text.contains(md1, "## Acciones de respuesta")
+        assert std.text.contains(md1, "- **isolate_host** sobre `host` `host-01` — inversa: `unisolate_host` — estado: **approved**")
+        assert std.text.contains(md1, "*Propuesta por responder; decisiones en el log de auditoría firmado.*")
+    }
+}
+
+test "report: save escribe el fichero y crea el directorio" {
+    provide { std.sys.MemFs } {
+        let path = save("case-3", "# Informe\n", "reports")?
+        assert path == "reports/case-3_informe.md"
+        let text = std.sys.Fs.read_text(path)?
+        assert text == "# Informe\n"
+    }
+}

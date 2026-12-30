@@ -1,0 +1,305 @@
+/// Generador de informes Markdown con evidencia (puerto de
+/// src/mamori/report/generator.py).
+///
+/// Diseño: "Genera un informe Markdown donde cada afirmación enlaza a
+/// evidencia". El `ReportGenerator` de Python es una clase sin estado: aquí
+/// son funciones puras (`generate`/`save`) — misma intención, idioma Blood.
+///
+/// Notas del puerto:
+/// - `node.data` es texto JSON; se recorre con `std.json.Doc`, que preserva el
+///   orden de origen (equivalente a `dict.items()` de Python 3.7+).
+/// - Los valores se renderizan como texto: las cadenas tal cual (igual que
+///   `str()` de Python sobre `str`); el resto de escalares y estructuras como
+///   JSON compacto — equivalente informacional al `repr()` de Python para
+///   bool/dict/list (desviación documentada: el informe muestra datos, no la
+///   representación interna de Python).
+/// - `None` se renderiza como "None", fiel a las f-strings de Python sobre
+///   campos opcionales (`source_tool`, `model_used`, `data.get(...)`).
+namespace mamori.report
+
+/// Error de generación de informe: datos de nodo ilegibles como JSON.
+/// Python dejaba propagar `json.JSONDecodeError`; aquí es un error tipado
+/// (denegar por defecto: mejor detener el informe que mostrar media evidencia).
+pub enum ReportError {
+    CorruptNodeData { detail: str }
+}
+
+/// Parsea `node.data` como documento JSON (Python: `json.loads`).
+priv fn parse_node_data(node: mamori.core.CaseNode) -> std.json.Doc
+    fails { ReportError }
+{
+    try {
+        std.json.Doc.parse(node.data)?
+    } catch {
+        std.json.Bad { .. } => fail ReportError.CorruptNodeData {
+            detail: "datos del nodo no son JSON válido"
+        },
+    }
+}
+
+/// Renderiza un valor JSON como texto para el informe (ver cabecera del
+/// fichero).
+priv fn value_text(n: std.json.DocNode) -> str {
+    if std.json.DocNode.is_str(n) {
+        return std.json.DocNode.as_str(n) ?? ""
+    }
+    std.json.Value.encode(std.json.DocNode.to_value(n))
+}
+
+/// Campo opcional fiel a las f-strings de Python: `None` se renderiza "None".
+priv fn opt_text(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => "None",
+    }
+}
+
+/// Campo `data.get(key)` de Python: texto del valor o "None" si falta.
+priv fn field_text(root: std.json.DocNode, key: str) -> str {
+    match std.json.DocNode.get(root, key) {
+        .Some(v) => value_text(v),
+        .None => "None",
+    }
+}
+
+/// Campo `data.get(key, fallback)` de Python: texto del valor o el defecto.
+priv fn field_text_or(root: std.json.DocNode, key: str, fallback: str) -> str {
+    match std.json.DocNode.get(root, key) {
+        .Some(v) => value_text(v),
+        .None => fallback,
+    }
+}
+
+/// Estado vivo de una acción desde el log firmado (Python: `_live_status`):
+/// decisión de la última entrada, o "proposed" si no hay historial.
+priv fn live_status(proposal_id: str, log: mamori.core.AuditLog) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let entries = mamori.core.AuditLog.entries_for(log, proposal_id)?
+    if entries.is_empty() {
+        return "proposed"
+    }
+    entries[entries.len() - 1].decision.clone() ?? "proposed"
+}
+
+/// Sección de un nodo de evidencia (Python: `_format_node`).
+priv fn format_node(
+    node: mamori.core.CaseNode,
+    graph: mamori.core.CaseGraph,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { ReportError, std.sys.IoError, mamori.core.StoreError }
+{
+    let data = parse_node_data(node)?
+    let root = std.json.Doc.root(data)
+    let lines: Vec<str> = Vec.new<str>()
+
+    let h: str = "### ["
+    h.push(node.node_type)
+    h.push("](")
+    h.push(node.id)
+    h.push(")")
+    lines.push(h)
+
+    // Dos espacios finales: salto de línea Markdown (fiel a Python).
+    let l: str = "*Creado por "
+    l.push(node.source_agent)
+    l.push(" con ")
+    l.push(opt_text(node.source_tool))
+    l.push("*  ")
+    lines.push(l)
+
+    let l2: str = "*Modelo: "
+    l2.push(opt_text(node.model_used))
+    l2.push("*  ")
+    lines.push(l2)
+
+    let l3: str = "*Procedencia: "
+    l3.push(match node.source_query {
+        .Some(q) => q,
+        .None => "consulta interna",
+    })
+    l3.push("*")
+    lines.push(l3)
+    lines.push("")
+
+    // Campos del dato en orden de origen (dict.items() de Python 3.7+).
+    let it: std.json.DocFields = std.json.DocNode.fields(root)
+    while std.json.DocFields.next(mut it, root) is .Some(f) {
+        let key = std.json.DocField.key_str(f)
+        let value = f.value
+        if key == "task_id" {
+            let l4: str = "**Tarea:** "
+            l4.push(value_text(value))
+            lines.push(l4)
+        } else if key == "analysis" {
+            lines.push("**Análisis:**")
+            lines.push("```")
+            lines.push(value_text(value))
+            lines.push("```")
+        } else {
+            let l5: str = "- **"
+            l5.push(key)
+            l5.push(":** ")
+            l5.push(value_text(value))
+            lines.push(l5)
+        }
+        lines.push("")
+    }
+
+    // Verificación de integridad de la cadena (Python: la excepción se
+    // propagaba; aquí el fallo tipado sube por `?`).
+    let chain_ok = mamori.core.CaseGraph.verify_chain(graph, node.id)?
+    if chain_ok {
+        lines.push("*✓ Cadena de integridad verificada*")
+    } else {
+        lines.push("*✗ ADVERTENCIA: Cadena de integridad fallida*")
+    }
+    lines.push("")
+    lines
+}
+
+/// Sección de acciones de respuesta (Python: `_format_actions`): propuesta +
+/// estado vivo del log firmado.
+priv fn format_actions(
+    nodes: Vec<mamori.core.CaseNode>,
+    audit: Option<mamori.core.AuditLog>,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { ReportError, std.sys.IoError, mamori.core.StoreError }
+{
+    let actions: Vec<mamori.core.CaseNode> = Vec.new<mamori.core.CaseNode>()
+    for node in nodes {
+        if node.node_type == mamori.core.NODE_TYPE_ACTION {
+            actions.push(node.clone())
+        }
+    }
+    if actions.is_empty() {
+        return Vec.new<str>()
+    }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("")
+    lines.push("## Acciones de respuesta")
+    lines.push("")
+    for node in actions {
+        let data = parse_node_data(node)?
+        let root = std.json.Doc.root(data)
+        let action_type = field_text(root, "action_type")
+        let target_type = field_text(root, "target_type")
+        let target_id = field_text(root, "target_id")
+        let inverse_type = field_text(root, "inverse_type")
+        let status = match audit {
+            .Some(log) => live_status(node.id, log)?,
+            .None => field_text_or(root, "status", "proposed"),
+        }
+        let line: str = "- **"
+        line.push(action_type)
+        line.push("** sobre `")
+        line.push(target_type)
+        line.push("` `")
+        line.push(target_id)
+        line.push("` — inversa: `")
+        line.push(inverse_type)
+        line.push("` — estado: **")
+        line.push(status)
+        line.push("**")
+        lines.push(line)
+        let line2: str = "  *Propuesta por "
+        line2.push(node.source_agent)
+        line2.push("; decisiones en el log de auditoría firmado.*")
+        lines.push(line2)
+    }
+    lines
+}
+
+/// Genera el informe Markdown del caso: cada afirmación enlaza a evidencia.
+///
+/// `audit` opcional: con log firmado, el estado de las acciones es el vivo
+/// (última decisión), no el del dato de la propuesta.
+pub fn generate(
+    case_id: str,
+    graph: mamori.core.CaseGraph,
+    audit: Option<mamori.core.AuditLog> = Option.None,
+) -> str
+    needs { std.sys.Fs }
+    fails { ReportError, std.sys.IoError, mamori.core.StoreError }
+{
+    let case_opt = mamori.core.CaseGraph.get_case(graph, case_id)?
+    let case_node = match case_opt {
+        .Some(n) => n,
+        .None => {
+            let msg: str = "## Error: Caso "
+            msg.push(case_id)
+            msg.push(" no encontrado")
+            return msg
+        }
+    }
+
+    let nodes = mamori.core.CaseGraph.query_nodes(graph)?
+
+    let lines: Vec<str> = Vec.new<str>()
+    let header: str = "# Informe del caso "
+    header.push(case_id)
+    lines.push(header)
+    lines.push("")
+    lines.push("## Objetivo")
+    // El dato del caso tal cual (fiel a Python: append de case_node.data).
+    lines.push(case_node.data.clone())
+    lines.push("")
+    lines.push("## Hallazgos")
+    lines.push("")
+
+    for node in nodes {
+        if node.node_type != mamori.core.NODE_TYPE_CASE
+            && node.node_type != mamori.core.NODE_TYPE_ACTION
+        {
+            let formatted = format_node(node, graph)?
+            for line in formatted {
+                lines.push(line.clone())
+            }
+        }
+    }
+
+    let action_lines = format_actions(nodes, audit)?
+    for line in action_lines {
+        lines.push(line.clone())
+    }
+
+    lines.push("")
+    lines.push("## Cadena de evidencia")
+    lines.push("")
+    lines.push("")
+    for node in nodes {
+        let related =
+            mamori.core.CaseGraph.get_related(graph, node.id, .Some("evidencia de"))?
+        for r in related {
+            let l: str = "- "
+            l.push(node.node_type)
+            l.push(" → evidencia de → ")
+            l.push(r.node_type)
+            lines.push(l)
+        }
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Guarda el informe en `{output_dir}/{case_id}_informe.md` (Python: `save`).
+/// Devuelve la ruta escrita. Crea el directorio si falta.
+pub fn save(
+    case_id: str,
+    content: str,
+    output_dir: str = "reports",
+) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(output_dir)?
+    let path: str = output_dir.clone()
+    path.push("/")
+    path.push(case_id)
+    path.push("_informe.md")
+    std.sys.write_text(path, content)?
+    path
+}

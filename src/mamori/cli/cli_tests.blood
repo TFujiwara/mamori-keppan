@@ -474,3 +474,492 @@ test "cli: triage guarda el informe en --output" {
         assert files.len() == 1
     }
 }
+
+// ---------------------------------------------------------------------------
+// Comandos de producto v1.0 (watch/hunt/harden/contain/audit verify)
+// ---------------------------------------------------------------------------
+
+/// Respuesta válida del modelo para harden (la regla de LSASS de la suite
+/// de engineer: validada y con status: test forzado).
+const HARDEN_REPLY: str = "Aquí tienes la regla:\n```yaml\ntitle: Acceso directo a LSASS\ndescription: Detecta acceso directo a la memoria de LSASS\nauthor: tester\ndate: 2026-12-29\nlogsource:\n  category: process_creation\n  product: windows\ndetection:\n  selection:\n    CommandLine|contains: 'sekurlsa'\n  condition: selection\nlevel: high\n```\n"
+
+/// Primera entrada con la acción dada (None si no existe).
+priv fn entry_with_action(entries: Vec<mamori.core.AuditEntry>, action: str) -> Option<mamori.core.AuditEntry> {
+    for e in entries {
+        if e.action == action {
+            return Option.Some(e.clone())
+        }
+    }
+    Option.None
+}
+
+test "cli: watch agrupa alertas en un caso y deja rastro (esquema 2)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("hallazgos de prueba", "stub-watch"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let ids: Vec<str> = Vec.new<str>()
+        ids.push("777")
+        ids.push("888")
+        let r = cmd_watch(WatchArgs {
+            adapter: "wazuh",
+            alert_ids: ids,
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            output: Option.None,
+            scope: scope,
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r.code == 0
+        assert std.text.contains(r.lines[0], "Caso abierto: case-777+888")
+        // Auditoría: entrada con agente "watch" + perfil "reader" (esquema 2).
+        let audit = mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" }
+        let entries = audit.entries()?
+        assert entries.len() == 1
+        let e0 = entries[0].clone()
+        assert e0.action == "close_case"
+        match e0.agent.clone() {
+            .Some(a) => assert a == "watch",
+            .None => assert false,
+        }
+        match e0.profile.clone() {
+            .Some(p) => assert p == "reader",
+            .None => assert false,
+        }
+        match e0.schema {
+            .Some(n) => assert n == 2,
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: watch sin alert-id sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("hallazgos", "stub"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+    } {
+        let r = cmd_watch(WatchArgs {
+            adapter: "wazuh",
+            alert_ids: Vec.new<str>(),
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            output: Option.None,
+            scope: Vec.new<str>(),
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r.code == 1
+        assert std.text.contains(r.lines[0], "al menos un --alert-id")
+    }
+}
+
+test "cli: hunt ejecuta consulta de solo lectura acotada (nivel 0) y deja rastro" {
+    let responses = Vec.new<mamori.adapters.velociraptor.VqlQueryResponse>()
+    responses.push(mamori.adapters.velociraptor.VqlQueryResponse {
+        response: "[{\"os_hostname\": \"ws-01\"}]",
+        columns: ["os_hostname"],
+        log: "",
+    })
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.adapters.velociraptor.VelociraptorAPI.Fixed(responses),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("ws-01")
+        graph.create_case("case-777", "Triaje de alerta", scope)?
+        let r = cmd_hunt(HuntArgs {
+            database: "nodes.jsonl",
+            case_id: "case-777",
+            vql: "SELECT * FROM os_info() WHERE os_hostname = 'ws-01'",
+            scope: scope,
+        })?
+        assert r.code == 0
+        assert lines_contain(r.lines, "1 filas")
+        // Hallazgo en el grafo con procedencia (la consulta es la evidencia).
+        let arts = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ARTIFACT))?
+        assert arts.len() == 1
+        let a0 = arts[0].clone()
+        assert a0.source_agent == "hunt"
+        assert std.text.contains(a0.source_query ?? "", "ws-01")
+        // Rastro en el log firmado: hunt_query con agente "hunt" (esquema 2).
+        let audit = mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" }
+        let entries = audit.entries()?
+        assert entries.len() == 1
+        let e0 = entries[0].clone()
+        assert e0.action == "hunt_query"
+        match e0.agent.clone() {
+            .Some(a) => assert a == "hunt",
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: hunt deniega consultas que pueden tocar el endpoint (nivel 2)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.adapters.velociraptor.VelociraptorAPI.Fixed(Vec.new<mamori.adapters.velociraptor.VqlQueryResponse>()),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("ws-01")
+        graph.create_case("case-777", "Triaje de alerta", scope)?
+        // VQL con efectos (hunt): puede tocar el endpoint → nivel 2 con
+        // aprobación: no se ejecuta (denegar por defecto).
+        let r = cmd_hunt(HuntArgs {
+            database: "nodes.jsonl",
+            case_id: "case-777",
+            vql: "SELECT * FROM hunt(artifacts='x') WHERE os_hostname = 'ws-01'",
+            scope: scope,
+        })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "nivel 2 con aprobación")
+    }
+}
+
+test "cli: hunt sin alcance explícito no ejecuta (denegar por defecto)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.adapters.velociraptor.VelociraptorAPI.Fixed(Vec.new<mamori.adapters.velociraptor.VqlQueryResponse>()),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-777", "Triaje de alerta", Vec.new<str>())?
+        // Solo lectura pero sin alcance: no está acotada → nivel 2.
+        let r = cmd_hunt(HuntArgs {
+            database: "nodes.jsonl",
+            case_id: "case-777",
+            vql: "SELECT * FROM pslist()",
+            scope: Vec.new<str>(),
+        })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "nivel 2 con aprobación")
+    }
+}
+
+test "cli: hunt con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.adapters.velociraptor.VelociraptorAPI.Fixed(Vec.new<mamori.adapters.velociraptor.VqlQueryResponse>()),
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("ws-01")
+        let r = cmd_hunt(HuntArgs {
+            database: "nodes.jsonl",
+            case_id: "case-fantasma",
+            vql: "SELECT * FROM pslist()",
+            scope: scope,
+        })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "El caso no existe")
+    }
+}
+
+test "cli: harden redacta Sigma desde hechos validados (status: test)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(HARDEN_REPLY, "stub-harden"),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-777", "Triaje de alerta", Vec.new<str>())?
+        // Hecho validado: objeto JSON con procedencia.
+        let node = graph.add_node(
+            mamori.core.NODE_TYPE_ALERT,
+            "{\"indicator\": \"mimikatz.exe\", \"source\": \"wazuh\"}",
+            "reader",
+            Option.Some("wazuh"),
+            Option.None,
+            Option.None,
+            Option.None,
+        )?
+        graph.add_edge(mamori.core.EdgeSpec {
+            source_id: node.id.clone(),
+            target_id: "case-777",
+            relation: "evidencia de",
+            agent: "reader",
+            tool: Option.None,
+        })?
+        let r = cmd_harden(HardenArgs { database: "nodes.jsonl", case_id: "case-777" })?
+        assert r.code == 0
+        assert lines_contain(r.lines, "Borrador propuesto (status: test)")
+        // El borrador queda en el grafo como regla (nada se despliega solo).
+        let rules = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_RULE), Option.None)?
+        assert rules.len() == 1
+        // Rastro: draft_rule con agente "harden" (esquema 2).
+        let audit = mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" }
+        let entries = audit.entries()?
+        assert entries.len() == 1
+        let e0 = entries[0].clone()
+        assert e0.action == "draft_rule"
+        match e0.agent.clone() {
+            .Some(a) => assert a == "harden",
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: harden no ve telemetría cruda (la prosa no es hecho validado)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(HARDEN_REPLY, "stub-harden"),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-777", "Triaje de alerta", Vec.new<str>())?
+        // Telemetría cruda (prosa, no JSON): la guarda la descarta.
+        graph.add_node(
+            mamori.core.NODE_TYPE_ALERT,
+            "mimikatz detectado en prod-web-server",
+            "reader",
+            Option.Some("wazuh"),
+            Option.None,
+            Option.None,
+            Option.None,
+        )?
+        let r = cmd_harden(HardenArgs { database: "nodes.jsonl", case_id: "case-777" })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "Sin hallazgos validados")
+    }
+}
+
+test "cli: harden con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(HARDEN_REPLY, "stub-harden"),
+    } {
+        let r = cmd_harden(HardenArgs { database: "nodes.jsonl", case_id: "case-fantasma" })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "El caso no existe")
+    }
+}
+
+test "cli: contain ejecuta una acción aprobada con su identificador (esquema 2)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub-contain"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "cristian", answer: true }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        // 1. respond: propone + aprueba (sin ejecutar: nivel 2 inactivo).
+        let r1 = cmd_respond(RespondArgs {
+            adapter: "wazuh",
+            alert_id: "777",
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            output: Option.None,
+            scope: scope.clone(),
+            enable_response: false,
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r1.code == 0
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1
+        // 2. contain: ejecuta la acción aprobada por su identificador.
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        assert r2.code == 0
+        assert lines_contain(r2.lines, "Ejecutada (dry-run)")
+        // Auditoría: execute_action con agente "contain" + perfil "responder"
+        // (esquema 2; las entradas antiguas del mismo log no se reescriben).
+        let audit = mamori.core.AuditLog { path: "audit.jsonl" }
+        let entries = audit.entries()?
+        let exec = entry_with_action(entries, "execute_action")
+        match exec {
+            .Some(e) => {
+                match e.agent.clone() {
+                    .Some(a) => assert a == "contain",
+                    .None => assert false,
+                }
+                match e.profile.clone() {
+                    .Some(p) => assert p == "responder",
+                    .None => assert false,
+                }
+                match e.schema {
+                    .Some(n) => assert n == 2,
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: contain niega una acción no aprobada (solo se ejecutan aprobadas)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.llm.LLM.Fixed(PROPOSE_JSON, "stub-contain"),
+        AlertSource.Scripted(AlertScript { data: cli_alert_data() }),
+        HumanPrompt.Scripted(PromptScript { is_tty: true, approver: "   ", answer: false }),
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        // respond sin aprobador identificado: la propuesta queda pendiente.
+        let r1 = cmd_respond(RespondArgs {
+            adapter: "wazuh",
+            alert_id: "777",
+            wazuh_host: "localhost",
+            wazuh_user: "mamori",
+            wazuh_password: "",
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            output: Option.None,
+            scope: scope.clone(),
+            enable_response: false,
+            model: "ollama",
+            ollama_model: "mistral",
+            openai_model: "gpt-4o",
+        })?
+        assert r1.code == 0
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1
+        // contain sobre una pendiente: la puerta lo niega (estado no aprobado).
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        assert r2.code == 1
+        assert lines_contain(r2.lines, "solo se ejecutan acciones aprobadas")
+    }
+}
+
+test "cli: contain con identificador inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.core.ActionAdapter.Stub,
+    } {
+        let r = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "audit.jsonl",
+            proposal_id: "no-existe",
+            scope: Vec.new<str>(),
+        })?
+        assert r.code == 1
+        assert lines_contain(r.lines, "La acción aprobada no existe")
+    }
+}
+
+test "cli: audit verify verifica la cadena y traduce equivalencias al leer" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+    } {
+        // Log legacy (actores reader/engineer, sin agente): equivalencia al
+        // leer — lo firmado no se reescribe, sólo se traduce la presentación.
+        let log = mamori.core.AuditLog { path: "audit.jsonl" }
+        log.record("reader", "analyze_alert")?
+        log.record("engineer", "draft_rule")?
+        let r = cmd_audit_verify(AuditVerifyArgs {
+            database: "mamori.db",
+            audit: Option.Some("audit.jsonl"),
+        })?
+        assert r.code == 0
+        assert lines_contain(r.lines, "Cadena de auditoría íntegra: True")
+        assert lines_contain(r.lines, "reader→watch")
+        assert lines_contain(r.lines, "engineer→harden")
+        // Manipulación: cambiar el dato sin recalcular el hash → cadena rota.
+        let entries = log.entries()?
+        let first = entries[0].clone()
+        first.action = "otra_accion"
+        let second = entries[1].clone()
+        let out: str = std.json.encode(first)
+        out.push("\n")
+        out.push(std.json.encode(second))
+        std.sys.write_text("audit.jsonl", out)?
+        let r2 = cmd_audit_verify(AuditVerifyArgs {
+            database: "mamori.db",
+            audit: Option.Some("audit.jsonl"),
+        })?
+        assert r2.code == 1
+        assert lines_contain(r2.lines, "Cadena rota")
+    }
+}
+
+test "cli: audit verify con log vacío sale 0 (nada que verificar)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+    } {
+        let r = cmd_audit_verify(AuditVerifyArgs {
+            database: "mamori.db",
+            audit: Option.Some("audit.jsonl"),
+        })?
+        assert r.code == 0
+        assert lines_contain(r.lines, "Log vacío o inexistente")
+    }
+}

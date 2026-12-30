@@ -297,3 +297,56 @@ test "audit: reordenar entradas se detecta (el encadenado no cuadra)" {
         assert !log.verify_chain()?
     }
 }
+
+test "audit: los defaults del log escriben agente+perfil (esquema 2) y los argumentos explícitos mandan" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // Log compuesto con el agente del producto (wiring v1.0 de la CLI):
+        // toda entrada sale con esquema 2.
+        let log = AuditLog {
+            path: "audit.jsonl",
+            agent: Option.Some("watch"),
+            profile: Option.Some("reader"),
+        }
+        log.record("orchestrator", "close_case")?
+        let entries = log.entries()?
+        assert entries.len() == 1
+        let e0 = entries[0].clone()
+        match e0.agent.clone() {
+            .Some(a) => assert a == "watch",
+            .None => assert false,
+        }
+        match e0.profile.clone() {
+            .Some(p) => assert p == "reader",
+            .None => assert false,
+        }
+        match e0.schema {
+            .Some(n) => assert n == 2,
+            .None => assert false,
+        }
+        // Argumentos explícitos: tienen prioridad sobre los defaults.
+        log.record(
+            "approval_gate",
+            "execute_action",
+            Option.Some("n1"),
+            Option.None,
+            Option.Some("executed"),
+            Option.None,
+            Option.Some("contain"),
+            Option.Some("responder"),
+        )?
+        let entries2 = log.entries()?
+        assert entries2.len() == 2
+        let e1 = entries2[1].clone()
+        match e1.agent.clone() {
+            .Some(a) => assert a == "contain",
+            .None => assert false,
+        }
+        match e1.profile.clone() {
+            .Some(p) => assert p == "responder",
+            .None => assert false,
+        }
+        // verify_chain pasa igual sobre defaults y explícitos (esquemas
+        // mixtos en el mismo log: nada se reescribe).
+        assert log.verify_chain()?
+    }
+}

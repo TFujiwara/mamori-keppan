@@ -1,10 +1,18 @@
 /// CLI de Mamori (puerto de src/mamori/cli.py).
 ///
-/// Superficie: tres subcomandos — `triage` (v0.1), `respond` (v0.4) y
-/// `sign-plugin` (v1.0). Cada `cmd_*` es una función con su struct de
-/// argumentos que devuelve código de salida + líneas de salida (el original
-/// imprimía con `print` y devolvía `int` vía `sys.exit`); el wrapper binario
-/// (opcional, fase posterior) imprime las líneas y sale con el código.
+/// Superficie: `triage` (v0.1), `respond` (v0.4), `sign-plugin` (v1.0) y los
+/// cinco comandos de producto v1.0 — `watch`, `hunt`, `harden`, `contain` y
+/// `audit verify` (documentados en el README y docs/cli.md). Cada `cmd_*` es
+/// una función con su struct de argumentos que devuelve código de salida +
+/// líneas de salida (el original imprimía con `print` y devolvía `int` vía
+/// `sys.exit`); el wrapper binario (opcional, fase posterior) imprime las
+/// líneas y sale con el código.
+///
+/// Los comandos de producto componen el log de auditoría con el agente y el
+/// perfil del producto (esquema 2): watch/hunt (lector), harden (ingeniero),
+/// contain (responsable). Contain solo acepta el identificador de una acción
+/// ya aprobada (nunca texto libre) y no cambia el estado de un caso a
+/// «contenido» por sí solo.
 ///
 /// Costuras de testabilidad (equivalentes a los `patch.object` del original):
 /// - La alerta Wazuh llega por el servicio `AlertSource` (capa `Scripted` en
@@ -84,6 +92,62 @@ pub struct RespondArgs {
 /// Argumentos de `sign-plugin`.
 pub struct SignPluginArgs {
     pub plugin_dir: str
+}
+
+/// Argumentos de `watch` (v1.0: leer telemetría cruda y agrupar alertas en
+/// casos — producto Watch, perfil lector).
+pub struct WatchArgs {
+    pub adapter: str
+    /// Uno o más IDs de alerta: todas se agrupan en un mismo caso.
+    pub alert_ids: Vec<str>
+    pub wazuh_host: str
+    pub wazuh_user: str
+    pub wazuh_password: str
+    pub database: str
+    pub output: Option<str>
+    pub scope: Vec<str>
+    pub model: str
+    pub ollama_model: str
+    pub openai_model: str
+}
+
+/// Argumentos de `hunt` (v1.0: investigar con consultas de solo lectura —
+/// producto Hunt, perfil lector).
+pub struct HuntArgs {
+    pub database: str
+    /// Caso en el que investiga (debe existir: denegar por defecto).
+    pub case_id: str
+    /// Consulta Velociraptor (VQL): de solo lectura y acotada → nivel 0.
+    pub vql: str
+    /// Alcance explícito del caso (hosts): la consulta debe mencionarlo.
+    pub scope: Vec<str>
+}
+
+/// Argumentos de `harden` (v1.0: borradores Sigma desde hechos validados —
+/// producto Harden, perfil ingeniero).
+pub struct HardenArgs {
+    pub database: str
+    /// Caso del que redacta (debe existir: denegar por defecto).
+    pub case_id: str
+}
+
+/// Argumentos de `contain` (v1.0: ejecutar una acción ya aprobada con su
+/// identificador — producto Contain, perfil responsable). Nunca texto libre.
+pub struct ContainArgs {
+    pub database: str
+    pub audit_database: str
+    /// Identificador de la acción aprobada (objeto del grafo, nunca texto).
+    pub proposal_id: str
+    /// Alcance explícito: el objetivo de la acción aprobada debe estar
+    /// dentro (denegar por defecto: sin alcance la puerta rehúsa).
+    pub scope: Vec<str>
+}
+
+/// Argumentos de `audit verify` (v1.0: integridad de la cadena firmada).
+pub struct AuditVerifyArgs {
+    pub database: str
+    /// Path directo del log (anula el derivado de `--database`).
+    pub audit: Option<str>
 }
 
 /// Resultado de un subcomando: código de salida + líneas de salida.
@@ -766,6 +830,619 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
     lines.push(chain_msg)
     orchestrator.close_case(mut case)?
     CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// watch (v1.0 — producto Watch: leer telemetría cruda, agrupar en casos)
+// ---------------------------------------------------------------------------
+
+/// Watch (v1.0): lee telemetría cruda y agrupa alertas en casos. Producto de
+/// lectura (perfil lector, nivel 0): nunca toma acciones. Las entradas del
+/// log se escriben con agente "watch" y perfil "reader" (esquema 2).
+pub fn cmd_watch(args: WatchArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.llm.LLM,
+        AlertSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+        mamori.report.ReportError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    if args.alert_ids.is_empty() {
+        lines.push("❌ watch necesita al menos un --alert-id")
+        return CmdResult { code: 1, lines: lines }
+    }
+    if args.adapter != "wazuh" {
+        lines.push("⚠️  Solo se soporta 'wazuh' como adaptador en v1.0")
+        return CmdResult { code: 1, lines: lines }
+    }
+    if args.model != "ollama" && args.model != "openai" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+        return CmdResult { code: 1, lines: lines }
+    }
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // Producto Watch: el log se compone con agente+perfil (esquema 2).
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("watch"),
+        profile: Option.Some("reader"),
+    }
+    let policy = mamori.core.PolicyEngine.new()
+    let orchestrator = mamori.core.Orchestrator {
+        graph: graph.clone(),
+        audit: audit,
+        policy: policy,
+    }
+
+    // 1. Abrir caso: todas las alertas pedidas se agrupan en uno solo.
+    let ids = std.text.join(args.alert_ids, "+")
+    let case_id: str = "case-"
+    case_id.push(ids)
+    let case = orchestrator.open_case(
+        case_id,
+        objective_for("Watch: agrupar alertas ", ids),
+        Option.Some(args.scope.clone()),
+    )?
+    let open_msg: str = "📋 Caso abierto: "
+    open_msg.push(case_id)
+    lines.push(open_msg)
+
+    // 2. Leer cada alerta y agrupar (Watch: telemetría cruda, nivel 0).
+    let alert_data: Vec<mamori.agents.TelemetryDatum> = Vec.new<mamori.agents.TelemetryDatum>()
+    for aid in args.alert_ids.clone() {
+        let fetched = try {
+            AlertSource.fetch(aid)?
+        } catch {
+            AlertError.Unreachable { detail: d } => {
+                let msg: str = "❌ Error conectando a Wazuh: "
+                msg.push(d)
+                lines.push(msg)
+                return CmdResult { code: 1, lines: lines }
+            },
+        }
+        for datum in fetched {
+            alert_data.push(datum.clone())
+        }
+    }
+    let fetched_msg: str = "🔍 "
+    std.text.push_u64(mut fetched_msg, alert_data.len())
+    fetched_msg.push(" datos de telemetría obtenidos y agrupados en el caso")
+    lines.push(fetched_msg)
+
+    // 3. Ejecutar plan (lector, nivel 0).
+    let planner = mamori.core.Planner { tasks: Vec.new<mamori.core.Task>() }
+    let tasks = planner.plan_from_objective(case.objective, args.scope)
+    let plan_msg: str = "📝 Plan: "
+    std.text.push_u64(mut plan_msg, tasks.len())
+    plan_msg.push(" tareas")
+    lines.push(plan_msg)
+
+    let reader = mamori.agents.ReaderAgent {
+        graph: graph.clone(),
+        case_id: Option.Some(case_id.clone()),
+    }
+    loop (guard: u64 = 0) {
+        if guard >= tasks.len() {
+            break
+        }
+        let task = planner.next_task()
+        match task {
+            .Some(t) => {
+                let run_msg: str = "  ▶ Ejecutando: "
+                run_msg.push(t.description)
+                lines.push(run_msg)
+                let result = reader.execute_task(t.id, t.description, alert_data)?
+                planner.complete_task(t.id, Option.Some(result))
+                if !orchestrator.check_limits(case) {
+                    lines.push("  ⚠️  Límite alcanzado, deteniendo ejecución")
+                    break
+                }
+                continue(guard + 1)
+            },
+            .None => break,
+        }
+    }
+
+    // 4. Informe (con los corpora MITRE verificados, si están aprovisionados).
+    let corpus = corpus_for_report(mut lines)
+    let report = mamori.report.generate(case_id, graph, Option.None, corpus)?
+    match args.output {
+        .Some(out_dir) => {
+            let path = mamori.report.save(case_id, report, out_dir)?
+            let saved_msg: str = "📄 Informe guardado: "
+            saved_msg.push(path)
+            lines.push(saved_msg)
+        },
+        .None => {
+            lines.push("")
+            lines.push("--- INFORME ---")
+            lines.push("")
+            lines.push(report)
+        },
+    }
+
+    // 5. Cerrar caso.
+    orchestrator.close_case(mut case)?
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// hunt (v1.0 — producto Hunt: investigar con consultas de solo lectura)
+// ---------------------------------------------------------------------------
+
+/// Data del hallazgo de Hunt en el grafo (JSON con procedencia).
+@derive(std.Json)
+priv struct HuntFindings {
+    pub case_id: str
+    pub columns: Vec<str>
+    pub row_count: u64
+    pub logs: Vec<str>
+}
+
+/// Hunt (v1.0): investiga y correlacionar con consultas de Velociraptor de
+/// solo lectura y acotadas (nivel 0). Una consulta que puede tocar el
+/// endpoint NO se ejecuta: pasa a ser una acción de nivel 2 con aprobación
+/// (denegar por defecto). Las entradas del log se escriben con agente
+/// "hunt" y perfil "reader".
+pub fn cmd_hunt(args: HuntArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.adapters.velociraptor.VelociraptorAPI,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // El caso debe existir: Hunt investiga dentro de un caso (denegar por
+    // defecto ante un caso inexistente).
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    // Producto Hunt: el log se compone con agente+perfil (esquema 2).
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("hunt"),
+        profile: Option.Some("reader"),
+    }
+    // Alcance explícito: sin él la consulta no está acotada (nivel 2).
+    let scope_rules: Vec<mamori.core.ScopeRule> = Vec.new<mamori.core.ScopeRule>()
+    for item in args.scope.clone() {
+        scope_rules.push(mamori.core.ScopeRule {
+            resource_type: "host",
+            resource_id: item.clone(),
+        })
+    }
+    // Nivel de la consulta: solo lectura y acotada → nivel 0; cualquier
+    // cosa que pueda tocar el endpoint → nivel 2 con aprobación (no se
+    // ejecuta: denegar por defecto).
+    let level = mamori.agents.hunt_query_level(args.vql, scope_rules)
+    if level != mamori.core.PermissionLevel.Observe {
+        lines.push(
+            "⛔ Esta consulta puede tocar el endpoint o no está acotada: acción de nivel 2 con aprobación.",
+        )
+        lines.push(
+            "   Las consultas de solo lectura y acotadas se ejecutan en nivel 0 (Hunt).",
+        )
+        return CmdResult { code: 1, lines: lines }
+    }
+    // Nivel 0: ejecutar la consulta de solo lectura (la guarda del adaptador
+    // la revisa una vez más: defensa en profundidad).
+    let cfg = mamori.adapters.velociraptor.VelociraptorConfig {
+        org_id: "",
+        timeout: 60,
+        max_row: 100,
+    }
+    let result = try {
+        mamori.adapters.velociraptor.run_vql(cfg, args.vql, Vec.new<(str, str)>())?
+    } catch {
+        mamori.adapters.velociraptor.VelociraptorError.NotReadonly { detail: d } => {
+            // Inalcanzable: hunt_query_level ya filtró. Defensa en
+            // profundidad: se deniega igual.
+            let msg: str = "⛔ La consulta no es de solo lectura: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.adapters.velociraptor.VelociraptorError.BadResponse { detail: d } => {
+            let msg: str = "❌ Respuesta de Velociraptor ilegible: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.adapters.velociraptor.VelociraptorError.Transport { detail: d } => {
+            let msg: str = "❌ Error de transporte con Velociraptor: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    // Hallazgo en el grafo del caso con procedencia completa (todo
+    // verificable: cada afirmación enlaza a evidencia).
+    let data = std.json.encode(HuntFindings {
+        case_id: args.case_id.clone(),
+        columns: result.columns.clone(),
+        row_count: result.rows.len(),
+        logs: result.logs.clone(),
+    })
+    let node = graph.add_node(
+        mamori.core.NODE_TYPE_ARTIFACT,
+        data,
+        "hunt",
+        Option.Some("velociraptor"),
+        Option.Some(args.vql.clone()),
+        Option.None,
+        Option.None,
+    )?
+    graph.add_edge(mamori.core.EdgeSpec {
+        source_id: node.id.clone(),
+        target_id: args.case_id.clone(),
+        relation: "evidencia de",
+        agent: "hunt",
+        tool: Option.Some("velociraptor"),
+    })?
+    // Rastro en el log firmado: la consulta hecha queda registrada.
+    let detail: str = "filas: "
+    std.text.push_u64(mut detail, result.rows.len())
+    let _ = audit.record(
+        "hunt",
+        "hunt_query",
+        Option.Some(args.case_id.clone()),
+        Option.Some(detail),
+        Option.None,
+        Option.None,
+    )?
+    let out_msg: str = "🔍 Hunt: "
+    std.text.push_u64(mut out_msg, result.rows.len())
+    out_msg.push(" filas (consulta de solo lectura y acotada — nivel 0)")
+    lines.push(out_msg)
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// harden (v1.0 — producto Harden: borradores Sigma desde hechos validados)
+// ---------------------------------------------------------------------------
+
+/// Harden (v1.0): redacta borradores Sigma (nivel 1) a partir de los hechos
+/// validados del caso. Nunca recibe el binario ni sus cadenas en crudo: solo
+/// hechos ya validados (JSON con procedencia — guarda `harden_facts_ok`).
+/// El borrador queda en la bandeja con `status: test`: nada se despliega
+/// solo, pasa a producción solo con tu aprobación y revisión humana.
+pub fn cmd_harden(args: HardenArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.llm.LLM,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // Producto Harden: el log se compone con agente+perfil (esquema 2).
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("harden"),
+        profile: Option.Some("engineer"),
+    }
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    // Hechos validados del caso: nodos cuyo dato pasa la guarda (objeto JSON,
+    // sin binario). Harden no ve telemetría cruda: lo que no pasa la guarda
+    // no llega al modelo (denegar por defecto).
+    let nodes = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ALERT), Option.None)?
+    let facts: Vec<str> = Vec.new<str>()
+    for n in nodes {
+        if mamori.agents.harden_facts_ok(n.data) {
+            facts.push(n.data.clone())
+        }
+    }
+    if facts.is_empty() {
+        lines.push(
+            "❌ Sin hallazgos validados: Harden solo recibe hechos ya validados (JSON con procedencia).",
+        )
+        return CmdResult { code: 1, lines: lines }
+    }
+    let findings: str = "Hallazgos validados del caso:\n"
+    for f in facts {
+        findings.push(f)
+        findings.push("\n")
+    }
+    let engineer = mamori.agents.EngineerAgent {
+        graph: graph.clone(),
+        case_id: Option.Some(args.case_id.clone()),
+    }
+    // El borrador sale validado y con status: test (la tubería Engineer lo
+    // fuerza: nada se despliega solo).
+    let draft = try {
+        engineer.draft_rule_from_findings("task_harden", findings)?
+    } catch {
+        mamori.agents.EngineerError.BadYaml { detail: d } => {
+            let msg: str = "❌ La respuesta del modelo no es YAML legible: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.agents.EngineerError.NotARule { detail: d } => {
+            let msg: str = "❌ El modelo no devolvió una regla Sigma: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.agents.EngineerError.InvalidRule { problems: p } => {
+            let msg: str = "❌ Regla inválida: "
+            msg.push(std.text.join(p, "; "))
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        // El resto de fallos (E/S, log, modelo) se propagan: el wrapper sale
+        // con código ≠ 0, como en triage/respond.
+        _ => ?,
+    }
+    // Rastro en el log firmado: el borrador queda registrado.
+    let _ = audit.record(
+        "harden",
+        "draft_rule",
+        Option.Some(args.case_id.clone()),
+        Option.Some("borrador Sigma (status: test)"),
+        Option.None,
+        Option.None,
+    )?
+    lines.push("📝 Borrador propuesto (status: test): nada se despliega solo.")
+    lines.push("   Pasa a producción solo con tu aprobación y revisión humana.")
+    lines.push(draft)
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// contain (v1.0 — producto Contain: ejecutar acción aprobada con su id)
+// ---------------------------------------------------------------------------
+
+/// Contain (v1.0): ejecuta una acción ya aprobada con su identificador.
+/// Nunca acepta texto libre: solo el identificador de un objeto de acción
+/// aprobado del grafo. Contain no cambia el estado de un caso a «contenido»
+/// por sí solo: ejecuta la acción aprobada y deja el rastro en el registro
+/// de auditoría (agente "contain", perfil "responder").
+pub fn cmd_contain(args: ContainArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        mamori.core.ActionAdapter,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // La acción aprobada debe existir (denegar por defecto: sin identificador
+    // no hay nada que ejecutar).
+    let node = match (graph.get_node(args.proposal_id)?) {
+        .Some(n) => n,
+        .None => {
+            let msg: str = "❌ La acción aprobada no existe: "
+            msg.push(args.proposal_id)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    // El objeto de acción se lee del grafo (JSON con procedencia): Contain
+    // nunca lee texto libre.
+    let decoded = try std.json.decode<mamori.core.ProposalData>(node.data.clone())
+    let data = match decoded {
+        .Ok(d) => d,
+        .Err(_) => {
+            lines.push(
+                "❌ Propuesta ilegible: Contain solo ejecuta objetos de acción aprobados.",
+            )
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    let audit_key = std.sys.Env.var_non_empty("MAMORI_AUDIT_KEY") ?? ""
+    let signing_key: Option<Vec<u8>> = if audit_key.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(std.bytes.of_str(audit_key))
+    }
+    if audit_key.len() == 0 {
+        lines.push(
+            "⚠️  MAMORI_AUDIT_KEY sin definir: el log queda encadenado pero sin firmar.",
+        )
+    }
+    let audit = mamori.core.AuditLog {
+        path: args.audit_database.clone(),
+        signing_key: signing_key,
+        agent: Option.Some("contain"),
+        profile: Option.Some("responder"),
+    }
+    // contain es el comando de ejecución (invocación humana explícita): la
+    // puerta vuelve a comprobar estado aprobado, alcance explícito y ritmo.
+    // Sin alcance explícito la puerta rehúsa (denegar por defecto).
+    let policy = mamori.core.PolicyEngine.new()
+    policy.level = mamori.core.PermissionLevel.ActApproved
+    for item in args.scope.clone() {
+        policy.add_scope(mamori.core.ScopeRule {
+            resource_type: data.target_type.clone(),
+            resource_id: item.clone(),
+        })
+    }
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit,
+        policy: policy,
+    }
+    let exec = try {
+        mamori.agents.ContainAgent.run(mut gate, args.proposal_id)?
+    } catch {
+        mamori.core.ApprovalError.ProposalMissing { id: i } => {
+            let msg: str = "⛔ "
+            msg.push(inexistente_msg(i))
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.ApprovalError.BadConfig { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.ApprovalError.InvalidStatus { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.ForbiddenApprover { identity: i } => {
+            let msg: str = "⛔ "
+            msg.push(forbidden_msg(i))
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.Denied { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.AdapterError.NoAdapter { action_type: t } => {
+            let msg: str = "⛔ "
+            msg.push(no_adapter_msg(t))
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.AdapterError.Failed { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        _ => ?,
+    }
+    let exec_msg: str = "⚡ Ejecutada (dry-run): "
+    exec_msg.push(exec.result)
+    lines.push(exec_msg)
+    lines.push(
+        "🧾 Registrada en el log de auditoría (agente: contain, perfil: responder).",
+    )
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
+// audit verify (v1.0 — integridad de la cadena firmada)
+// ---------------------------------------------------------------------------
+
+/// audit verify (v1.0): verifica integridad y autenticidad de toda la cadena
+/// (las entradas antiguas y las nuevas verifican igual: nada se reescribe) y
+/// muestra cada entrada con su equivalencia de producto al leer.
+pub fn cmd_audit_verify(args: AuditVerifyArgs) -> CmdResult
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, mamori.core.StoreError }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let path = match args.audit {
+        .Some(p) => p.clone(),
+        .None => derived_audit(args.database),
+    }
+    let audit = mamori.core.AuditLog { path: path }
+    let chain = audit.verify_chain()?
+    let entries = audit.entries()?
+    let chain_msg: str = "🧾 Cadena de auditoría íntegra: "
+    chain_msg.push(if chain { "True" } else { "False" })
+    lines.push(chain_msg)
+    if entries.is_empty() {
+        lines.push("ℹ️  Log vacío o inexistente: nada que verificar.")
+        if chain {
+            return CmdResult { code: 0, lines: lines }
+        }
+        lines.push("❌ Cadena rota: se detectaron entradas manipuladas o corruptas.")
+        return CmdResult { code: 1, lines: lines }
+    }
+    let count_msg: str = "📋 "
+    std.text.push_u64(mut count_msg, entries.len())
+    count_msg.push(" entradas")
+    lines.push(count_msg)
+    for e in entries {
+        // Equivalencia de producto al leer: los registros antiguos no se
+        // reescriben, sólo se traduce su presentación.
+        let equiv = mamori.core.audit_actor_equivalent(
+            e.actor,
+            e.action,
+            e.detail,
+        )
+        let line: str = "  #"
+        std.text.push_u64(mut line, e.seq)
+        line.push(" ")
+        line.push(e.actor)
+        if equiv != e.actor {
+            line.push("→")
+            line.push(equiv)
+        }
+        line.push(" ")
+        line.push(e.action)
+        match e.agent.clone() {
+            .Some(a) => {
+                line.push(" [")
+                line.push(a)
+                match e.profile.clone() {
+                    .Some(p) => {
+                        line.push("/")
+                        line.push(p)
+                    },
+                    .None => {},
+                }
+                line.push("]")
+            },
+            .None => {},
+        }
+        lines.push(line)
+    }
+    if chain {
+        CmdResult { code: 0, lines: lines }
+    } else {
+        lines.push("❌ Cadena rota: se detectaron entradas manipuladas o corruptas.")
+        CmdResult { code: 1, lines: lines }
+    }
 }
 
 // ---------------------------------------------------------------------------

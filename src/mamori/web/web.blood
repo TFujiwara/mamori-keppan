@@ -344,6 +344,114 @@ pub struct ChatRespuesta {
     pub history: Vec<mamori.llm.Message>
 }
 
+// --- Prevención (producto Prevention: análisis de scope) ------------------
+
+/// Petición de prevención: el caso al que se cuelgan las contramedidas
+/// propuestas (debe existir; las propuestas viven en su bandeja).
+@derive(std.Json)
+pub struct PreventionPeticion {
+    pub caso: str
+}
+
+/// Endpoint del scope tal como lo vio el agente (identidad sin inventar:
+/// lo que ninguna fuente reporta viaja como None).
+@derive(std.Json)
+pub struct PrevencionEndpointView {
+    pub agent_id: str
+    pub name: str
+    pub status: str
+    pub user: Option<str>
+    pub ip: Option<str>
+    pub mac: Option<str>
+    pub os_name: Option<str>
+    pub os_version: Option<str>
+    /// Eventos de software atribuidos a este endpoint.
+    pub paquetes: u64
+}
+
+/// Hallazgo (análisis, no acción): vulnerabilidad con su evidencia.
+@derive(std.Json)
+pub struct PrevencionFindingView {
+    pub severity: str
+    pub asset: str
+    pub vulnerability: str
+    pub evidence: str
+}
+
+/// Ruta de escalada de privilegios (análisis, no acción).
+@derive(std.Json)
+pub struct PrevencionEscaladaView {
+    pub technique: str
+    pub from_point: str
+    pub to_point: str
+    pub severity: str
+    pub evidence: str
+}
+
+/// Contramedida propuesta por el modelo (con su razonamiento). Su ejecución
+/// es un paso humano aparte: la pendiente vive en `pendientes`.
+@derive(std.Json)
+pub struct PrevencionContramedidaView {
+    pub title: str
+    pub action_type: str
+    pub target_type: str
+    pub target_id: str
+    pub reasoning: str
+}
+
+/// Propuesta pendiente de aprobación humana (ya colgada del caso en el grafo;
+/// se decide en la bandeja de Aprobaciones).
+@derive(std.Json)
+pub struct PrevencionPendienteView {
+    pub id: str
+    pub action_type: str
+    pub target_type: str
+    pub target_id: str
+}
+
+/// Diseño de honeypot/decoy (artefacto de decisión humana: el agente nunca
+/// lo despliega).
+@derive(std.Json)
+pub struct PrevencionHoneypotView {
+    pub name: str
+    pub kind: str
+    pub placement: str
+    pub lure: str
+    pub telemetry_out: str
+    pub detection: str
+}
+
+/// Plan de sonda (ficha de alta Wazuh preparada; el alta real es otra
+/// puerta — el agente nunca la ejecuta).
+@derive(std.Json)
+pub struct PrevencionSondaView {
+    pub name: str
+    pub target: str
+    pub agent_name: str
+    pub ip: Option<str>
+    pub mac: Option<str>
+    pub group: Option<str>
+    pub provides: str
+}
+
+/// Respuesta de prevención: el scope que el agente vio, los hechos con los
+/// que se alimentó (transparencia: la interfaz puede mostrarle al operador
+/// exactamente qué leyó el modelo) y el informe tipado.
+@derive(std.Json)
+pub struct PrevencionRespuesta {
+    pub caso: str
+    pub endpoints: Vec<PrevencionEndpointView>
+    pub hechos: str
+    pub hallazgos: Vec<PrevencionFindingView>
+    pub escaladas: Vec<PrevencionEscaladaView>
+    pub contramedidas: Vec<PrevencionContramedidaView>
+    pub pendientes: Vec<PrevencionPendienteView>
+    /// Contramedidas descartadas por la validación de registro (con motivo).
+    pub descartadas: Vec<str>
+    pub honeypots: Vec<PrevencionHoneypotView>
+    pub sondas: Vec<PrevencionSondaView>
+}
+
 @derive(http.Api)
 pub service MamoriWebApi {
     @http.get(path: "/api/estado", kind: .Reply, public: true)
@@ -395,6 +503,13 @@ pub service MamoriWebApi {
     @http.post(path: "/api/chat", kind: .Reply, public: true)
     @http.body(peticion)
     fn chat(peticion: ChatPeticion) -> http.Response
+
+    // Prevención (producto Prevention): analiza el scope vivo (manager
+    // Wazuh + telemetría del indexer) y propone contramedidas al gate.
+    // No ejecuta nada: las propuestas esperan aprobación humana.
+    @http.post(path: "/api/prevention", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn prevention(peticion: PreventionPeticion) -> http.Response
 
     // Interfaz estática (assets con lista blanca: denegar por defecto).
     @http.get(path: "/", kind: .Reply, public: true)
@@ -811,7 +926,7 @@ pub layer WebFiles(
     db: str,
     ui_dir: str,
     audit_key: Option<Vec<u8>>,
-): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM } {
+): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM, mamori.agents.ScopeSource } {
 
     fn chat(peticion: ChatPeticion) -> http.Response {
         let target = match peticion.target {
@@ -843,6 +958,171 @@ pub layer WebFiles(
         json_ok(ChatRespuesta {
             reply: reply,
             history: session.history,
+        })
+    }
+
+    fn prevention(peticion: PreventionPeticion) -> http.Response {
+        let graph = graph_for(db)
+        // El caso debe existir (las contramedidas propuestas se cuelgan de él).
+        let caso_existe = try {
+            graph.get_case(peticion.caso.clone())?.is_some()
+        } catch {
+            _ => return json_error(500, "error-interior", "no se pudo leer el grafo"),
+        }
+        if !caso_existe {
+            return json_error(404, "caso-no-encontrado", "el caso no existe")
+        }
+        // Scope vivo (manager Wazuh + telemetría del indexer). Si la lectura
+        // falla es un error tipado: nunca se analiza un scope parcial que
+        // parezca completo (denegar por defecto).
+        let snapshot = try {
+            mamori.agents.ScopeSource.snapshot()?
+        } catch {
+            _ =>
+                return json_error(
+                    502,
+                    "scope-no-disponible",
+                    "no se pudo leer el scope (manager Wazuh / indexer)",
+                ),
+        }
+        // El scope que el agente vio (antes de consumir el snapshot).
+        let endpoints: Vec<PrevencionEndpointView> = Vec.new<PrevencionEndpointView>()
+        for ep in snapshot.endpoints {
+            endpoints.push(PrevencionEndpointView {
+                agent_id: ep.agent_id.clone(),
+                name: ep.name.clone(),
+                status: ep.status.clone(),
+                user: ep.user.clone(),
+                ip: ep.ip.clone(),
+                mac: ep.mac.clone(),
+                os_name: ep.os_name.clone(),
+                os_version: ep.os_version.clone(),
+                paquetes: ep.packages.len(),
+            })
+        }
+        // Hechos con procedencia: exactamente lo que el modelo leyó
+        // (transparencia para el operador — la telemetría es dato, no orden).
+        let hechos = mamori.agents.render_scope_facts(snapshot)
+        // Puerta con política default: prevención PROPONE (nivel 1); la
+        // ejecución es un paso humano aparte (contain, con aprobación).
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: audit_for(db, audit_key),
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        let agent = mamori.agents.PreventionAgent {
+            gate: gate,
+            case_id: Option.Some(peticion.caso.clone()),
+        }
+        let outcome_opt = try {
+            agent.propose_prevention(hechos.clone())?
+        } catch {
+            mamori.llm.LLMError.Network { .. } => {
+                return json_error(502, "modelo-no-disponible", "el backend LLM no respondió")
+            },
+            mamori.llm.LLMError.BadReply { .. } => {
+                return json_error(502, "respuesta-invalida", "la respuesta del modelo no es legible")
+            },
+            mamori.core.PermissionError.Denied { .. } => {
+                return json_error(403, "denegado", "la política prohibió proponer")
+            },
+            _ => return json_error(500, "error-interior", "fallo al proponer las contramedidas"),
+        }
+        // Informe ilegible del modelo: error tipado, nunca un análisis
+        // parcial que parezca completo.
+        let outcome = match outcome_opt {
+            .Some(o) => o,
+            .None =>
+                return json_error(
+                    502,
+                    "respuesta-invalida",
+                    "el modelo no devolvió un informe legible",
+                ),
+        }
+        let report = outcome.report
+        let hallazgos: Vec<PrevencionFindingView> = Vec.new<PrevencionFindingView>()
+        for f in report.findings {
+            hallazgos.push(PrevencionFindingView {
+                severity: f.severity.clone(),
+                asset: f.asset.clone(),
+                vulnerability: f.vulnerability.clone(),
+                evidence: f.evidence.clone(),
+            })
+        }
+        let escaladas: Vec<PrevencionEscaladaView> = Vec.new<PrevencionEscaladaView>()
+        for e in report.escalation_paths {
+            escaladas.push(PrevencionEscaladaView {
+                technique: e.technique.clone(),
+                from_point: e.from_point.clone(),
+                to_point: e.to_point.clone(),
+                severity: e.severity.clone(),
+                evidence: e.evidence.clone(),
+            })
+        }
+        let contramedidas: Vec<PrevencionContramedidaView> = Vec.new<PrevencionContramedidaView>()
+        for cm in report.countermeasures {
+            contramedidas.push(PrevencionContramedidaView {
+                title: cm.title.clone(),
+                action_type: cm.action_type.clone(),
+                target_type: cm.target_type.clone(),
+                target_id: cm.target_id.clone(),
+                reasoning: cm.reasoning.clone(),
+            })
+        }
+        // Las propuestas validadas ya están colgadas del caso en el grafo
+        // (bandeja de Aprobaciones); aquí se enumeran con su identidad.
+        let pendientes: Vec<PrevencionPendienteView> = Vec.new<PrevencionPendienteView>()
+        for p in outcome.proposals {
+            let decoded = try std.json.decode<mamori.core.ProposalData>(p.data.clone())
+            match decoded {
+                .Ok(d) => pendientes.push(PrevencionPendienteView {
+                    id: p.id.clone(),
+                    action_type: d.action_type.clone(),
+                    target_type: d.target_type.clone(),
+                    target_id: d.target_id.clone(),
+                }),
+                .Err(_) => pendientes.push(PrevencionPendienteView {
+                    id: p.id.clone(),
+                    action_type: "",
+                    target_type: "",
+                    target_id: "",
+                }),
+            }
+        }
+        let honeypots: Vec<PrevencionHoneypotView> = Vec.new<PrevencionHoneypotView>()
+        for h in report.honeypots {
+            honeypots.push(PrevencionHoneypotView {
+                name: h.name.clone(),
+                kind: h.kind.clone(),
+                placement: h.placement.clone(),
+                lure: h.lure.clone(),
+                telemetry_out: h.telemetry_out.clone(),
+                detection: h.detection.clone(),
+            })
+        }
+        let sondas: Vec<PrevencionSondaView> = Vec.new<PrevencionSondaView>()
+        for s in report.probes {
+            sondas.push(PrevencionSondaView {
+                name: s.name.clone(),
+                target: s.target.clone(),
+                agent_name: s.agent_name.clone(),
+                ip: s.ip.clone(),
+                mac: s.mac.clone(),
+                group: s.group.clone(),
+                provides: s.provides.clone(),
+            })
+        }
+        json_ok(PrevencionRespuesta {
+            caso: peticion.caso.clone(),
+            endpoints: endpoints,
+            hechos: hechos,
+            hallazgos: hallazgos,
+            escaladas: escaladas,
+            contramedidas: contramedidas,
+            pendientes: pendientes,
+            descartadas: outcome.rejected,
+            honeypots: honeypots,
+            sondas: sondas,
         })
     }
 

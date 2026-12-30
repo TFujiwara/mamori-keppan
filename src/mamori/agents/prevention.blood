@@ -652,3 +652,147 @@ pub fn countermeasure_findings(countermeasures: Vec<Countermeasure>) -> str {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Fuente del scope (costura: producción lee manager Wazuh + telemetría)
+// ---------------------------------------------------------------------------
+
+/// Fallo de la fuente del scope (red o API).
+pub enum ScopeError {
+    /// No se pudo contactar al manager Wazuh o al indexer.
+    Unreachable { detail: str }
+}
+
+/// Fuente del scope (costura de prevención): la capa de producción lee el
+/// manager Wazuh (agents) y la telemetría del indexer (identidad de endpoints
+/// + ciclo de software); la capa Scripted es para tests herméticos. Quién
+/// llama provee la capa (mismo patrón que AlertSource).
+pub service ScopeSource {
+    /// Snapshot del scope actual (endpoints + ciclo de software).
+    fn snapshot() -> ScopeSnapshot fails { ScopeError }
+}
+
+/// Capa de tests: snapshot fijo (hermético).
+pub layer ScopeSource.Scripted(move snap: ScopeSnapshot): ScopeSource {
+    fn snapshot() -> ScopeSnapshot fails { ScopeError } {
+        snap.clone()
+    }
+}
+
+/// Configuración de la ScopeSource de producción (manager + indexer).
+pub struct ScopeSourceConfig {
+    /// Manager Wazuh (autenticación + agents).
+    pub wazuh: mamori.adapters.wazuh.WazuhConfig
+    /// Telemetría del indexer (índices de assets + paquetes).
+    pub telemetry: mamori.telemetry.TelemetryConfig
+}
+
+/// Configuración de la ScopeSource leída del entorno.
+///
+/// Variables:
+/// - `MAMORI_WAZUH_HOST` / `MAMORI_WAZUH_PORT` / `MAMORI_WAZUH_USER` /
+///   `MAMORI_WAZUH_PASSWORD`: manager Wazuh (puerto default 55000, usuario
+///   default "mamori" — los defaults del struct).
+/// - `MAMORI_INDEXER_URL` / `MAMORI_INDEXER_API_KEY`: indexer de telemetría
+///   (las mismas variables que la escritura de alertas de notify).
+/// - `MAMORI_ASSETS_INDEX` / `MAMORI_PACKAGES_INDEX`: índices de identidad de
+///   endpoints y de ciclo de software. Dependen del despliegue (el mapeo de
+///   campos está documentado en telemetry); defaults `mamori-assets` y
+///   `mamori-packages`.
+///
+/// Denegar por defecto: sin variables la configuración queda vacía y
+/// `ScopeSource.Wazuh` falla con `ScopeError.Unreachable` — nunca un scope
+/// inventado ni un snapshot vacío que parezca completo.
+pub fn scope_source_config_from_env() -> ScopeSourceConfig
+    needs { std.sys.Env }
+{
+    let host = std.sys.Env.var_non_empty("MAMORI_WAZUH_HOST") ?? ""
+    let port_raw = std.sys.Env.var_non_empty("MAMORI_WAZUH_PORT") ?? ""
+    let port: u64 = if port_raw.len() == 0 {
+        55_000
+    } else {
+        // Puerto ilegible → default documentado (no se adivina otro).
+        try {
+            std.num.parse_u64(port_raw)?
+        } catch {
+            _ => 55_000,
+        }
+    }
+    let user = std.sys.Env.var_non_empty("MAMORI_WAZUH_USER") ?? "mamori"
+    let password = std.sys.Env.var_non_empty("MAMORI_WAZUH_PASSWORD") ?? ""
+    let base = std.sys.Env.var_non_empty("MAMORI_INDEXER_URL") ?? ""
+    let api_key = std.sys.Env.var_non_empty("MAMORI_INDEXER_API_KEY")
+    ScopeSourceConfig {
+        wazuh: mamori.adapters.wazuh.WazuhConfig {
+            host: host,
+            port: port,
+            user: user,
+            password: password,
+        },
+        telemetry: mamori.telemetry.TelemetryConfig {
+            store: mamori.adapters.opensearch.OpenSearchConfig {
+                base: base,
+                api_key: api_key,
+                username: Option.None,
+                password: Option.None,
+                timeout_ms: 30_000,
+            },
+            assets_index: std.sys.Env.var_non_empty("MAMORI_ASSETS_INDEX") ?? "mamori-assets",
+            packages_index:
+                std.sys.Env.var_non_empty("MAMORI_PACKAGES_INDEX") ?? "mamori-packages",
+        },
+    }
+}
+
+/// Agents leídos por snapshot (escala homelab; el manager pagina más allá).
+const SCOPE_AGENT_LIMIT: u64 = 200
+
+/// Capa de producción: manager Wazuh + telemetría del indexer. Los fallos
+/// de autenticación/lectura se mapean a ScopeError.Unreachable (quien llama
+/// no necesita saber qué transporte falló). Todo-o-nada: si una lectura
+/// falla, el snapshot no existe — nunca un scope parcial que parezca
+/// completo (denegar por defecto).
+pub layer ScopeSource.Wazuh(move cfg: ScopeSourceConfig): ScopeSource
+    needs { http.Client }
+{
+    fn snapshot() -> ScopeSnapshot fails { ScopeError } {
+        // Denegar por defecto: sin manager/indexer configurados no hay
+        // scope que analizar — nunca un snapshot vacío que parezca completo.
+        if cfg.wazuh.host.len() == 0 || cfg.telemetry.store.base.len() == 0 {
+            fail ScopeError.Unreachable {
+                detail: "scope no configurado: faltan MAMORI_WAZUH_HOST y/o MAMORI_INDEXER_URL"
+            }
+        }
+        let token = try {
+            mamori.adapters.wazuh.authenticate(cfg.wazuh)?
+        } catch {
+            _ => fail ScopeError.Unreachable { detail: "autenticación Wazuh fallida" },
+        }
+        let agents = try {
+            mamori.adapters.wazuh.get_agents(cfg.wazuh, token, SCOPE_AGENT_LIMIT)?
+        } catch {
+            _ => fail ScopeError.Unreachable { detail: "lectura de agents Wazuh fallida" },
+        }
+        let assets: Vec<mamori.telemetry.AgentAsset> = Vec.new<mamori.telemetry.AgentAsset>()
+        let packages: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
+        for agent in agents {
+            let got_assets = try {
+                mamori.telemetry.fetch_assets(cfg.telemetry, agent.id.clone())?
+            } catch {
+                _ => fail ScopeError.Unreachable { detail: "lectura de assets del endpoint fallida" },
+            }
+            let got_packages = try {
+                mamori.telemetry.fetch_packages(cfg.telemetry, agent.id.clone())?
+            } catch {
+                _ => fail ScopeError.Unreachable { detail: "lectura del ciclo de software fallida" },
+            }
+            for a in got_assets {
+                assets.push(a.clone())
+            }
+            for p in got_packages {
+                packages.push(p.clone())
+            }
+        }
+        snapshot_from_agents(agents, assets, packages)
+    }
+}

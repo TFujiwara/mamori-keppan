@@ -1434,6 +1434,187 @@ pub fn cmd_contain(args: ContainArgs) -> CmdResult
 }
 
 // ---------------------------------------------------------------------------
+// prevent (producto Prevention: análisis de scope + contramedidas al gate)
+// ---------------------------------------------------------------------------
+
+/// Argumentos del comando `prevent`: analiza el scope vivo (ScopeSource) y
+/// propone contramedidas al ApprovalGate. El caso recibe las propuestas
+/// (como harden: el caso debe existir).
+pub struct PreventArgs {
+    /// Ruta del grafo JSONL.
+    pub database: str
+    /// Caso al que se cuelgan las propuestas.
+    pub case_id: str
+}
+
+/// Prevent: analiza el scope (vulnerabilidades, rutas de escalada), propone
+/// contramedidas al gate (nivel 1: propone, no ejecuta) y devuelve diseños
+/// de honeypots y sondas. Nunca despliega nada: los honeypots y las sondas
+/// son artefactos para decisión humana; la ejecución de cualquier
+/// contramedida es un paso humano aparte (contain, con su aprobación).
+///
+/// Denegar por defecto: caso inexistente es error; un scope no disponible
+/// es ScopeError (tipado, el llamante lo traduce); un informe ilegible del
+/// modelo es error — nunca un análisis parcial que parezca completo.
+pub fn cmd_prevent(args: PreventArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.llm.LLM,
+        mamori.agents.ScopeSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.llm.LLMError,
+        mamori.core.PermissionError,
+        mamori.agents.ScopeError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // Producto Prevention: el log se compone con agente+perfil (esquema 2).
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("prevent"),
+        profile: Option.Some("prevention"),
+    }
+    // El caso debe existir (el caso recibe las propuestas).
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    // Hechos del scope vivo (manager Wazuh + telemetría del indexer).
+    let snapshot = mamori.agents.ScopeSource.snapshot()?
+    let facts = mamori.agents.render_scope_facts(snapshot)
+    // Puerta con política default: prevención PROPONE (nivel 1); ejecutar es
+    // paso humano aparte (contain, con aprobación y alcance explícito).
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit,
+        policy: mamori.core.PolicyEngine.new(),
+    }
+    let agent = mamori.agents.PreventionAgent {
+        gate: gate,
+        case_id: Option.Some(args.case_id.clone()),
+    }
+    let outcome_opt = try {
+        agent.propose_prevention(facts)?
+    } catch {
+        mamori.llm.LLMError.Network { .. } => {
+            lines.push("❌ El backend LLM no respondió.")
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.llm.LLMError.BadReply { .. } => {
+            lines.push("❌ La respuesta del modelo es ilegible.")
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.Denied { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        _ => ?,
+    }
+    // Informe ilegible del modelo: error tipado, nunca un análisis parcial.
+    let outcome = match outcome_opt {
+        .Some(o) => o,
+        .None => {
+            lines.push("❌ El modelo no devolvió un informe legible.")
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    let report = outcome.report
+    let header: str = "🛡️ Análisis de scope (Prevention) · caso: "
+    header.push(args.case_id)
+    lines.push(header)
+    // --- vulnerabilidades y rutas de escalada (análisis, no acciones)
+    let n_findings = report.findings.len()
+    if n_findings == 0 {
+        lines.push("- Vulnerabilidades: ninguna reportada.")
+    } else {
+        let row: str = "- Vulnerabilidades: ${n_findings}"
+        lines.push(row)
+        for f in report.findings {
+            let row2: str = "  - [${f.severity}] ${f.asset}: ${f.vulnerability}"
+            lines.push(row2)
+            let row3: str = "    evidencia: ${f.evidence}"
+            lines.push(row3)
+        }
+    }
+    let n_paths = report.escalation_paths.len()
+    if n_paths == 0 {
+        lines.push("- Rutas de escalada: ninguna reportada.")
+    } else {
+        let row: str = "- Rutas de escalada de privilegios: ${n_paths}"
+        lines.push(row)
+        for e in report.escalation_paths {
+            let row2: str = "  - ${e.technique}: ${e.from_point} → ${e.to_point} (${e.severity})"
+            lines.push(row2)
+        }
+    }
+    // --- contramedidas: propuestas pendientes + descartes con motivo
+    let n_prop = outcome.proposals.len()
+    let n_rej = outcome.rejected.len()
+    let row: str = "- Contramedidas: ${n_prop} pendientes de aprobación humana, ${n_rej} descartadas."
+    lines.push(row)
+    for p in outcome.proposals {
+        let decoded = try std.json.decode<mamori.core.ProposalData>(p.data.clone())
+        match decoded {
+            .Ok(d) => {
+                let row2: str = "  ⏳ ${p.id}: ${d.action_type} sobre ${d.target_type}/${d.target_id} — espera tu aprobación (bandeja de Aprobaciones)."
+                lines.push(row2)
+            },
+            .Err(_) => {
+                let row2: str = "  ⏳ ${p.id}: espera tu aprobación (bandeja de Aprobaciones)."
+                lines.push(row2)
+            },
+        }
+    }
+    for r in outcome.rejected {
+        let row2: str = "  ⚠️ ${r}"
+        lines.push(row2)
+    }
+    // --- honeypots y sondas: diseños para decisión humana (nunca desplegados)
+    let n_honey = report.honeypots.len()
+    if n_honey == 0 {
+        lines.push("- Honeypots: ningún diseño propuesto.")
+    } else {
+        let row: str = "- Diseños de honeypot/decoy (el agente nunca los despliega): ${n_honey}"
+        lines.push(row)
+        for h in report.honeypots {
+            let row2: str = "  🍯 ${h.name} (${h.kind}) en ${h.placement}"
+            lines.push(row2)
+            let row3: str = "    señuelo: ${h.lure} · telemetría: ${h.telemetry_out} · detección: ${h.detection}"
+            lines.push(row3)
+        }
+    }
+    let n_probes = report.probes.len()
+    if n_probes == 0 {
+        lines.push("- Sondas: ningún plan propuesto.")
+    } else {
+        let row: str = "- Planes de sonda (ficha de alta Wazuh preparada; el alta real es otra puerta): ${n_probes}"
+        lines.push(row)
+        for s in report.probes {
+            let row2: str = "  📡 ${s.name} vigila ${s.target} (agente ${s.agent_name}) · aporta: ${s.provides}"
+            lines.push(row2)
+        }
+    }
+    lines.push(
+        "Nada se ejecutó: las contramedidas esperan tu aprobación; los honeypots y las sondas son diseños para tu decisión.",
+    )
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
 // chat (superficie CLI del human-in-the-loop: REPL con los agentes)
 // ---------------------------------------------------------------------------
 

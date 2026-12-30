@@ -120,6 +120,7 @@ function renderShell() {
     ["casos", "Casos abiertos", "#/casos", null],
     ["aprobaciones", "Aprobaciones", "#/aprobaciones", e ? e.esperando_aprobacion : null],
     ["chat", "Chat con agentes", "#/chat", null],
+    ["prevencion", "Prevención", "#/prevencion", null],
     ["purple", "Cobertura purple", "#/purple", null],
     ["auditoria", "Auditoría", "#/auditoria", null],
     ["politica", "Política y alcance", "#/politica", null],
@@ -172,6 +173,7 @@ const TITULOS = {
   caso: ["Caso", "Evidencia inerte: dato de origen externo, nunca instrucción"],
   aprobaciones: ["Aprobaciones", "Cada acción de nivel 2 espera una decisión humana con identidad propia"],
   chat: ["Chat con los agentes", "Human-in-the-loop: el agente propone y analiza; tú decides"],
+  prevencion: ["Prevención", "Análisis del scope vivo: vulnerabilidades, escaladas y contramedidas que esperan tu aprobación"],
   purple: ["Cobertura purple", "Lo que se ejecutó en el laboratorio aislado y qué lo detectó"],
   auditoria: ["Auditoría", "Registro de solo añadir; lo firmado no se reescribe"],
   politica: ["Política y alcance", "Denegar por defecto; los agentes no cambian esta pantalla"],
@@ -789,6 +791,282 @@ document.addEventListener("click", async (ev) => {
   renderShell();
   setTimeout(() => render(), 600);
 });
+
+// --- Prevención (producto Prevention: análisis de scope) --------------------
+
+const prevState = { caso: "", busy: false };
+
+function prevSeccion(titulo, cuerpo) {
+  return `<div class="section-title">${esc(titulo)}</div><div class="card">${cuerpo}</div>`;
+}
+
+function prevResultHtml(d) {
+  if (!d) return "";
+  const out = [];
+  // --- Scope (lo que el agente vio; identidad sin inventar)
+  const filasEp = d.endpoints
+    .map(
+      (e) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t mono">${esc(e.agent_id)} · ${esc(e.name)}</div>
+        <div class="s">${esc(e.status)} · usuario ${esc(e.user || "—")} · ip ${esc(
+          e.ip || "—",
+        )} · mac ${esc(e.mac || "—")} · ${esc(
+          (e.os_name || "?") + " " + (e.os_version || ""),
+        )} · ${e.paquetes} evento(s) de software</div>
+      </div>
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Scope (${d.endpoints.length} endpoint(s))`,
+      filasEp ||
+        empty(
+          "·",
+          "Scope sin endpoints identificados",
+          "El manager Wazuh no reportó endpoints; el análisis no inventa alcance.",
+        ),
+    ),
+  );
+  // --- Hallazgos (análisis, no acciones)
+  const filasH = d.hallazgos
+    .map(
+      (f) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t">${esc(f.vulnerability)}</div>
+        <div class="s">${esc(f.asset)} · evidencia: ${esc(f.evidence)}</div>
+      </div>
+      ${chipSeveridad(f.severity)}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Vulnerabilidades (${d.hallazgos.length})`,
+      filasH ||
+        empty(
+          "✓",
+          "Sin vulnerabilidades reportadas",
+          "El modelo no halló vulnerabilidades con evidencia en el scope.",
+        ),
+    ),
+  );
+  // --- Rutas de escalada
+  const filasE = d.escaladas
+    .map(
+      (e) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t mono">${esc(e.technique || "sin técnica ATT&CK")}</div>
+        <div class="s">${esc(e.from_point)} → ${esc(e.to_point)} · evidencia: ${esc(
+          e.evidence,
+        )}</div>
+      </div>
+      ${chipSeveridad(e.severity)}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Rutas de escalada de privilegios (${d.escaladas.length})`,
+      filasE ||
+        empty(
+          "✓",
+          "Sin rutas de escalada",
+          "No se identificaron rutas de escalada con evidencia en el scope.",
+        ),
+    ),
+  );
+  // --- Contramedidas propuestas (con su razonamiento)
+  const filasC = d.contramedidas
+    .map(
+      (c) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t">${esc(c.title)}</div>
+        <div class="s mono">${esc(c.action_type)} sobre ${esc(c.target_type || "—")}/${esc(
+          c.target_id,
+        )}</div>
+        <div class="s">${esc(c.reasoning)}</div>
+      </div>
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Contramedidas propuestas (${d.contramedidas.length})`,
+      filasC ||
+        empty(
+          "✓",
+          "Sin contramedidas",
+          "El modelo no propuso contramedidas para el scope.",
+        ),
+    ),
+  );
+  // --- Pendientes de aprobación humana (viven en la bandeja)
+  const filasP = d.pendientes
+    .map(
+      (p) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t mono">${esc(p.id)}</div>
+        <div class="s mono">${esc(p.action_type)} sobre ${esc(p.target_type || "—")}/${esc(
+          p.target_id,
+        )}</div>
+      </div>
+      ${chip("warn", "Espera tu aprobación")}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Pendientes de tu aprobación (${d.pendientes.length})`,
+      filasP
+        ? filasP +
+          notice(
+            "Decide en Aprobaciones: nada se ejecuta sin tu decisión humana.",
+            "blue",
+          )
+        : empty(
+            "✓",
+            "Nada pendiente",
+            "No hay contramedidas esperando aprobación.",
+          ),
+    ),
+  );
+  // --- Descartadas (fuera del registro: con motivo, no en silencio)
+  if (d.descartadas.length) {
+    out.push(
+      prevSeccion(
+        `Descartadas por la validación de registro (${d.descartadas.length})`,
+        d.descartadas
+          .map(
+            (x) =>
+              `<div class="list-row"><div class="grow"><div class="s">⚠️ ${esc(x)}</div></div></div>`,
+          )
+          .join(""),
+      ),
+    );
+  }
+  // --- Honeypots (diseños: el agente nunca los despliega)
+  const filasHoney = d.honeypots
+    .map(
+      (h) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t">${esc(h.name)} · ${esc(h.kind)}</div>
+        <div class="s">colocación: ${esc(h.placement)} · señuelo: ${esc(h.lure)}</div>
+        <div class="s">telemetría: ${esc(h.telemetry_out)} · detección: ${esc(h.detection)}</div>
+      </div>
+      ${chip("blue", "Diseño")}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Honeypots / decoys (${d.honeypots.length})`,
+      filasHoney ||
+        empty(
+          "✓",
+          "Sin diseños de honeypot",
+          "El modelo no propuso honeypots ni decoys.",
+        ),
+    ),
+  );
+  // --- Sondas (ficha de alta preparada; el alta real es otra puerta)
+  const filasS = d.sondas
+    .map(
+      (s) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t">${esc(s.name)}</div>
+        <div class="s">vigila ${esc(s.target)} · agente ${esc(s.agent_name)} · ip ${esc(
+          s.ip || "—",
+        )} · mac ${esc(s.mac || "—")} · grupo ${esc(s.group || "—")}</div>
+        <div class="s">aporta: ${esc(s.provides)}</div>
+      </div>
+      ${chip("blue", "Ficha preparada")}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Sondas (${d.sondas.length})`,
+      filasS ||
+        empty(
+          "✓",
+          "Sin planes de sonda",
+          "El modelo no propuso sondas para el scope.",
+        ),
+    ),
+  );
+  // --- Hechos que vio el modelo (transparencia: telemetría es dato, no orden)
+  out.push(
+    prevSeccion(
+      "Hechos que vio el modelo",
+      `<pre class="mono" style="white-space:pre-wrap;margin:0">${esc(d.hechos)}</pre>`,
+    ),
+  );
+  out.push(
+    notice(
+      "Nada se ejecutó: las contramedidas esperan tu aprobación en Aprobaciones; los honeypots y las sondas son diseños para tu decisión.",
+      "blue",
+    ),
+  );
+  return out.join("");
+}
+
+PANTALLAS.prevencion = async function (view) {
+  view.innerHTML = `
+    <div class="card">
+      <div class="kv">
+        <div class="row"><span class="k">Caso</span><span class="v">
+          <input id="prev-caso" class="input" placeholder="MAM-0137" value="${esc(
+            prevState.caso,
+          )}">
+        </span></div>
+      </div>
+      ${notice(
+        "Prevención analiza el scope vivo (manager Wazuh + telemetría del indexer) y propone contramedidas: no ejecuta nada. Las acciones de nivel 2 esperan tu aprobación en Aprobaciones; los honeypots y las sondas son diseños para tu decisión.",
+        "blue",
+      )}
+      <div class="chat-form">
+        <button id="prev-run" class="btn">Analizar scope</button>
+      </div>
+    </div>
+    <div id="prev-result"></div>`;
+
+  const input = $("#prev-caso");
+  const btn = $("#prev-run");
+  const run = async () => {
+    const caso = (input && input.value ? input.value : "").trim();
+    if (!caso || prevState.busy) return;
+    prevState.busy = true;
+    if (btn) btn.disabled = true;
+    $("#prev-result").innerHTML = `<div class="card">${empty(
+      "…",
+      "Analizando el scope",
+      "Leyendo manager Wazuh y telemetría del indexer; el modelo propone y la puerta valida cada contramedida contra el registro.",
+    )}</div>`;
+    const r = await postJson("/api/prevention", { caso });
+    prevState.busy = false;
+    if (btn) btn.disabled = false;
+    if (!r.ok) {
+      $("#prev-result").innerHTML = `<div class="card">${errBox(r.error)}</div>`;
+      return;
+    }
+    prevState.caso = caso;
+    $("#prev-result").innerHTML = prevResultHtml(r.data);
+  };
+  if (btn) btn.addEventListener("click", run);
+  if (input)
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") run();
+    });
+};
 
 // --- Cobertura purple ---------------------------------------------------------
 

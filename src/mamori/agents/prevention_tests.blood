@@ -275,3 +275,37 @@ test "prevention: countermeasure_findings renderiza para el drafting Sigma" {
     let empty = countermeasure_findings(Vec.new<Countermeasure>())
     assert empty.contains("ninguna contramedida")
 }
+
+test "prevention: ScopeSource.Wazuh mapea fallos de red a Unreachable" {
+    provide {
+        // Sin rutas en el stub: cualquier request falla (Transport) — la
+        // capa lo mapea a ScopeError.Unreachable, nunca un scope parcial.
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ScopeSource.Wazuh(ScopeSourceConfig {
+            wazuh: mamori.adapters.wazuh.WazuhConfig {
+                host: "wazuh.local",
+                port: 55_000,
+                user: "mamori",
+                password: "",
+            },
+            telemetry: mamori.telemetry.TelemetryConfig {
+                store: mamori.adapters.opensearch.OpenSearchConfig {
+                    base: "http://opensearch.local:9200",
+                    api_key: Option.None,
+                    username: Option.None,
+                    password: Option.None,
+                    timeout_ms: 30_000,
+                },
+                assets_index: "assets-test",
+                packages_index: "packages-test",
+            },
+        }),
+    } {
+        let snap: Option<mamori.agents.ScopeSnapshot> = try {
+            Option.Some(ScopeSource.snapshot()?)
+        } catch {
+            mamori.agents.ScopeError.Unreachable { .. } => Option.None,
+        }
+        assert snap.is_none()
+    }
+}

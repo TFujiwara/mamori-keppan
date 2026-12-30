@@ -63,12 +63,18 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         base_url: llm_url,
     }
 
+    // Scope de prevención (manager Wazuh + telemetría del indexer). Sin
+    // configuración del entorno, la ScopeSource deniega: nunca un scope
+    // inventado (denegar por defecto).
+    let scope_cfg = mamori.agents.scope_source_config_from_env()
+
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
     provide {
         std.tasks.PoolTasks,
         http.DnsLookup,
         http.Client.Live,
         mamori.llm.LLM.Ollama(llm_cfg),
+        mamori.agents.ScopeSource.Wazuh(scope_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

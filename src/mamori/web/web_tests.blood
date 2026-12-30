@@ -96,12 +96,19 @@ priv fn seed_ui() needs { std.sys.Fs } fails { std.sys.IoError } {
     )?
 }
 
+/// Scope vacío (para los tests que no ejercitan prevención: la capa existe
+/// pero el endpoint no se llama; los tests de prevención traen el suyo).
+priv fn empty_snapshot() -> mamori.agents.ScopeSnapshot {
+    mamori.agents.ScopeSnapshot { endpoints: Vec.new<mamori.agents.ScopeEndpoint>() }
+}
+
 test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría, cobertura, matriz, integraciones, política, informe)" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
         mamori.llm.LLM.Mock,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
         mamori.web.WebFiles("web.db", "ui", Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -345,6 +352,7 @@ test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado va
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
         mamori.llm.LLM.Mock,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
         mamori.web.WebFiles("vacio.db", "ui-falta", Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -362,5 +370,145 @@ test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado va
         assert est.casos_activos == 0u64
         assert est.cadena.entradas == 0u64
         assert est.cadena.intacta
+    }
+}
+// ---------------------------------------------------------------------------
+// prevención (producto Prevention: análisis de scope + contramedidas al gate)
+// ---------------------------------------------------------------------------
+
+/// Snapshot fijo del scope (endpoint con identidad completa + un evento de
+/// software): los hechos que ve el modelo en los tests.
+priv fn web_snapshot() -> mamori.agents.ScopeSnapshot {
+    let evs: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
+    evs.push(mamori.telemetry.PackageEvent {
+        agent_id: "001",
+        action: "install",
+        name: "nginx",
+        version: Option.Some("1.24"),
+        timestamp: Option.Some("2026-01-02T00:00:00Z"),
+    })
+    let endpoints: Vec<mamori.agents.ScopeEndpoint> = Vec.new<mamori.agents.ScopeEndpoint>()
+    endpoints.push(mamori.agents.ScopeEndpoint {
+        agent_id: "001",
+        name: "prod-web",
+        status: "active",
+        user: Option.Some("root"),
+        ip: Option.Some("10.0.0.5"),
+        mac: Option.Some("aa:bb:cc:dd:ee:ff"),
+        os_name: Option.Some("Ubuntu"),
+        os_version: Option.Some("22.04"),
+        packages: evs,
+    })
+    mamori.agents.ScopeSnapshot { endpoints: endpoints }
+}
+
+test "web: /api/prevention analiza el scope y propone contramedidas al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(mamori.agents.PREVENTION_FULL, "stub-prevent-web"),
+        mamori.agents.ScopeSource.Scripted(web_snapshot()),
+        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        // El caso existe y recibe las propuestas.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "web.db",
+            edges_path: "web.db.edges.jsonl",
+        }
+        graph.create_case("MAM-0137", "persistencia en host-01", Vec.new<str>())?
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // --- camino feliz: informe tipado completo (las cinco secciones)
+        let r = srv.post_json("/api/prevention", mamori.web.PreventionPeticion { caso: "MAM-0137" })
+        assert r.status == 200u16
+        let resp: mamori.web.PrevencionRespuesta = r.json()?
+        assert resp.caso == "MAM-0137"
+        // El scope que el agente vio (identidad sin inventar).
+        assert resp.endpoints.len() == 1u64
+        assert resp.endpoints[0].agent_id == "001"
+        assert resp.endpoints[0].name == "prod-web"
+        assert resp.endpoints[0].user == Option.Some("root")
+        assert resp.endpoints[0].paquetes == 1u64
+        // Hechos con procedencia (transparencia: lo que el modelo leyó).
+        assert resp.hechos.len() > 0u64
+        // Hallazgos y rutas de escalada (análisis cita la evidencia).
+        assert resp.hallazgos.len() == 1u64
+        assert resp.hallazgos[0].vulnerability == "openssl desactualizado"
+        assert resp.hallazgos[0].evidence.len() > 0u64
+        assert resp.escaladas.len() == 1u64
+        assert resp.escaladas[0].technique == "T1068"
+        // Contramedidas: la registrada con su razonamiento + pendiente en el
+        // grafo (bandeja de Aprobaciones); nada fuera del registro.
+        assert resp.contramedidas.len() == 1u64
+        assert resp.contramedidas[0].action_type == "block_indicator"
+        assert resp.pendientes.len() == 1u64
+        assert resp.pendientes[0].action_type == "block_indicator"
+        assert resp.pendientes[0].target_id == "10.0.0.66"
+        assert resp.descartadas.len() == 0u64
+        // Diseños (honeypot + sonda) como artefactos de decisión humana.
+        assert resp.honeypots.len() == 1u64
+        assert resp.honeypots[0].name == "share-canario"
+        assert resp.sondas.len() == 1u64
+        assert resp.sondas[0].name == "sonda-admin-01"
+        assert resp.sondas[0].ip == Option.None
+        assert resp.sondas[0].group == Option.Some("sondas")
+        // La propuesta quedó colgada del caso (nivel 2: espera aprobación).
+        let acciones = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert acciones.len() == 1u64
+
+        // --- caso inexistente: 404 con forma estable {error, detalle}
+        let r404 = srv.post_json("/api/prevention", mamori.web.PreventionPeticion { caso: "NOPE" })
+        assert r404.status == 404u16
+        let e404: mamori.web.ErrorView = r404.json()?
+        assert e404.error == "caso-no-encontrado"
+    }
+}
+
+test "web: /api/prevention sin scope configurado es 502 (denegar por defecto)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(mamori.agents.PREVENTION_FULL, "stub-prevent-web"),
+        // Sin rutas: cualquier request fallaría; la capa deniega antes.
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        // Configuración vacía (host/base sin fijar): ScopeSource.Wazuh
+        // falla con ScopeError.Unreachable — nunca un scope parcial.
+        mamori.agents.ScopeSource.Wazuh(mamori.agents.ScopeSourceConfig {
+            wazuh: mamori.adapters.wazuh.WazuhConfig {
+                host: "",
+                port: 55_000,
+                user: "mamori",
+                password: "",
+            },
+            telemetry: mamori.telemetry.TelemetryConfig {
+                store: mamori.adapters.opensearch.OpenSearchConfig {
+                    base: "",
+                    api_key: Option.None,
+                    username: Option.None,
+                    password: Option.None,
+                    timeout_ms: 30_000,
+                },
+                assets_index: "assets-test",
+                packages_index: "packages-test",
+            },
+        }),
+        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "web.db",
+            edges_path: "web.db.edges.jsonl",
+        }
+        graph.create_case("MAM-0137", "persistencia en host-01", Vec.new<str>())?
+        let srv: http.TestServer = http.TestServer.new()?
+        let r = srv.post_json("/api/prevention", mamori.web.PreventionPeticion { caso: "MAM-0137" })
+        assert r.status == 502u16
+        let e: mamori.web.ErrorView = r.json()?
+        assert e.error == "scope-no-disponible"
     }
 }

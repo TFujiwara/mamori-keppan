@@ -1178,3 +1178,98 @@ test "cli: contain registra la alerta en el SIEM si el indexer está configurado
         assert !lines_contain(r2.lines, "no se registró")
     }
 }
+
+// ---------------------------------------------------------------------------
+// prevent (producto Prevention: análisis de scope + contramedidas al gate)
+// ---------------------------------------------------------------------------
+
+/// Snapshot fijo del scope (endpoint con identidad completa + un evento de
+/// software): los hechos que ve el modelo en los tests.
+priv fn scripted_snapshot() -> mamori.agents.ScopeSnapshot {
+    let evs: Vec<mamori.telemetry.PackageEvent> = Vec.new<mamori.telemetry.PackageEvent>()
+    evs.push(mamori.telemetry.PackageEvent {
+        agent_id: "001",
+        action: "install",
+        name: "nginx",
+        version: Option.Some("1.24"),
+        timestamp: Option.Some("2026-01-02T00:00:00Z"),
+    })
+    let endpoints: Vec<mamori.agents.ScopeEndpoint> = Vec.new<mamori.agents.ScopeEndpoint>()
+    endpoints.push(mamori.agents.ScopeEndpoint {
+        agent_id: "001",
+        name: "prod-web",
+        status: "active",
+        user: Option.Some("root"),
+        ip: Option.Some("10.0.0.5"),
+        mac: Option.Some("aa:bb:cc:dd:ee:ff"),
+        os_name: Option.Some("Ubuntu"),
+        os_version: Option.Some("22.04"),
+        packages: evs,
+    })
+    mamori.agents.ScopeSnapshot { endpoints: endpoints }
+}
+
+test "cli: cmd_prevent analiza el scope y propone contramedidas al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(mamori.agents.PREVENTION_FULL, "stub-prevent"),
+        mamori.agents.ScopeSource.Scripted(scripted_snapshot()),
+    } {
+        // El caso existe y recibe las propuestas.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-p", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_prevent(PreventArgs { database: "nodes.jsonl", case_id: "case-p" })?
+        assert r.code == 0
+        assert lines_have(r.lines, "Análisis de scope")
+        // Hallazgos y rutas de escalada (análisis cita la evidencia).
+        assert lines_have(r.lines, "openssl desactualizado")
+        assert lines_have(r.lines, "T1068")
+        // Contramedida registrada → propuesta pendiente en el grafo.
+        assert lines_have(r.lines, "block_indicator")
+        assert lines_have(r.lines, "pendientes de aprobación humana")
+        // Diseños (honeypot + sonda) como artefactos de decisión humana.
+        assert lines_have(r.lines, "share-canario")
+        assert lines_have(r.lines, "sonda-admin-01")
+        assert lines_have(r.lines, "Nada se ejecutó")
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1u64
+    }
+}
+
+test "cli: cmd_prevent con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(mamori.agents.PREVENTION_FULL, "stub-prevent"),
+        mamori.agents.ScopeSource.Scripted(scripted_snapshot()),
+    } {
+        let r = cmd_prevent(PreventArgs { database: "nodes.jsonl", case_id: "fantasma" })?
+        assert r.code == 1
+        assert lines_have(r.lines, "El caso no existe")
+    }
+}
+
+test "cli: cmd_prevent con informe ilegible sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("basura sin json", "stub-prevent"),
+        mamori.agents.ScopeSource.Scripted(scripted_snapshot()),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-p", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_prevent(PreventArgs { database: "nodes.jsonl", case_id: "case-p" })?
+        assert r.code == 1
+        assert lines_have(r.lines, "informe legible")
+    }
+}

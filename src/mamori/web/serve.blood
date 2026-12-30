@@ -68,14 +68,32 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
     // inventado (denegar por defecto).
     let scope_cfg = mamori.agents.scope_source_config_from_env()
 
+    // Método de recepción de las alertas de ejecución (MAMORI_NOTIFY;
+    // default log) y registro en el SIEM (MAMORI_INDEXER_URL; sin él no
+    // hay escritura — denegar por defecto).
+    let notify_cfg = mamori.notify.notify_config_from_env()
+    let index_writer: Option<mamori.web.IndexWriter> = match mamori.notify.index_config_from_env() {
+        .Some(cfg) =>
+            Option.Some(mamori.web.IndexWriter {
+                store: cfg,
+                index: mamori.notify.alert_index_from_env(),
+            }),
+        .None => Option.None,
+    }
+
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
+    // El adaptador de acción es de denegación explícita hasta que quien
+    // opera cablea el adaptador real (Wazuh/EDR): la puerta, el registro
+    // y las rutas no cambian.
     provide {
         std.tasks.PoolTasks,
         http.DnsLookup,
         http.Client.Live,
         mamori.llm.LLM.Ollama(llm_cfg),
         mamori.agents.ScopeSource.Wazuh(scope_cfg),
-        mamori.web.WebFiles(db, ui_dir, signing_key),
+        mamori.notify.Notifier.Auto(notify_cfg),
+        mamori.core.ActionAdapter.Unavailable,
+        mamori.web.WebFiles(db, ui_dir, signing_key, index_writer),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
     } {

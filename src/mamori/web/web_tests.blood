@@ -109,7 +109,11 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
         std.sys.Random.Fixed,
         mamori.llm.LLM.Mock,
         mamori.agents.ScopeSource.Scripted(empty_snapshot()),
-        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
     } {
@@ -353,7 +357,11 @@ test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado va
         std.sys.Random.Fixed,
         mamori.llm.LLM.Mock,
         mamori.agents.ScopeSource.Scripted(empty_snapshot()),
-        mamori.web.WebFiles("vacio.db", "ui-falta", Option.None),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("vacio.db", "ui-falta", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
     } {
@@ -409,7 +417,11 @@ test "web: /api/prevention analiza el scope y propone contramedidas al gate" {
         std.sys.Random.Fixed,
         mamori.llm.LLM.Fixed(mamori.agents.PREVENTION_FULL, "stub-prevent-web"),
         mamori.agents.ScopeSource.Scripted(web_snapshot()),
-        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
     } {
@@ -496,7 +508,10 @@ test "web: /api/prevention sin scope configurado es 502 (denegar por defecto)" {
                 packages_index: "packages-test",
             },
         }),
-        mamori.web.WebFiles("web.db", "ui", Option.None),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
     } {
@@ -510,5 +525,146 @@ test "web: /api/prevention sin scope configurado es 502 (denegar por defecto)" {
         assert r.status == 502u16
         let e: mamori.web.ErrorView = r.json()?
         assert e.error == "scope-no-disponible"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ejecución de acciones aprobadas (ruta web con alcance explícito + lados
+// de efectos: entrega por Notifier y registro en el SIEM)
+// ---------------------------------------------------------------------------
+
+test "web: ejecutar acción aprobada con alcance explícito y registrar en el SIEM" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Mock,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/mamori-alertas/_doc" },
+                    201,
+                    "{\"ok\":true}",
+                ),
+            ],
+        }),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.Some(mamori.web.IndexWriter {
+            store: mamori.adapters.opensearch.OpenSearchConfig {
+                base: "http://opensearch.local:9200",
+                api_key: Option.None,
+                username: Option.None,
+                password: Option.None,
+                timeout_ms: 30_000,
+            },
+            index: "mamori-alertas",
+        })),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let iso_id = seed("web.db")?
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // --- sin aprobar: 409 estado-invalido (la puerta comprueba estado)
+        let r0 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/ejecutar",
+            mamori.web.PeticionEjecucion { scope: Vec.new<str>() },
+        )
+        assert r0.status == 409u16
+        let e0: mamori.web.ErrorView = r0.json()?
+        assert e0.error == "estado-invalido"
+
+        // --- aprobación humana (identidad propia)
+        let ra = srv.post_json(
+            "/api/aprobaciones/${iso_id}/aprobar",
+            mamori.web.PeticionDecision { approver: "ana@localhost" },
+        )
+        assert ra.status == 200u16
+
+        // --- sin alcance explícito: 403 denegado (denegar por defecto)
+        let r1 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/ejecutar",
+            mamori.web.PeticionEjecucion { scope: Vec.new<str>() },
+        )
+        assert r1.status == 403u16
+        let e1: mamori.web.ErrorView = r1.json()?
+        assert e1.error == "denegado"
+
+        // --- con alcance: ejecutada; resultado como dato, sin advertencias
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r2 = srv.post_json(
+            "/api/aprobaciones/${iso_id}/ejecutar",
+            mamori.web.PeticionEjecucion { scope: scope },
+        )
+        assert r2.status == 200u16
+        let ex: mamori.web.EjecucionView = r2.json()?
+        assert ex.id == iso_id
+        assert ex.status == "executed"
+        assert ex.result == "stub-ok"
+        assert ex.advertencias.len() == 0u64
+
+        // La alerta quedó registrada en el SIEM (POST _doc con el borrador:
+        // source contain, la acción ejecutada).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "http://opensearch.local:9200/mamori-alertas/_doc"
+        let body = match reqs[0].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        assert body.contains("contain")
+        assert body.contains("isolate_host")
+    }
+}
+
+test "web: fallo de registro en el SIEM es advertencia (la ejecución no cambia)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Mock,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        // Sin rutas: el POST al SIEM falla (Transport) — la ejecución ya
+        // ocurrió y el log ya firmó: el fallo es una advertencia.
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.Some(mamori.web.IndexWriter {
+            store: mamori.adapters.opensearch.OpenSearchConfig {
+                base: "http://opensearch.local:9200",
+                api_key: Option.None,
+                username: Option.None,
+                password: Option.None,
+                timeout_ms: 30_000,
+            },
+            index: "mamori-alertas",
+        })),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let iso_id = seed("web.db")?
+        let srv: http.TestServer = http.TestServer.new()?
+        let ra = srv.post_json(
+            "/api/aprobaciones/${iso_id}/aprobar",
+            mamori.web.PeticionDecision { approver: "ana@localhost" },
+        )
+        assert ra.status == 200u16
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r = srv.post_json(
+            "/api/aprobaciones/${iso_id}/ejecutar",
+            mamori.web.PeticionEjecucion { scope: scope },
+        )
+        assert r.status == 200u16
+        let ex: mamori.web.EjecucionView = r.json()?
+        assert ex.status == "executed"
+        assert ex.result == "stub-ok"
+        assert ex.advertencias.len() == 1u64
+        assert ex.advertencias[0].contains("SIEM")
     }
 }

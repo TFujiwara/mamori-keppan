@@ -178,6 +178,35 @@ pub struct DecisionView {
     pub mensaje: str
 }
 
+/// Configuración de registro en el SIEM de la ruta de ejecución (opcional):
+/// indexer + índice de alertas. La construye `serve` desde el entorno
+/// (MAMORI_INDEXER_URL / MAMORI_INDEXER_INDEX); sin ella no hay escritura
+/// al SIEM (denegar por defecto).
+pub struct IndexWriter {
+    pub store: mamori.adapters.opensearch.OpenSearchConfig
+    pub index: str
+}
+
+/// Petición de ejecución de una acción aprobada: alcance explícito (lista
+/// de IDs de recursos). Sin alcance la puerta rehúsa (denegar por defecto
+/// para operaciones peligrosas).
+@derive(std.Json)
+pub struct PeticionEjecucion {
+    pub scope: Vec<str>
+}
+
+/// Respuesta de una ejecución registrada: el resultado como dato y las
+/// advertencias de los lados de efectos (entrega de la alerta y registro
+/// en el SIEM). Un fallo de entrega no cambia la ejecución — nunca hay un
+/// «entregado/registrado» en silencio.
+@derive(std.Json)
+pub struct EjecucionView {
+    pub id: str
+    pub status: str
+    pub result: str
+    pub advertencias: Vec<str>
+}
+
 /// Borrador de regla en la bandeja (Sigma o YARA).
 @derive(std.Json)
 pub struct ReglaBorradorView {
@@ -473,6 +502,14 @@ pub service MamoriWebApi {
     @http.post(path: "/api/aprobaciones/{id}/denegar", kind: .Reply, public: true)
     @http.body(peticion)
     fn denegar(id: str, peticion: PeticionDecision) -> http.Response
+
+    // Ejecución de la acción aprobada (acto humano con alcance explícito):
+    // la puerta vuelve a comprobar estado aprobado, nivel 2, alcance y
+    // ritmo. La entrega (Notifier) y el registro en el SIEM (indexer) son
+    // lados de efectos: un fallo es una advertencia, nunca un error mudo.
+    @http.post(path: "/api/aprobaciones/{id}/ejecutar", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn ejecutar(id: str, peticion: PeticionEjecucion) -> http.Response
 
     @http.get(path: "/api/auditoria", kind: .Reply, public: true)
     fn auditoria() -> http.Response
@@ -926,7 +963,17 @@ pub layer WebFiles(
     db: str,
     ui_dir: str,
     audit_key: Option<Vec<u8>>,
-): MamoriWebApi needs { std.sys.Fs, std.sys.Clock, std.sys.Random, mamori.llm.LLM, mamori.agents.ScopeSource } {
+    index: Option<IndexWriter>,
+): MamoriWebApi needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    mamori.llm.LLM,
+    mamori.agents.ScopeSource,
+    mamori.core.ActionAdapter,
+    mamori.notify.Notifier,
+    http.Client
+} {
 
     fn chat(peticion: ChatPeticion) -> http.Response {
         let target = match peticion.target {
@@ -1319,6 +1366,203 @@ pub layer WebFiles(
             approver: Option.Some(decision.approver),
             mensaje:
                 "Denegada y registrada en el log firmado con la acción exacta y su hash. No se ejecutará nada.",
+        })
+    }
+
+    fn ejecutar(id: str, peticion: PeticionEjecucion) -> http.Response {
+        let graph = graph_for(db)
+        // La acción aprobada debe existir y ser un objeto de acción válido
+        // (Contain nunca lee texto libre).
+        let node = try {
+            graph.get_node(id)?
+        } catch {
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo leer el grafo",
+                ),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo leer el grafo",
+                ),
+            std.sys.IoError { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo leer el grafo",
+                ),
+        }
+        let data = match node {
+            .None =>
+                return json_error(
+                    404,
+                    "accion-no-encontrada",
+                    "la acción ${id} no existe en el grafo",
+                ),
+            .Some(n) => match try std.json.decode<mamori.core.ProposalData>(n.data.clone()) {
+                .Ok(d) => d,
+                .Err(_) =>
+                    return json_error(
+                        409,
+                        "propuesta-ilegible",
+                        "datos de acción ilegibles: solo se ejecutan objetos de acción aprobados",
+                    ),
+            },
+        }
+        // Puerta con política de ejecución: nivel 2 + alcance explícito de
+        // la petición (sin alcance la puerta rehúsa — denegar por defecto).
+        let policy = mamori.core.PolicyEngine.new()
+        policy.level = mamori.core.PermissionLevel.ActApproved
+        for item in peticion.scope {
+            policy.add_scope(mamori.core.ScopeRule {
+                resource_type: data.target_type.clone(),
+                resource_id: item.clone(),
+            })
+        }
+        // El log se compone con agente+perfil de Contain (esquema 2): la
+        // ejecución web deja el mismo rastro que la CLI.
+        let audit_path: str = db.clone()
+        audit_path.push(".audit.jsonl")
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: mamori.core.AuditLog {
+                path: audit_path,
+                signing_key: audit_key.clone(),
+                agent: Option.Some("contain"),
+                profile: Option.Some("responder"),
+            },
+            policy: policy,
+        }
+        let exec = try {
+            mamori.agents.ContainAgent.run(mut gate, id)?
+        } catch {
+            mamori.core.ApprovalError.ProposalMissing { id: pid } => {
+                return json_error(
+                    404,
+                    "accion-no-encontrada",
+                    "la acción ${pid} no existe en el grafo",
+                )
+            },
+            mamori.core.ApprovalError.InvalidStatus { detail: d } => {
+                return json_error(409, "estado-invalido", d)
+            },
+            mamori.core.ApprovalError.BadConfig { detail: d } => {
+                return json_error(500, "configuracion-invalida", d)
+            },
+            mamori.core.PermissionError.ForbiddenApprover { identity: i } => {
+                return json_error(
+                    403,
+                    "aprobador-prohibido",
+                    "«${i}» no puede ejecutar: el modelo y ningún modo automático ejecutan; una persona con identidad propia, siempre.",
+                )
+            },
+            mamori.core.PermissionError.Denied { detail: d } => {
+                return json_error(403, "denegado", d)
+            },
+            mamori.core.AdapterError.NoAdapter { action_type: t } => {
+                return json_error(
+                    502,
+                    "adaptador-no-disponible",
+                    "no hay adaptador de acción cableado para '${t}': denegar por defecto (quien cablea el adaptador real reemplaza la capa)",
+                )
+            },
+            mamori.core.AdapterError.Failed { detail: d } => {
+                return json_error(502, "ejecucion-fallida", d)
+            },
+            std.sys.IoError { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo registrar la ejecución en el log firmado",
+                ),
+            std.os.Errno { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo registrar la ejecución en el log firmado",
+                ),
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo registrar la ejecución en el log firmado",
+                ),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(
+                    500,
+                    "error-interno",
+                    "no se pudo registrar la ejecución en el log firmado",
+                ),
+        }
+        // Lados de efectos de la ejecución: entrega por el método de recepción
+        // configurado (Notifier) y registro en el SIEM si el indexer está
+        // configurado. Un fallo aquí es una advertencia: la acción ya se
+        // ejecutó y el log ya firmó — nunca hay un «entregado/registrado»
+        // en silencio (denegar por defecto: sin IndexWriter no hay escritura).
+        let draft = mamori.notify.AlertDraft {
+            title: "contain: acción ${data.action_type} ejecutada",
+            severity: "medium",
+            description:
+                "Acción ${data.action_type} sobre ${data.target_type}/${data.target_id} ejecutada desde la web tras aprobación humana (propuesta ${exec.id}). Resultado: ${exec.result}",
+            agent_id: Option.Some(data.target_id.clone()),
+            techniques: Vec.new<str>(),
+            source: "contain",
+        }
+        let advertencias: Vec<str> = Vec.new<str>()
+        try {
+            mamori.notify.Notifier.notify(draft)?
+        } catch {
+            mamori.notify.NotifyError.UnknownMethod { detail: d } => {
+                advertencias.push(
+                    "Método de recepción desconocido (${d}): la alerta no se entregó.",
+                )
+            },
+            mamori.notify.NotifyError.Transport { detail: d } => {
+                advertencias.push("Entrega de la alerta falló (${d}).")
+            },
+        }
+        match index {
+            .Some(w) => {
+                try {
+                    mamori.notify.index_alert(w.store, w.index, draft)?
+                } catch {
+                    mamori.adapters.opensearch.OpenSearchError.Http { detail: d } => {
+                        advertencias.push(
+                            "El SIEM respondió con error (${d}): la alerta no se registró.",
+                        )
+                    },
+                    mamori.adapters.opensearch.OpenSearchError.BadResponse { detail: d } => {
+                        advertencias.push(
+                            "Respuesta ilegible del SIEM (${d}): la alerta no se registró.",
+                        )
+                    },
+                    mamori.adapters.opensearch.OpenSearchError.WriteDenied { index: ix } => {
+                        advertencias.push(
+                            "Escritura al índice ${ix} denegada por el adaptador.",
+                        )
+                    },
+                    http.ClientError.Request { .. } => {
+                        advertencias.push(
+                            "No se pudo contactar al SIEM: la alerta no se registró.",
+                        )
+                    },
+                    http.ClientError.Response { .. } => {
+                        advertencias.push(
+                            "Respuesta de red ilegible del SIEM: la alerta no se registró.",
+                        )
+                    },
+                }
+            },
+            .None => {},
+        }
+        json_ok(EjecucionView {
+            id: exec.id,
+            status: exec.status,
+            result: exec.result,
+            advertencias: advertencias,
         })
     }
 

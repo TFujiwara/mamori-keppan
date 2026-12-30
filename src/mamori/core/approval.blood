@@ -88,6 +88,19 @@ priv fn stub_marker(action_type: str) -> str fails { AdapterError } {
     }
 }
 
+/// Capa de denegación explícita: sin adaptador de producción cableado no
+/// hay camino hacia sistemas externos (denegar por defecto). Quien cablea
+/// un adaptador real (Wazuh/EDR) reemplaza esta capa — la puerta, el
+/// registro y las rutas no cambian.
+pub layer ActionAdapter.Unavailable: ActionAdapter {
+    fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
+        fail AdapterError.NoAdapter { action_type: action_type.clone() }
+    }
+    fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
+        fail AdapterError.NoAdapter { action_type: action_type.clone() }
+    }
+}
+
 /// Datos de una propuesta de acción (serializados como data del nodo).
 @derive(std.Json)
 pub struct ProposalData {

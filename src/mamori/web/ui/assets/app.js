@@ -494,6 +494,10 @@ function estadoTono(status) {
 
 // --- Aprobaciones -------------------------------------------------------------
 
+// Estado de la bandeja: la selección viva y el historial (los delegados de
+// eventos viven a nivel de módulo y necesitan ambos para re-renderizar).
+let aprobState = { sel: null, resueltas: [] };
+
 PANTALLAS.aprobaciones = async function (view) {
   const r = await api("/api/aprobaciones");
   if (!r.ok) {
@@ -527,7 +531,7 @@ PANTALLAS.aprobaciones = async function (view) {
 
   const historico = resueltas.length
     ? `<div class="section-title">Historial (decididas)</div>
-      <div class="card"><table class="tbl"><thead><tr><th>Acción</th><th>Caso</th><th>Objetivo</th><th>Estado</th><th>Propuesta</th></tr></thead>
+      <div class="card"><table class="tbl"><thead><tr><th>Acción</th><th>Caso</th><th>Objetivo</th><th>Estado</th><th>Propuesta</th><th>Ejecución</th></tr></thead>
       <tbody>${resueltas
         .map(
           (a) =>
@@ -536,10 +540,17 @@ PANTALLAS.aprobaciones = async function (view) {
             )}</td><td class="num">${esc(a.target_id)}</td><td>${chip(
               estadoTono(a.status),
               a.status,
-            )}</td><td class="num">${fmtFecha(a.proposed_at)}</td></tr>`,
+            )}</td><td class="num">${fmtFecha(a.proposed_at)}</td><td>${
+              a.status === "approved"
+                ? `<button class="btn btn-ghost" data-ejec="${esc(a.id)}">Ejecutar</button>`
+                : "—"
+            }</td></tr>`,
         )
         .join("")}</tbody></table></div>`
     : "";
+
+  aprobState.sel = pendientes.length ? pendientes[0] : null;
+  aprobState.resueltas = resueltas;
 
   view.innerHTML = `
     <div class="split">
@@ -556,7 +567,10 @@ PANTALLAS.aprobaciones = async function (view) {
       document.querySelectorAll("#lista-aprob .list-row").forEach((x) => x.classList.remove("sel"));
       el.classList.add("sel");
       const a = pendientes.find((x) => x.id === el.dataset.id);
-      if (a) $("#panel-detalle").innerHTML = detalleAprobacion(a);
+      if (a) {
+        aprobState.sel = a;
+        $("#panel-detalle").innerHTML = detalleAprobacion(a);
+      }
     });
   });
 };
@@ -749,7 +763,37 @@ function detalleAprobacion(a) {
       <button class="btn btn-warn" id="btn-aprobar">Aprobar y registrar</button>
       <button class="btn btn-alert" id="btn-denegar">Denegar y registrar</button>
     </div>
-    <div class="notice" style="margin-top:12px">La web decide y registra en el log firmado; la ejecución queda para Contain (CLI) con alcance explícito y límite de ritmo.</div>
+    <div class="notice" style="margin-top:12px">La web decide y registra en el log firmado; tras aprobar, la ejecución queda aquí mismo con alcance explícito y límite de ritmo (o en Contain, CLI).</div>
+  </div>`;
+}
+
+/// Tarjeta de ejecución de una acción aprobada (historial): alcance
+/// explícito (la puerta deniega sin él) + resultado y advertencias de
+/// entrega. Nada se ejecuta en silencio.
+function detalleEjecucion(a) {
+  return `<div class="card" id="panel-detalle">
+    <h3>Ejecutar acción aprobada ${esc(a.id)}</h3>
+    <div class="kv">
+      <div class="row"><span class="k">Acción</span><span class="v mono">${esc(
+        a.action_type,
+      )}</span></div>
+      <div class="row"><span class="k">Objetivo</span><span class="v mono">${esc(
+        a.target_type,
+      )} · ${esc(a.target_id)}</span></div>
+      <div class="row"><span class="k">Estado</span><span class="v">${chip(
+        estadoTono(a.status),
+        a.status,
+      )}</span></div>
+    </div>
+    <div class="field" style="margin-top:14px">
+      <label for="exec-scope">Alcance explícito (IDs de recursos separados por comas; la puerta deniega sin él — denegar por defecto)</label>
+      <input class="input" id="exec-scope" type="text" value="${esc(a.target_id)}" autocomplete="off">
+    </div>
+    <div id="exec-out" style="margin-top:10px"></div>
+    <div style="display:flex;gap:10px;margin-top:12px">
+      <button class="btn btn-warn" id="btn-ejecutar" data-id="${esc(a.id)}">Ejecutar acción aprobada</button>
+    </div>
+    <div class="notice" style="margin-top:12px">La ejecución exige alcance explícito, nivel 2 activo y un adaptador de acción cableado; el resultado y las advertencias de entrega se muestran aquí.</div>
   </div>`;
 }
 
@@ -783,10 +827,79 @@ document.addEventListener("click", async (ev) => {
     return;
   }
   const d = r.data;
-  out.innerHTML = notice(
-    `${d.status === "approved" ? "Aprobada" : "Denegada"} · registrada en el log firmado. ${d.mensaje}`,
-    d.status === "approved" ? "ok" : "alert",
+  if (d.status === "approved") {
+    // Aprobada: la forma de ejecución queda viva aquí mismo (alcance
+    // explícito prellenado con el objetivo). El panel no se re-renderiza
+    // hasta ejecutar o recargar; el badge sí se refresca.
+    await refreshEstado();
+    renderShell();
+    out.innerHTML = `
+      <div class="field">
+        <label for="exec-scope">Alcance explícito para la ejecución (IDs separados por comas; la puerta deniega sin él)</label>
+        <input class="input" id="exec-scope" type="text" value="${esc(
+          aprobState.sel ? aprobState.sel.target_id : "",
+        )}" autocomplete="off">
+      </div>
+      <div id="exec-out" style="margin-top:10px"></div>
+      <div style="display:flex;gap:10px;margin-top:10px">
+        <button class="btn btn-warn" id="btn-ejecutar" data-id="${esc(idProp)}">Ejecutar acción aprobada</button>
+      </div>`;
+    return;
+  }
+  out.innerHTML = notice(`Denegada · registrada en el log firmado. ${d.mensaje}`, "alert");
+  await refreshEstado();
+  renderShell();
+  setTimeout(() => render(), 600);
+});
+
+// Historial: «Ejecutar» en una fila aprobada abre su tarjeta de ejecución.
+document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-ejec]");
+  if (!btn) return;
+  const a = aprobState.resueltas.find((x) => x.id === btn.dataset.ejec);
+  if (a) $("#panel-detalle").innerHTML = detalleEjecucion(a);
+});
+
+// Ejecución de la acción aprobada: alcance explícito (la puerta deniega
+// sin él); el resultado y las advertencias de entrega se muestran aquí.
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("#btn-ejecutar");
+  if (!btn) return;
+  const idProp = btn.dataset.id;
+  const input = $("#exec-scope");
+  const out = $("#exec-out");
+  const scopeRaw = input ? input.value.trim() : "";
+  const scope = scopeRaw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!scope.length) {
+    if (out)
+      out.innerHTML = notice(
+        "Escribe el alcance explícito: sin él la puerta deniega (denegar por defecto).",
+        "warn",
+      );
+    return;
+  }
+  btn.disabled = true;
+  const r = await postJson(
+    `/api/aprobaciones/${encodeURIComponent(idProp)}/ejecutar`,
+    { scope },
   );
+  btn.disabled = false;
+  if (!r.ok) {
+    if (out) out.innerHTML = errBox(r.error);
+    return;
+  }
+  const d = r.data;
+  const adv = d.advertencias && d.advertencias.length;
+  if (out)
+    out.innerHTML = notice(
+      `Ejecutada · ${d.status} · resultado: ${d.result}${
+        adv ? " · advertencias: " + d.advertencias.join(" · ") : ""
+      }`,
+      adv ? "warn" : "ok",
+    );
   await refreshEstado();
   renderShell();
   setTimeout(() => render(), 600);

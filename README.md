@@ -76,11 +76,14 @@ El agente de respuesta **propone** una acción del registro explícito (solo
 acciones reversibles); una persona la aprueba o deniega en terminal
 interactiva; la ejecución exige nivel 2 activado explícitamente con
 `--enable-response`. Cada decisión queda en el log de auditoría firmado
-(HMAC-SHA256). El adaptador de referencia de la CLI es dry-run; las capas de
-producción tipadas ya existen — `WazuhManagerAdapter` (contención vía
-active-response + alta/baja de sondas) y `DarktraceAdapter` (respuestas
-NDR/EDR/XDR: Antigena y tags) — y la web las monta en su ruta de ejecución.
-EDR/firewall/identidad adicionales son integración de la organización.
+(HMAC-SHA256). El camino de ejecución de la CLI (`mamori contain` y
+`mamori respond --enable-response`, vía el entrypoint binario) y la web
+(ruta de ejecución) cablean la capa de producción: `WazuhManagerAdapter`
+(contención vía active-response + alta/baja de sondas) y `DarktraceAdapter`
+(respuestas NDR/EDR/XDR: Antigena y tags). Sin configuración, las
+escrituras rehúsan tipadas — nunca se simula un éxito (denegar por
+defecto). EDR/firewall/identidad adicionales son integración de la
+organización.
 
 ## Línea de comandos (v1.0)
 
@@ -170,10 +173,12 @@ plugin rechazado no se importa nunca. Ver `docs/writing-an-adapter.md`.
 ## Advertencia
 
 Núcleo del framework estable (v1.0). Las acciones de nivel 2+ están
-**desactivadas por defecto**: existen capas de producción tipadas
-(`WazuhManagerAdapter` para contención y sondas, `DarktraceAdapter` para
-respuestas NDR/EDR/XDR), pero la CLI sigue dry-run y solo la web las monta
-(en su ruta de ejecución, con identidad humana obligatoria).
+**desactivadas por defecto**: el entrypoint binario y la web cablean las
+capas de producción desde el entorno (`WazuhManagerAdapter` para
+contención y sondas, `DarktraceAdapter` para respuestas NDR/EDR/XDR; la
+web, con identidad humana obligatoria en su ruta de ejecución): sin
+configuración, las escrituras rehúsan tipadas — nunca se simula un éxito
+(denegar por defecto).
 EDR/firewall/identidad adicionales son integración de la organización. El
 modo purple solo funciona en laboratorio demostrado aislado. No se debe
 conectar a producción sin revisión completa.

@@ -125,9 +125,11 @@ identificador: nunca texto libre. La puerta vuelve a comprobar estado
 aprobado, alcance explícito y límite de ritmo antes de ejecutar. Contain no
 cambia el estado de un caso a «contenido» por sí solo: ejecuta la acción
 aprobada y deja el rastro en el registro de auditoría (agente `contain`,
-perfil `responder`). El adaptador de referencia de la CLI es dry-run; las
-capas de producción tipadas (`WazuhManagerAdapter`, `DarktraceAdapter`) las
-monta la web en su ruta de ejecución.
+perfil `responder`). El camino de ejecución cablea la capa de producción
+desde el entorno (el entrypoint binario: `WazuhManagerAdapter`,
+`DarktraceAdapter`); la web también la monta en su ruta de ejecución. Sin
+configuración, las escrituras rehúsan tipadas — nunca se simula un éxito
+(denegar por defecto).
 
 ```bash
 mamori contain --proposal-id <id-de-la-accion> --scope host-01

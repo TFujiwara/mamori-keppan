@@ -3,13 +3,12 @@
 ///
 /// Nivel 0: solo lectura. La API pública de Velociraptor es gRPC con mutual
 /// TLS (protobuf sobre HTTP/2); el registro de Blood no trae paquete grpc y
-/// el paquete http es HTTP/1.1, así que el transporte NO se porta: el
-/// original ya lo dejaba fuera del repo (pyvelociraptor + grpcio eran un
-/// extra) y el puerto lo deja como responsabilidad del operador detrás del
-/// servicio VelociraptorAPI — una capa Live (fuera de este repo) implementa
-/// el canal gRPC con el api_client config (CA, clave y certificado del
-/// cliente). Sin capa provista no hay camino: denegar por defecto, como el
-/// ImportError del original.
+/// el paquete http es HTTP/1.1, así que el canal gRPC NO se porta a mano: la
+/// capa `VelociraptorAPI.Live` lanza el binario oficial (`velociraptor
+/// query`) con el config del cliente gRPC del operador (MAMORI_VRL_CONFIG:
+/// CA, clave y certificado del cliente) — el CLI porta el canal con mutual
+/// TLS. Sin config o sin binario, denegar tipado, como el ImportError del
+/// original cuando faltaba pyvelociraptor.
 ///
 /// Lo que sí se porta es el núcleo de seguridad y la lógica:
 /// - `assert_readonly_vql`: la guarda de solo lectura (SELECT/LET + lista de
@@ -102,9 +101,9 @@ pub struct VqlResult {
 }
 
 /// Frontera del transporte gRPC: el método Query streaming del API de
-/// Velociraptor. Quien porta el canal (capa Live con mutual TLS, fuera del
-/// repo — como pyvelociraptor+grpcio en el original) provee esta capa; los
-/// tests proveen VelociraptorAPI.Fixed.
+/// Velociraptor. La capa Live (en el repo) porta el canal lanzando el CLI
+/// oficial con el config del operador; los tests proveen
+/// VelociraptorAPI.Fixed.
 pub shareable service VelociraptorAPI {
     /// Ejecuta un VQLCollectorArgs y devuelve el stream completo de
     /// respuestas (el original iteraba stub.Query(request)).
@@ -117,6 +116,181 @@ pub shareable service VelociraptorAPI {
 pub layer VelociraptorAPI.Fixed(move responses: Vec<VqlQueryResponse>): VelociraptorAPI {
     fn query(args: VqlCollectorArgs) -> Vec<VqlQueryResponse> fails { VelociraptorError } {
         responses.clone()
+    }
+}
+
+// --------
+// Canal Live: el CLI oficial porta el gRPC con mutual TLS.
+// --------
+
+/// Configuración Live del canal (responsabilidad del operador): el fichero
+/// del config del cliente gRPC y el binario de Velociraptor. El CLI porta el
+/// gRPC con mutual TLS (protobuf sobre HTTP/2), paquete que el registro de
+/// Blood no trae: el canal lanza el binario con el config del operador.
+pub struct VelociraptorLiveConfig {
+    /// Binario de Velociraptor (default: el del PATH).
+    pub binary: str = "velociraptor"
+    /// Fichero del config del cliente gRPC (CA, clave y certificado del
+    /// cliente). Vacío: no hay canal (denegar por defecto).
+    pub api_config: str
+}
+
+/// Carga desde el entorno: MAMORI_VRL_CONFIG es el config del cliente gRPC
+/// (misma variable que el original); MAMORI_VRL_BIN sobresale el binario.
+pub fn velociraptor_live_config_from_env() -> VelociraptorLiveConfig
+    needs { std.sys.Env }
+{
+    VelociraptorLiveConfig {
+        binary: std.sys.Env.var_non_empty("MAMORI_VRL_BIN") ?? "velociraptor",
+        api_config: std.sys.Env.var_non_empty("MAMORI_VRL_CONFIG") ?? "",
+    }
+}
+
+/// Parte stdout en líneas (manual, sin regex — la misma disciplina que las
+/// guardas). Las líneas vacías se conservan: el parseador decide qué hacer
+/// con ellas (dato hostil).
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    let n: u64 = text.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            if i > start {
+                lines.push(text[start..i].clone())
+            }
+            break lines
+        }
+        if text.byte(i) == 10 {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parsea la salida JSONL del CLI (`--format=jsonl`: una fila por línea, con
+/// las columnas como claves): conserva las primeras `max_row` filas legibles
+/// (el CLI no exige max_row — el tope se aplica aquí, fiel a la API).
+/// Disciplina de dato hostil: JSON ilegible o una fila que no es objeto son
+/// BadResponse, nunca filas parciales que un agente pudiera interpretar.
+priv fn jsonl_rows(payload: str, max_row: u64) -> Vec<str> fails { VelociraptorError } {
+    let lines = split_lines(payload)
+    let rows: Vec<str> = Vec.new<str>()
+    for line in lines {
+        if rows.len() < max_row {
+            let trimmed = std.text.trim(line)
+            if trimmed.len() > 0 {
+                let v = try { std.json.Value.parse(trimmed)? }
+                    catch {
+                        std.json.Bad { .. } => fail VelociraptorError.BadResponse {
+                            detail: "la salida del canal no es JSONL legible",
+                        },
+                    }
+                if !std.json.Value.is_object(v) {
+                    fail VelociraptorError.BadResponse {
+                        detail: "fila JSONL que no es objeto (se espera una fila con columnas)",
+                    }
+                }
+                rows.push(trimmed)
+            }
+        }
+    }
+    rows
+}
+
+/// Canal Live: lanza el CLI oficial de Velociraptor (`velociraptor query`)
+/// con el config del cliente gRPC del operador — el binario porta el gRPC
+/// con mutual TLS que el registro de Blood no trae. La salida se parsea como
+/// JSONL (disciplina de dato hostil: salida ilegible es BadResponse, nunca
+/// filas fingidas). La guarda de solo lectura corre antes de tocar el canal
+/// (run_vql); defensa en profundidad aquí: una consulta por llamada y tope
+/// explícito de tiempo.
+pub layer VelociraptorAPI.Live(move cfg: VelociraptorLiveConfig): VelociraptorAPI
+    needs { std.sys.Process }
+{
+    fn query(args: VqlCollectorArgs) -> Vec<VqlQueryResponse> fails { VelociraptorError } {
+        // Sin config: no hay canal (denegar por defecto, como el original sin
+        // pyvelociraptor — nunca un stream vacío que parezca «consulta sin
+        // resultados»).
+        if cfg.api_config.len() == 0 {
+            fail VelociraptorError.Transport {
+                detail: "sin api_config (MAMORI_VRL_CONFIG): el canal Velociraptor no existe",
+            }
+        }
+        // Una consulta por llamada (build_query_args siempre construye una;
+        // el CLI combinaría varias y el stream quedaría ilegible).
+        if args.queries.len() != 1u64 {
+            fail VelociraptorError.Transport {
+                detail: "la capa Live ejecuta una consulta por llamada",
+            }
+        }
+        // Tope explícito: cero significa sin timeout en ninguna parte —
+        // denegar.
+        if args.timeout == 0u64 {
+            fail VelociraptorError.Transport {
+                detail: "timeout cero: la capa Live exige un tope explícito",
+            }
+        }
+        // argv: el --api_config global va antes del subcomando; luego query
+        // con salida JSONL, timeout, org (si hay) y las variables de entorno
+        // VQL como --env repetible (los datos nunca se interpolan dentro de
+        // la consulta).
+        let cmd = std.sys.command(cfg.binary)
+        std.sys.arg(mut cmd,"--api_config")
+        std.sys.arg(mut cmd,cfg.api_config)
+        std.sys.arg(mut cmd,"query")
+        std.sys.arg(mut cmd,"--format=jsonl")
+        let tflag: str = "--timeout="
+        std.text.push_u64(mut tflag, args.timeout)
+        std.sys.arg(mut cmd,tflag)
+        if args.org_id.len() > 0 {
+            let oflag: str = "--org="
+            oflag.push(args.org_id)
+            std.sys.arg(mut cmd,oflag)
+        }
+        for kv in args.env {
+            let eflag: str = "--env="
+            eflag.push(kv.key)
+            eflag.push("=")
+            eflag.push(kv.value)
+            std.sys.arg(mut cmd,eflag)
+        }
+        // La VQL va como argumento posicional: argv no pasa por shell, así
+        // que no hay problemas de citas (la guarda ya corrió).
+        std.sys.arg(mut cmd,args.queries[0].vql)
+        // Presupuesto local: si el CLI se queda colgado (agujero negro de
+        // red), el hijo muere al tope + 30 s de gracia (el CLI reporta su
+        // propio timeout antes que eso).
+        std.sys.timeout(mut cmd, (args.timeout + 30) * 1_000_000_000)
+        let out = try { std.sys.Process.run(cmd)? }
+            catch {
+                std.sys.Nonzero { output } => {
+                    // El CLI mismo falló: stderr (o stdout) como detalle
+                    // tipado.
+                    let detail: str = "el CLI de Velociraptor salió con error: "
+                    if output.stderr.len() > 0 {
+                        detail.push(output.stderr)
+                    } else if output.stdout.len() > 0 {
+                        detail.push(output.stdout)
+                    } else {
+                        detail.push("sin salida")
+                    }
+                    fail VelociraptorError.Transport { detail }
+                },
+                std.sys.IoError { .. } => fail VelociraptorError.Transport {
+                    detail: "el binario de Velociraptor no se pudo ejecutar",
+                },
+            }
+        // JSONL: las filas viajan como texto crudo (ya validadas JSON); sin
+        // columnas ni logs — el jsonl del CLI no los trae (honesto, nunca
+        // inventado).
+        let rows = jsonl_rows(out.stdout, args.max_row)?
+        let payload: str = "["
+        payload.push(std.text.join(rows, ","))
+        payload.push("]")
+        let responses: Vec<VqlQueryResponse> = Vec.new<VqlQueryResponse>()
+        responses.push(VqlQueryResponse { response: payload })
+        responses
     }
 }
 

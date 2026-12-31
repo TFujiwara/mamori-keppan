@@ -13,11 +13,11 @@
 // blood run lo surfacea como failure tipado y sale ≠ 0 — el traceback del
 // original, con el mismo código de salida que el contrato.
 //
-// hunt requiere la capa Live de Velociraptor (responsabilidad del operador,
-// fuera del repo — ver adapters/velociraptor.blood): sin capa provista la
-// entrada deniega tipada, como el ImportError del original cuando faltaba
-// pyvelociraptor. cmd_hunt queda cableado para orquestadores que provean la
-// capa.
+// hunt lleva el canal Live de Velociraptor en el repo: el entrypoint lanza el
+// binario oficial (velociraptor query) con el config del cliente gRPC del
+// operador (MAMORI_VRL_CONFIG; MAMORI_VRL_BIN sobresale el binario — ver
+// adapters/velociraptor.blood). Sin config o sin binario el canal deniega
+// tipado, como el ImportError del original cuando faltaba pyvelociraptor.
 //
 // Variables de entorno (todas opcionales, mismas que el servidor web):
 //   MAMORI_AUDIT_KEY      clave de firma del log de auditoría
@@ -26,6 +26,8 @@
 //   MAMORI_WAZUH_*         manager Wazuh (ScopeSource / contención)
 //   MAMORI_AR_*           comandos de active-response (contain)
 //   MAMORI_DARKTRACE_*    manager Darktrace (detect + respuestas externas)
+//   MAMORI_VRL_CONFIG     config del cliente gRPC de Velociraptor (hunt)
+//   MAMORI_VRL_BIN        binario de Velociraptor (default: el del PATH)
 //   MAMORI_OLLAMA_URL     base del backend Ollama (default http://127.0.0.1:11434)
 //   OPENAI_API_KEY        clave del backend OpenAI (como el paquete openai)
 //   OPENAI_BASE_URL       base del backend OpenAI (vacía: la de la API)
@@ -403,9 +405,10 @@ pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
 // Despacho y salida
 // ---------------------------------------------------------------------------
 
-/// Despacha al cmd_* correspondiente. hunt deniega tipado sin la capa Live de
-/// Velociraptor (responsabilidad del operador, fuera del repo); audit sin
-/// verify imprime la ayuda y sale 1 (fiel al original).
+/// Despacha al cmd_* correspondiente. hunt pasa por la capa Live del canal
+/// Velociraptor (el CLI oficial como subprocess; exige MAMORI_VRL_CONFIG,
+/// sin ella deniega tipado); audit sin verify imprime la ayuda y sale 1
+/// (fiel al original).
 priv fn run_dispatch(p: ParsedCli) -> CmdResult
     needs {
         std.sys.Fs,
@@ -421,6 +424,7 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
         http.Client,
         mamori.agents.ScopeSource,
         mamori.detections.DetectionSource,
+        mamori.adapters.velociraptor.VelociraptorAPI,
     }
     fails {
         std.sys.IoError,
@@ -479,21 +483,12 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             ollama_model: p.ollama_model.clone(),
             openai_model: p.openai_model.clone(),
         })?,
-        "hunt" => {
-            // Sin capa Live de Velociraptor (el canal gRPC con mutual TLS es
-            // responsabilidad del operador, fuera del repo — ver
-            // adapters/velociraptor.blood): denegar por defecto, como el
-            // ImportError del original cuando faltaba pyvelociraptor. Nunca
-            // un stream vacío que parezca «consulta sin resultados».
-            let lines: Vec<str> = Vec.new<str>()
-            lines.push(
-                "❌ hunt requiere el canal Velociraptor (capa Live del operador, fuera del repo): sin capa provista no hay camino.",
-            )
-            lines.push(
-                "   El original fallaba con ImportError sin pyvelociraptor; aquí la capa gRPC se provee en el entrypoint.",
-            )
-            CmdResult { code: 1, lines: lines }
-        },
+        "hunt" => cmd_hunt(HuntArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+            vql: p.vql.clone(),
+            scope: p.scope.clone(),
+        })?,
         "harden" => cmd_harden(HardenArgs {
             database: p.database.clone(),
             case_id: p.case_id.clone(),
@@ -564,6 +559,7 @@ priv fn finish(p: ParsedCli) -> u8
         http.Client,
         mamori.agents.ScopeSource,
         mamori.detections.DetectionSource,
+        mamori.adapters.velociraptor.VelociraptorAPI,
     }
     fails {
         std.sys.IoError,
@@ -634,6 +630,7 @@ pub fn main() -> u8
             }
             let ar_cfg = mamori.adapters.wazuh.active_response_config_from_env()
             let dt_cfg = mamori.adapters.darktrace.darktrace_config_from_env()
+            let vrl_cfg = mamori.adapters.velociraptor.velociraptor_live_config_from_env()
             let scope_cfg = mamori.agents.scope_source_config_from_env()
             let notify_cfg = mamori.notify.notify_config_from_env()
             let ollama_cfg = mamori.llm.OllamaConfig {
@@ -662,6 +659,7 @@ pub fn main() -> u8
                     mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
                     mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
                     mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
+                    mamori.adapters.velociraptor.VelociraptorAPI.Live(vrl_cfg.clone()),
                 } {
                     finish(p)?
                 },
@@ -678,6 +676,7 @@ pub fn main() -> u8
                     mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
                     mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
                     mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
+                    mamori.adapters.velociraptor.VelociraptorAPI.Live(vrl_cfg.clone()),
                 } {
                     finish(p)?
                 },

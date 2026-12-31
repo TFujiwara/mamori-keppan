@@ -84,10 +84,21 @@ El hallazgo queda en el grafo con procedencia completa (agente `hunt`,
 herramienta `velociraptor`, la consulta como evidencia) y un rastro en el log
 firmado (`hunt_query`).
 
-El canal Velociraptor (gRPC con mutual TLS) es responsabilidad del operador:
-la capa Live vive fuera del repo (como pyvelociraptor+grpcio en el original).
-Sin capa provista la entrada deniega tipado (código 1), como el ImportError
-del original — nunca un stream vacío que parezca «consulta sin resultados».
+El canal Velociraptor (gRPC con mutual TLS) vive en el repo: la capa Live
+porta el **CLI oficial de Velociraptor** como subprocess — el CLI trae gRPC y
+los certificados; Blood no los trae. Se configura por entorno:
+
+| Variable | Significado |
+|----------|-------------|
+| `MAMORI_VRL_CONFIG` | Config del cliente gRPC (CA, clave y certificado del cliente). Obligatoria: sin ella el canal no existe |
+| `MAMORI_VRL_BIN` | Binario del CLI (default: `velociraptor` del PATH) |
+
+Cada llamada es **una consulta**, de solo lectura y acotada en el tiempo
+(`--timeout` del CLI); el resultado llega en JSONL (un objeto por línea) y se
+parsea con disciplina: una línea ilegible es un error tipado (`BadResponse`),
+nunca filas parciales fingidas. Sin config o sin binario, `hunt` deniega
+tipado (código 1) — nunca un stream vacío que parezca «consulta sin
+resultados».
 
 ### `mamori harden` — redactar propuestas y reglas en borrador
 

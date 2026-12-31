@@ -1,8 +1,9 @@
 /// Tests del adaptador YARA (v1.0): validación estructural, prueba previa
 /// contra el corpus legítimo y topes del escaneo de endpoint.
 ///
-/// YaraEngine.Fixed: determinista, sin motor real (el motor es capa Live del
-/// operador, fuera del repo — como el transporte gRPC de Velociraptor).
+/// YaraEngine.Fixed: determinista para el contrato de la tubería;
+/// YaraEngine.Live (en el repo) se prueba con su parseo y sus denegaciones
+/// tipadas (el binario real es del operador — como el CLI de Velociraptor).
 namespace mamori.adapters
 
 /// Regla YARA estructuralmente válida.
@@ -81,4 +82,110 @@ test "yara: scan_params_ok exige topes explícitos dentro del marco" {
     // Params ilegibles: denegar por defecto.
     assert !scan_params_ok("no-es-json")
     assert !scan_params_ok("[1,2,3]")
+}
+
+// --------
+// Motor Live: parseo del CLI y denegaciones tipadas.
+// --------
+
+test "yara: parse_matches casa los ficheros del corpus (orden de corpus)" {
+    let legit = Vec.new<LegitFile>()
+    legit.push(LegitFile { name: "a.txt", content: "x" })
+    legit.push(LegitFile { name: "b.txt", content: "y" })
+    // El motor imprime «<regla> <ruta completa>»; el parseo devuelve nombres
+    // de corpus, en orden de corpus (determinista).
+    let hits = parse_matches(
+        "mamori_test /tmp/mamori-yara-1/data/a.txt\nmamori_test /tmp/mamori-yara-1/data/b.txt\n",
+        legit,
+    )?
+    assert hits.len() == 2
+    assert hits[0] == "a.txt"
+    assert hits[1] == "b.txt"
+}
+
+test "yara: parse_matches sin disparos devuelve vacío (honesto)" {
+    let legit = Vec.new<LegitFile>()
+    legit.push(LegitFile { name: "a.txt", content: "x" })
+    let hits = parse_matches("", legit)?
+    assert hits.is_empty()
+}
+
+test "yara: parse_matches deniega línea ilegible" {
+    let legit = Vec.new<LegitFile>()
+    legit.push(LegitFile { name: "a.txt", content: "x" })
+    let outcome = try {
+        parse_matches("sin_ruta\n", legit)?
+        "ok"
+    } catch {
+        YaraError.Engine { .. } => "engine",
+        _ => ?,
+    }
+    assert outcome == "engine"
+}
+
+test "yara: parse_matches deniega ruta fuera del corpus" {
+    let legit = Vec.new<LegitFile>()
+    legit.push(LegitFile { name: "a.txt", content: "x" })
+    let outcome = try {
+        parse_matches("mamori_test /tmp/otro/cualquiera\n", legit)?
+        "ok"
+    } catch {
+        YaraError.Engine { .. } => "engine",
+        _ => ?,
+    }
+    assert outcome == "engine"
+}
+
+test "yara: safe_leaf rechaza traversal y separadores" {
+    assert !safe_leaf("")
+    assert !safe_leaf("a/b")
+    assert !safe_leaf("a\\b")
+    assert !safe_leaf("../etc/passwd")
+    assert !safe_leaf("..")
+    assert safe_leaf("a.txt")
+    assert safe_leaf("script.sh")
+}
+
+test "yara: la capa Live con corpus vacío no toca el motor" {
+    provide { YaraEngine.Live(YaraLiveConfig { binary: "" }), std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        // Corpus vacío: sin materialización ni spawn — denegar por defecto no
+        // significa fallar cuando no hay nada que probar.
+        let hits = YaraEngine.scan(YARA_VALID_RULE, Vec.new<LegitFile>())?
+        assert hits.is_empty()
+    }
+}
+
+test "yara: la capa Live rechaza corpus con nombres duplicados" {
+    provide { YaraEngine.Live(YaraLiveConfig { binary: "" }), std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        // Una colisión probaría el fichero equivocado: denegar antes de
+        // materializar.
+        let legit = Vec.new<LegitFile>()
+        legit.push(LegitFile { name: "a.txt", content: "x" })
+        legit.push(LegitFile { name: "a.txt", content: "y" })
+        let outcome = try {
+            YaraEngine.scan(YARA_VALID_RULE, legit)?
+            "ok"
+        } catch {
+            YaraError.Engine { .. } => "engine",
+            _ => ?,
+        }
+        assert outcome == "engine"
+    }
+}
+
+test "yara: la capa Live con binario ausente deniega tipado" {
+    provide { YaraEngine.Live(YaraLiveConfig { binary: "" }), std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        // Programa vacío = NotFound en Process.Test: simula el binario que
+        // falta (el escaneo materializa y luego deniega tipado).
+        let legit = Vec.new<LegitFile>()
+        legit.push(LegitFile { name: "a.txt", content: "x" })
+        let outcome = try {
+            YaraEngine.scan(YARA_VALID_RULE, legit)?
+            "ok"
+        } catch {
+            YaraError.Engine { .. } => "engine",
+            _ => ?,
+        }
+        assert outcome == "engine"
+    }
 }

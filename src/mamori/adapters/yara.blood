@@ -1,11 +1,13 @@
 /// Adaptador YARA — segundo tipo de regla junto a Sigma, con la misma
 /// tubería: borrador, prueba y aprobación humana. Nada se activa solo.
 ///
-/// Blood no trae motor YARA: ni la prueba contra el corpus legítimo ni el
-/// escaneo de endpoints los ejecuta este repo — son responsabilidad del
-/// operador detrás del servicio `YaraEngine` (como el transporte gRPC de
-/// Velociraptor: capa Live fuera del repo). Sin capa provista no hay camino:
-/// denegar por defecto.
+/// El motor vive en el repo: `YaraEngine.Live` materializa la regla y el
+/// corpus legítimo en un directorio temporal privado y lanza el binario
+/// oficial (`yara`) — el binding de YARA (yara-python en el original) no
+/// existe en el registro de Blood. Escanear un endpoint sigue sin ser tarea
+/// de este repo (yara_scan es nivel 2 con topes explícitos; Wazuh no trae
+/// active-response de endpoint: NoAdapter). Sin binario, denegar tipado,
+/// como el ImportError del original.
 ///
 /// - `validate_yara_rule`: validación estructural pura (sin regex, como la
 ///   guarda VQL): palabra clave `rule`, nombre, llaves balanceadas y sección
@@ -58,8 +60,9 @@ pub fn default_scan_limits() -> ScanLimits {
 // --------
 
 /// Motor YARA del operador: prueba una regla contra ficheros y devuelve los
-/// nombres de los que salta. Quien porta el motor real (binding YARA, capa
-/// Live fuera del repo) provee esta capa; los tests proveen YaraEngine.Fixed.
+/// nombres de los que salta. `YaraEngine.Live` (en el repo) lanza el
+/// binario oficial con el corpus materializado; los tests proveen
+/// YaraEngine.Fixed.
 pub shareable service YaraEngine {
     /// Prueba `rule` contra `files`; devuelve el nombre de los ficheros que
     /// saltan (vacío = la regla no salta en ninguno).
@@ -70,6 +73,275 @@ pub shareable service YaraEngine {
 pub layer YaraEngine.Fixed(move hits: Vec<str>): YaraEngine {
     fn scan(rule: str, files: Vec<LegitFile>) -> Vec<str> fails { YaraError } {
         hits.clone()
+    }
+}
+
+// --------
+// Motor Live: el binario oficial (yara CLI).
+// --------
+
+/// Configuración Live del motor (responsabilidad del operador): el binario
+/// de YARA y el tope de wall clock de la prueba. El CLI lee ficheros: la
+/// regla y el corpus se materializan en un directorio temporal privado
+/// (nombre aleatorio, limpiado en cualquier camino).
+pub struct YaraLiveConfig {
+    /// Binario de YARA (default: el del PATH).
+    pub binary: str = "yara"
+    /// Tope de wall clock de la prueba (segundos).
+    pub timeout_seconds: u64 = 60
+}
+
+/// Carga desde el entorno: MAMORI_YARA_BIN sobresale el binario.
+pub fn yara_live_config_from_env() -> YaraLiveConfig
+    needs { std.sys.Env }
+{
+    YaraLiveConfig {
+        binary: std.sys.Env.var_non_empty("MAMORI_YARA_BIN") ?? "yara",
+        timeout_seconds: 60,
+    }
+}
+
+/// Parte la salida en líneas (manual, sin regex — la misma disciplina que
+/// las guardas).
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    let n: u64 = text.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            if i > start {
+                lines.push(text[start..i].clone())
+            }
+            break lines
+        }
+        if text.byte(i) == 10 {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// Índice del primer espacio en blanco (espacio o tabulación) en `s`; len
+/// si no hay ninguno.
+priv fn first_ws(s: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break s.len()
+        }
+        let b: u8 = s.byte(i)
+        if b == 32 || b == 9 {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+/// ¿`name` es un nombre de fichero utilizable en el corpus (no vacío, sin
+/// separadores, sin traversal)? Denegar por defecto: cualquier forma
+/// insegura es false.
+priv fn safe_leaf(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    if std.text.contains(name, "/") || std.text.contains(name, "\\") {
+        return false
+    }
+    if std.text.contains(name, "..") {
+        return false
+    }
+    true
+}
+
+/// Limpieza best-effort: un directorio temporal que no muere es problema del
+/// SO, no un fallo del escaneo.
+priv fn discard_dir(dir: str) needs { std.sys.Fs } {
+    // Los dos caminos están bien: el directorio murió, o sobrevive (problema
+    // del SO — el escaneo ya respondió).
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Parsea la salida del motor: una línea por disparo, «<regla> <ruta>» (el
+/// CLI imprime el nombre de la regla seguido de la ruta del fichero que
+/// saltó). Disciplina de dato hostil: línea ilegible o ruta fuera del
+/// corpus son error del motor, nunca resultados parciales. Los aciertos
+/// vuelen en orden de corpus (determinista).
+priv fn parse_matches(output: str, files: Vec<LegitFile>) -> Vec<str> fails { YaraError } {
+    // Bases (nombres de fichero) casa, en orden de línea.
+    let lines = split_lines(output)
+    let bases: Vec<str> = Vec.new<str>()
+    for line in lines {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() > 0 {
+            let cut = first_ws(trimmed)
+            if cut == 0 || cut >= trimmed.len() {
+                fail YaraError.Engine {
+                    detail: "línea de salida del motor ilegible (se espera «regla ruta»)",
+                }
+            }
+            let path = std.text.trim(trimmed[cut + 1..].clone())
+            // Base ('/' o '\\'): el motor imprimió la ruta completa del
+            // fichero materializado.
+            let base_start: u64 = 0
+            loop (i: u64 = 0) {
+                if i >= path.len() {
+                    break
+                }
+                let b: u8 = path.byte(i)
+                if b == 47 || b == 92 {
+                    base_start = i + 1
+                }
+                continue(i + 1)
+            }
+            bases.push(path[base_start..].clone())
+        }
+    }
+    // Una ruta fuera del corpus: el motor reportó algo que no le pedimos
+    // escanear — denegar.
+    for b in bases {
+        let known: bool = false
+        for f in files {
+            if f.name == b {
+                known = true
+            }
+        }
+        if !known {
+            fail YaraError.Engine {
+                detail: "el motor reportó una ruta fuera del corpus: ${b}",
+            }
+        }
+    }
+    // Orden de corpus, determinista.
+    let hits: Vec<str> = Vec.new<str>()
+    for f in files {
+        for b in bases {
+            if f.name == b {
+                hits.push(f.name.clone())
+            }
+        }
+    }
+    hits
+}
+
+/// Motor Live: materializa la regla y el corpus legítimo en un directorio
+/// temporal privado y lanza el binario oficial (`yara RULES FILE|DIR`). El
+/// CLI imprime «<regla> <ruta>» por disparo; exit 0 = escaneo completado
+/// (con o sin disparos), no cero = error. Disciplina de dato hostil:
+/// salida ilegible o nombre inseguro son error del motor, nunca disparos
+/// fingidos.
+pub layer YaraEngine.Live(move cfg: YaraLiveConfig): YaraEngine
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    fn scan(rule: str, files: Vec<LegitFile>) -> Vec<str> fails { YaraError } {
+        // Corpus vacío: nada que probar (la regla no puede saltar en nada).
+        if files.len() == 0 {
+            return Vec.new<str>()
+        }
+        // Nombres utilizables: denegar por defecto (sin separadores, sin
+        // traversal) y sin duplicados (una colisión probaría el fichero
+        // equivocado).
+        for f in files {
+            if !safe_leaf(f.name) {
+                fail YaraError.Engine {
+                    detail: "nombre de fichero legítimo inseguro: ${f.name}",
+                }
+            }
+        }
+        loop (i: u64 = 0) {
+            if i >= files.len() {
+                break
+            }
+            loop (j: u64 = i + 1) {
+                if j >= files.len() {
+                    break
+                }
+                if files[i].name == files[j].name {
+                    fail YaraError.Engine {
+                        detail: "nombres duplicados en el corpus: ${files[i].name}",
+                    }
+                }
+                continue(j + 1)
+            }
+            continue(i + 1)
+        }
+        // Directorio temporal privado: token aleatorio del CSPRNG del SO
+        // (un atacante no puede pre-crear la ruta; una colisión falla a
+        // salvo, nunca sigue el camino del atacante).
+        let token = try { mamori.core.hex_bytes(std.sys.Random.bytes(8)?) }
+            catch {
+                std.os.Errno { .. } => fail YaraError.Engine {
+                    detail: "sin entropía del SO: no hay token de directorio",
+                },
+            }
+        let dir: str = "/tmp/mamori-yara-"
+        dir.push(token)
+        try { std.sys.Fs.create_dir(dir)? }
+            catch {
+                std.sys.IoError { .. } => fail YaraError.Engine {
+                    detail: "no se pudo crear el directorio temporal del corpus",
+                },
+            }
+        // Limpieza en cualquier camino (éxito, fallo o propagación).
+        defer discard_dir(dir)
+        // Materializar: la regla y el corpus (el CLI lee ficheros; el
+        // binding no existe).
+        let rule_path: str = dir.clone()
+        rule_path.push("/rule.yar")
+        let data_dir: str = dir.clone()
+        data_dir.push("/data")
+        try { std.sys.Fs.create_dir(data_dir)? }
+            catch {
+                std.sys.IoError { .. } => fail YaraError.Engine {
+                    detail: "no se pudo crear el directorio del corpus",
+                },
+            }
+        try { std.sys.Fs.write(rule_path, std.bytes.of_str(rule))? }
+            catch {
+                std.sys.IoError { .. } => fail YaraError.Engine {
+                    detail: "no se pudo materializar la regla",
+                },
+            }
+        for f in files {
+            let path: str = data_dir.clone()
+            path.push("/")
+            path.push(f.name)
+            try { std.sys.Fs.write(path, std.bytes.of_str(f.content))? }
+                catch {
+                    std.sys.IoError { .. } => fail YaraError.Engine {
+                        detail: "no se pudo materializar el corpus",
+                    },
+                }
+        }
+        // Escaneo: yara RULES DIR — el directorio escanea todos sus ficheros
+        // (no recursivo; la regla vive fuera de /data).
+        let cmd = std.sys.command(cfg.binary)
+        std.sys.arg(mut cmd, rule_path)
+        std.sys.arg(mut cmd, data_dir)
+        std.sys.timeout(mut cmd, cfg.timeout_seconds * 1_000_000_000)
+        let out = try { std.sys.Process.run(cmd)? }
+            catch {
+                std.sys.Nonzero { output } => {
+                    if output.timed_out {
+                        fail YaraError.Engine {
+                            detail: "el escaneo superó el tope de tiempo",
+                        }
+                    }
+                    let detail: str = "el motor YARA falló: "
+                    if output.stderr.len() > 0 {
+                        detail.push(output.stderr)
+                    } else {
+                        detail.push("sin detalle")
+                    }
+                    fail YaraError.Engine { detail }
+                },
+                std.sys.IoError { .. } => fail YaraError.Engine {
+                    detail: "el binario de YARA no se pudo ejecutar",
+                },
+            }
+        parse_matches(out.stdout, files)?
     }
 }
 

@@ -1,7 +1,8 @@
 /// Tests del adaptador Velociraptor (puerto de tests/adapters/test_velociraptor.py).
 ///
-/// Sin canal gRPC: VelociraptorAPI.Fixed con stream fijo (el _FakeStub de
-/// los tests Python). Cubre el contrato que el puerto hereda del Python:
+/// El canal gRPC lo porta el CLI oficial: VelociraptorAPI.Fixed (el _FakeStub
+/// de los tests Python) para el contrato y VelociraptorAPI.Live para su
+/// parseo y sus denegaciones. Cubre el contrato que el puerto hereda del Python:
 /// guarda de solo lectura (SELECT/LET + funciones con efectos, con sus
 /// límites de palabra), construcción fiel del colector y agregación de
 /// filas/columnas/logs.
@@ -209,4 +210,97 @@ test "velociraptor: payload escalar es una fila y la lista se parte (fiel al isi
     assert scalar.len() == 1
     let list = split_rows("[{\"a\": 1}, {\"b\": 2}]")?
     assert list.len() == 2
+}
+
+// --------
+// Canal Live: parseo JSONL y denegaciones tipadas.
+// --------
+
+test "velociraptor: jsonl_rows conserva las filas legibles" {
+    let rows = jsonl_rows("{\"a\":1}\n{\"a\":2}\n", 100)?
+    assert rows.len() == 2
+    assert rows[0] == "{\"a\":1}"
+    assert rows[1] == "{\"a\":2}"
+}
+
+test "velociraptor: jsonl_rows trunca al tope max_row (el CLI no lo exige)" {
+    let rows = jsonl_rows("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n", 2)?
+    assert rows.len() == 2
+    assert rows[1] == "{\"a\":2}"
+}
+
+test "velociraptor: jsonl_rows ignora líneas vacías" {
+    let rows = jsonl_rows("\n{\"a\":1}\n\n", 100)?
+    assert rows.len() == 1
+}
+
+test "velociraptor: jsonl_rows deniega salida ilegible (dato hostil)" {
+    let outcome = try {
+        jsonl_rows("esto no es json\n", 100)?
+        "ok"
+    } catch {
+        VelociraptorError.BadResponse { .. } => "bad",
+        _ => ?,
+    }
+    assert outcome == "bad"
+}
+
+test "velociraptor: jsonl_rows deniega fila que no es objeto" {
+    let outcome = try {
+        jsonl_rows("[1,2]\n", 100)?
+        "ok"
+    } catch {
+        VelociraptorError.BadResponse { .. } => "bad",
+        _ => ?,
+    }
+    assert outcome == "bad"
+}
+
+test "velociraptor: la capa Live sin api_config deniega (canal inexistente)" {
+    provide { VelociraptorAPI.Live(VelociraptorLiveConfig { api_config: "" }), std.sys.Process.Test } {
+        // Nunca un stream vacío que parezca «consulta sin resultados».
+        let env = Vec.new<(str, str)>()
+        let outcome = try {
+            run_vql(cfg_default(), "SELECT * FROM pslist()", env)?
+            "ok"
+        } catch {
+            VelociraptorError.Transport { .. } => "transport",
+            _ => ?,
+        }
+        assert outcome == "transport"
+    }
+}
+
+test "velociraptor: la capa Live exige un tope de tiempo explícito" {
+    provide { VelociraptorAPI.Live(VelociraptorLiveConfig { api_config: "/fake/api.yaml" }), std.sys.Process.Test } {
+        let cfg = VelociraptorConfig { org_id: "", timeout: 0, max_row: 100 }
+        let env = Vec.new<(str, str)>()
+        let outcome = try {
+            run_vql(cfg, "SELECT * FROM pslist()", env)?
+            "ok"
+        } catch {
+            VelociraptorError.Transport { .. } => "transport",
+            _ => ?,
+        }
+        assert outcome == "transport"
+    }
+}
+
+test "velociraptor: la capa Live con binario ausente deniega tipado" {
+    provide {
+        VelociraptorAPI.Live(VelociraptorLiveConfig { binary: "", api_config: "/fake/api.yaml" }),
+        std.sys.Process.Test,
+    } {
+        // Programa vacío = NotFound en Process.Test: simula el binario que
+        // falta (la capa deniega tipado, nunca un stream vacío).
+        let env = Vec.new<(str, str)>()
+        let outcome = try {
+            run_vql(cfg_default(), "SELECT * FROM pslist()", env)?
+            "ok"
+        } catch {
+            VelociraptorError.Transport { .. } => "transport",
+            _ => ?,
+        }
+        assert outcome == "transport"
+    }
 }

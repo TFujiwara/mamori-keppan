@@ -103,8 +103,9 @@ Los comandos son biblioteca (`cmd_*` con struct de argumentos, testeada con
 `blood test`) y el wrapper binario (`src/mamori/cli/bin.blood`) parsea argv
 (superficie argparse del original), monta el stack de producción (capas Live,
 TTY y entorno) e imprime las líneas con el código de salida:
-`blood run mamori.cli.main -- <comando> [flags]`. `hunt` deniega tipado sin
-la capa Live de Velociraptor (responsabilidad del operador, fuera del repo).
+`blood run mamori.cli.main -- <comando> [flags]`. `hunt` usa la capa Live del
+canal Velociraptor (el CLI oficial como subprocess; exige `MAMORI_VRL_CONFIG`:
+sin ella, denegación tipada con código 1).
 
 ## Interfaz web (v1.0)
 

@@ -96,6 +96,32 @@ del autor antes del primer commit público.
       `--skip-tag live`, o módulo dedicado) es decisión del autor. Los tests
       puros y de stub del cliente (`tests/test_ollama.blood`,
       `src/mamori/llm/ollama_tests.blood`) ya cubren el contrato sin red.
+- [ ] **Smoke de las capas Live con binarios reales:** ni `velociraptor` ni
+      `yara` están instalados en el entorno de desarrollo (comprobado
+      2026-12-31). Las capas Live están cubiertas por tests de contrato
+      (`Fixed`), de parseo y de denegaciones tipadas (`Process.Test` simula el
+      binario ausente), y el camino happy del canal se verificó con un CLI
+      falso (filas JSONL → nodo de grafo con procedencia, 2026-12-31); el canal
+      real con certificados se verifica aquí.
+
+      **Canal Velociraptor** (vía `mamori hunt`, el camino real):
+
+      ```bash
+      # Config del cliente gRPC con mutual TLS: MAMORI_VRL_CONFIG apunta al
+      # api_config; MAMORI_VRL_BIN sobresale el binario (default: el PATH).
+      MAMORI_VRL_CONFIG=/ruta/api_config.yaml \
+      blood run mamori.cli.main -- hunt --case <caso-existente> \
+        --vql "SELECT * FROM os_info() WHERE os_hostname = '<host-en-alcance>'" \
+        --scope <host-en-alcance> --database <grafo-del-caso>
+      # exit 0 con filas: canal vivo. exit 1 con «Error de transporte...»:
+      # falta config o binario (denegación tipada, como está diseñado).
+      ```
+
+      **Motor YARA:** sin consumidor de producción (el flujo de reglas YARA es
+      decisión de producto futura; `harden` solo redacta Sigma). Su capa Live
+      queda cubierta por tests de parseo y denegaciones; el smoke con el
+      binario real requiere un harness a decidir por el autor (p. ej. un
+      script que llame a `YaraEngine.scan` con corpus real).
 - [x] **Rellenar placeholders de SECURITY.md:** hecho (2026-12-30). Email de
       contacto `cgarciaquevedo94@gmail.com` y `USERNAME` resuelto a `TFujiwara`
       (SECURITY.md y CONTRIBUTING.md); el dominio sigue pendiente pero ya no

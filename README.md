@@ -11,8 +11,9 @@ al adversario.
 Este repo es la **versión Blood** (línea viva, **experimental** hasta que Blood
 audite `std.crypto` aguas arriba: [`docs/crypto-review.md`](docs/crypto-review.md)).
 La versión Python (referencia v1.0.0, con el script ejecutable `mamori`) es
-el espejo vivo de esta línea: recibe los mismos cambios que Blood; vive en su
-propio repo (`mamori`). Las mejoras de Blood frente a Python están
+el espejo vivo de esta línea: recibe los mismos cambios que Blood — excepto
+la web, el entrypoint binario y los docs, exclusivos de esta línea —; vive en
+su propio repo (`mamori`). Las mejoras de Blood frente a Python están
 documentadas en [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 
 ## Principios
@@ -75,8 +76,11 @@ El agente de respuesta **propone** una acción del registro explícito (solo
 acciones reversibles); una persona la aprueba o deniega en terminal
 interactiva; la ejecución exige nivel 2 activado explícitamente con
 `--enable-response`. Cada decisión queda en el log de auditoría firmado
-(HMAC-SHA256). El adaptador de referencia es dry-run: EDR/firewall/identidad
-reales son integración de la organización.
+(HMAC-SHA256). El adaptador de referencia de la CLI es dry-run; las capas de
+producción tipadas ya existen — `WazuhManagerAdapter` (contención vía
+active-response + alta/baja de sondas) y `DarktraceAdapter` (respuestas
+NDR/EDR/XDR: Antigena y tags) — y la web las monta en su ruta de ejecución.
+EDR/firewall/identidad adicionales son integración de la organización.
 
 ## Línea de comandos (v1.0)
 
@@ -166,10 +170,13 @@ plugin rechazado no se importa nunca. Ver `docs/writing-an-adapter.md`.
 ## Advertencia
 
 Núcleo del framework estable (v1.0). Las acciones de nivel 2+ están
-**desactivadas por defecto** y los adaptadores de acción reales (EDR,
-firewall, identidad) son integración de la organización: la referencia es
-dry-run. El modo purple solo funciona en laboratorio demostrado aislado. No
-se debe conectar a producción sin revisión completa.
+**desactivadas por defecto**: existen capas de producción tipadas
+(`WazuhManagerAdapter` para contención y sondas, `DarktraceAdapter` para
+respuestas NDR/EDR/XDR), pero la CLI sigue dry-run y solo la web las monta
+(en su ruta de ejecución, con identidad humana obligatoria).
+EDR/firewall/identidad adicionales son integración de la organización. El
+modo purple solo funciona en laboratorio demostrado aislado. No se debe
+conectar a producción sin revisión completa.
 
 ## Licencia
 

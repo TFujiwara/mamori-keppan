@@ -125,8 +125,9 @@ identificador: nunca texto libre. La puerta vuelve a comprobar estado
 aprobado, alcance explícito y límite de ritmo antes de ejecutar. Contain no
 cambia el estado de un caso a «contenido» por sí solo: ejecuta la acción
 aprobada y deja el rastro en el registro de auditoría (agente `contain`,
-perfil `responder`). El adaptador de referencia es dry-run: EDR/firewall/
-identidad reales son integración de la organización.
+perfil `responder`). El adaptador de referencia de la CLI es dry-run; las
+capas de producción tipadas (`WazuhManagerAdapter`, `DarktraceAdapter`) las
+monta la web en su ruta de ejecución.
 
 ```bash
 mamori contain --proposal-id <id-de-la-accion> --scope host-01
@@ -199,10 +200,11 @@ clave no se firma (denegar por defecto).
 MAMORI_PLUGIN_KEY=<clave> mamori sign-plugin ./mi-plugin
 ```
 
-## Comandos de la línea Blood
+## Comandos de prevención, detecciones y chat
 
-Cuatro comandos propios de esta línea (la referencia Python v1.0.0 no los
-trae): prevención, detecciones externas, alta de sondas y chat.
+Cuatro comandos que ahora viven en las dos versiones (la referencia Python
+los espeja — paridad completa): prevención, detecciones externas, alta de
+sondas y chat.
 
 ### `mamori prevent` — análisis de scope y contramedidas al gate
 

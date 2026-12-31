@@ -698,7 +698,7 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
             prop_msg.push(status)
             lines.push(prop_msg)
             lines.push(
-                "   Adaptador: dry-run (sin efectos reales); los adaptadores de EDR/firewall/identidad son integración de la organización.",
+                "   Adaptador: capa de producción cableada del entorno (WazuhManager + Darktrace); sin configuración las escrituras rehúsan tipadas.",
             )
 
             // 3. Aprobación humana interactiva: TTY obligatorio.
@@ -744,7 +744,7 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
                             // as e: print(f"⛔ Política bloqueó la ejecución: {e}").
                             let exec_line = try {
                                 let e = responder.gate.execute(node.id)?
-                                let s: str = "⚡ Ejecutada (dry-run): "
+                                let s: str = "⚡ Ejecutada: "
                                 s.push(e.result)
                                 s
                             } catch {
@@ -1361,7 +1361,7 @@ pub fn cmd_contain(args: ContainArgs) -> CmdResult
         },
         _ => ?,
     }
-    let exec_msg: str = "⚡ Ejecutada (dry-run): "
+    let exec_msg: str = "⚡ Ejecutada: "
     exec_msg.push(exec.result)
     lines.push(exec_msg)
     lines.push(

@@ -822,7 +822,7 @@ test "cli: contain ejecuta una acción aprobada con su identificador (esquema 2)
             scope: scope,
         })?
         assert r2.code == 0
-        assert lines_contain(r2.lines, "Ejecutada (dry-run)")
+        assert lines_contain(r2.lines, "Ejecutada:")
         // Auditoría: execute_action con agente "contain" + perfil "responder"
         // (esquema 2; las entradas antiguas del mismo log no se reescriben).
         let audit = mamori.core.AuditLog { path: "audit.jsonl" }
@@ -1112,7 +1112,7 @@ test "cli: contain notifica la ejecución; un fallo de entrega es advertencia" {
         // La ejecución no cambia por el lado de efectos: código 0 y la
         // acción ejecutada...
         assert r2.code == 0
-        assert lines_contain(r2.lines, "Ejecutada (dry-run)")
+        assert lines_contain(r2.lines, "Ejecutada:")
         // ...el fallo de entrega (BrokenPipe → Transport) es advertencia,
         // nunca un error que cambie el resultado.
         assert lines_contain(r2.lines, "Entrega de la alerta falló")

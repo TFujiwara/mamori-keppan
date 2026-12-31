@@ -4,7 +4,7 @@ Mamori vive en dos repos separados:
 
 | Versión | Repo | Estado |
 |---------|------|--------|
-| **Python** | `mamori` (nombre PyPI) | Referencia congelada v1.0.0: núcleo, agentes y CLI ejecutable (`mamori` como script de consola) |
+| **Python** | `mamori` (nombre PyPI) | Referencia v1.0.0, espejo vivo: recibe los mismos cambios que la línea Blood — núcleo, agentes y CLI ejecutable (`mamori` como script de consola) |
 | **Blood** | `mamori-keppan` (este repo) | Línea viva (**experimental** hasta que Blood audite `std.crypto`): puerto tipado del mismo producto, con las mejoras de este documento |
 
 Ambas versiones comparten el mismo modelo de seguridad (separación lector/actor,
@@ -52,8 +52,8 @@ bugs de mutación en Python— se vuelve visible en el código.
 Esta versión sirve la interfaz (`blood run mamori.web.main`): SPA estática y
 API JSON viva (`http.serve` + rutas `@http.get` con lista blanca, denegar por
 defecto fuera de ella), bind a `127.0.0.1`. La versión Python no incluye
-servidor web (decisión de puerto registrada: Python es referencia congelada
-del núcleo y la CLI).
+servidor web (decisión de puerto registrada: la web vive en el runtime de
+Blood; el paquete Python no trae runtime Blood).
 
 ## 6. Núcleo sin dependencias de terceros
 

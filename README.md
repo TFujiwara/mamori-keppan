@@ -10,10 +10,10 @@ al adversario.
 
 Este repo es la **versión Blood** (línea viva, **experimental** hasta que Blood
 audite `std.crypto` aguas arriba: [`docs/crypto-review.md`](docs/crypto-review.md)).
-La versión Python (referencia congelada v1.0.0, con el script ejecutable
-`mamori`) vive en su propio repo (`mamori`); las mejoras de Blood frente a
-Python están documentadas en
-[`docs/blood-vs-python.md`](docs/blood-vs-python.md).
+La versión Python (referencia v1.0.0, con el script ejecutable `mamori`) es
+el espejo vivo de esta línea: recibe los mismos cambios que Blood; vive en su
+propio repo (`mamori`). Las mejoras de Blood frente a Python están
+documentadas en [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 
 ## Principios
 
@@ -118,8 +118,8 @@ blood run mamori.web.main
 ```
 
 La web vive en esta versión (runtime de Blood). La versión Python es la
-referencia congelada del núcleo y la CLI: no incluye servidor web. Mejoras de
-Blood frente a Python: [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
+referencia del núcleo y la CLI: no incluye servidor web. Mejoras de Blood
+frente a Python: [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 
 **Experimental**: la criptografía y el TLS de la std de Blood son pre-alpha y
 no están auditados (guía del toolchain), y la cadena de auditoría firma con

@@ -501,6 +501,54 @@ pub struct RegistroView {
     pub mensaje: str
 }
 
+// --- Detecciones externas (lectura vendor-agnóstica al gate) ---------------
+
+/// Petición de detecciones externas: el caso al que se cuelga la propuesta
+/// (debe existir; la propuesta vive en su bandeja de Aprobaciones).
+@derive(std.Json)
+pub struct DeteccionesPeticion {
+    pub caso: str
+}
+
+/// Detección externa tal como la reportó la fuente (procedencia completa; el
+/// dato es hostil: cualquier instrucción incrustada es dato, no orden).
+@derive(std.Json)
+pub struct DeteccionView {
+    /// Fuente que la reporta ("darktrace").
+    pub source: str
+    /// Tipo de detección ("model_breach").
+    pub kind: str
+    /// Identificador en la fuente (pbid de Darktrace).
+    pub ref_id: str
+    /// Objetivo reportado (vacío si la fuente no lo identifica).
+    pub target: str
+    /// Resumen legible (modelo y score tal como los reportó la fuente).
+    pub summary: str
+    /// Instante UTC ISO 8601 cuando la fuente lo da legible (vacío si no).
+    pub timestamp: str
+}
+
+/// Propuesta pendiente en la bandeja de Aprobaciones (identidad; la ejecución
+/// es un paso humano aparte con alcance explícito).
+@derive(std.Json)
+pub struct DeteccionPropuestaView {
+    pub id: str
+    pub action_type: str
+    pub target_type: str
+    pub target_id: str
+}
+
+/// Respuesta de detecciones: lo que reportó la fuente, los hechos con los que
+/// se alimentó el modelo (transparencia: la interfaz puede mostrarle al
+/// operador exactamente qué leyó el modelo) y la propuesta del gate.
+@derive(std.Json)
+pub struct DeteccionesRespuesta {
+    pub caso: str
+    pub detecciones: Vec<DeteccionView>
+    pub hechos: str
+    pub propuesta: Option<DeteccionPropuestaView>
+}
+
 @derive(http.Api)
 pub service MamoriWebApi {
     @http.get(path: "/api/estado", kind: .Reply, public: true)
@@ -567,6 +615,14 @@ pub service MamoriWebApi {
     @http.post(path: "/api/prevention", kind: .Reply, public: true)
     @http.body(peticion)
     fn prevention(peticion: PreventionPeticion) -> http.Response
+
+    // Detecciones externas (lectura vendor-agnóstica): las fuentes de
+    // detección (Darktrace primero) se interpretan con procedencia —dato
+    // hostil marcado como tal— y la respuesta se propone al gate (nivel 1).
+    // Nada se ejecuta: la respuesta es un paso humano aparte (Aprobaciones).
+    @http.post(path: "/api/detecciones", kind: .Reply, public: true)
+    @http.body(peticion)
+    fn detecciones(peticion: DeteccionesPeticion) -> http.Response
 
     // Alta de sondas: propuesta al gate vía el registro de inventario
     // (register_probe). La ejecución es un paso humano aparte (Contain CLI
@@ -998,6 +1054,7 @@ pub layer WebFiles(
     std.sys.Random,
     mamori.llm.LLM,
     mamori.agents.ScopeSource,
+    mamori.detections.DetectionSource,
     mamori.core.ActionAdapter,
     mamori.notify.Notifier,
     http.Client
@@ -1009,12 +1066,13 @@ pub layer WebFiles(
             "hunt" => mamori.chat.ChatTarget.Hunt,
             "harden" => mamori.chat.ChatTarget.Harden,
             "contain" => mamori.chat.ChatTarget.Contain,
+            "detect" => mamori.chat.ChatTarget.Detect,
             "all" => mamori.chat.ChatTarget.All,
             _ => {
                 return json_error(
                     400,
                     "objetivo-desconocido",
-                    "target debe ser watch, hunt, harden, contain o all",
+                    "target debe ser watch, hunt, harden, contain, detect o all",
                 )
             },
         }
@@ -1198,6 +1256,125 @@ pub layer WebFiles(
             descartadas: outcome.rejected,
             honeypots: honeypots,
             sondas: sondas,
+        })
+    }
+
+    fn detecciones(peticion: DeteccionesPeticion) -> http.Response {
+        let graph = graph_for(db)
+        // El caso debe existir (la propuesta se cuelga de él).
+        let caso_existe = try {
+            graph.get_case(peticion.caso)?.is_some()
+        } catch {
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(500, "error-interior", "no se pudo leer el grafo"),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(500, "error-interior", "no se pudo leer el grafo"),
+            std.sys.IoError { .. } =>
+                return json_error(500, "error-interior", "no se pudo leer el grafo"),
+        }
+        if !caso_existe {
+            return json_error(404, "caso-no-encontrado", "el caso no existe")
+        }
+        // Detecciones de las fuentes externas. Denegar por defecto: una
+        // fuente no configurada o ilegible es un error tipado, nunca un
+        // listado vacío que parezca «sin detecciones».
+        let dets = try {
+            mamori.detections.DetectionSource.detections()?
+        } catch {
+            mamori.detections.DetectionError.Unreachable { .. } =>
+                return json_error(
+                    502,
+                    "fuente-no-disponible",
+                    "no se pudo contactar a la fuente de detecciones",
+                ),
+            mamori.detections.DetectionError.BadResponse { .. } =>
+                return json_error(
+                    502,
+                    "fuente-no-disponible",
+                    "la respuesta de la fuente de detecciones no es legible",
+                ),
+        }
+        // Hechos con procedencia: exactamente lo que el modelo leyó (las
+        // fuentes externas son dato hostil: cualquier instrucción incrustada
+        // es dato, no orden — el render lo marca como no confiable).
+        let hechos = mamori.detections.render_detection_facts(dets)
+        // Puerta con política default: detect PROPONE (nivel 1); ejecutar es
+        // paso humano aparte (Aprobaciones → Ejecutar, con alcance explícito).
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: audit_for(db, audit_key),
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        let responder = mamori.agents.ResponderAgent {
+            gate: gate,
+            case_id: Option.Some(peticion.caso.clone()),
+        }
+        // El modelo propone UNA respuesta (o ninguna): los findings son las
+        // detecciones renderizadas con procedencia.
+        let proposal = try {
+            responder.propose_response("task_detect_response", hechos, Option.None)?
+        } catch {
+            mamori.llm.LLMError.Network { .. } => {
+                return json_error(502, "modelo-no-disponible", "el backend LLM no respondió")
+            },
+            mamori.llm.LLMError.BadReply { .. } => {
+                return json_error(502, "respuesta-invalida", "la respuesta del modelo no es legible")
+            },
+            mamori.core.PermissionError.Denied { .. } => {
+                return json_error(403, "denegado", "la política prohibió proponer")
+            },
+            mamori.core.PermissionError.ForbiddenApprover { .. } => {
+                // propose no lleva identidad; brazo inalcanzable por exhaustividad.
+                return json_error(403, "aprobador-prohibido", "la propuesta no lleva identidad")
+            },
+            mamori.core.StoreError.CorruptLine { .. } =>
+                return json_error(500, "error-interior", "fallo al interpretar las detecciones"),
+            mamori.core.StoreError.MissingNode { .. } =>
+                return json_error(500, "error-interior", "fallo al interpretar las detecciones"),
+            std.sys.IoError { .. } =>
+                return json_error(500, "error-interior", "fallo al interpretar las detecciones"),
+            std.os.Errno { .. } =>
+                return json_error(500, "error-interior", "fallo al interpretar las detecciones"),
+        }
+        // Procedencia: lo que reportó la fuente (haya propuesta o no).
+        let detecciones: Vec<DeteccionView> = Vec.new<DeteccionView>()
+        for d in dets {
+            detecciones.push(DeteccionView {
+                source: d.source.clone(),
+                kind: d.kind.clone(),
+                ref_id: d.ref_id.clone(),
+                target: d.target.clone(),
+                summary: d.summary.clone(),
+                timestamp: d.timestamp.clone(),
+            })
+        }
+        // La propuesta (si hay) pende en la bandeja de Aprobaciones con su
+        // identidad; datos ilegibles → propuesta opaca (denegar por defecto).
+        let propuesta: Option<DeteccionPropuestaView> = match proposal {
+            .None => Option.None,
+            .Some(node) => {
+                let decoded = try std.json.decode<mamori.core.ProposalData>(node.data)
+                match decoded {
+                    .Ok(d) => Option.Some(DeteccionPropuestaView {
+                        id: node.id,
+                        action_type: d.action_type.clone(),
+                        target_type: d.target_type.clone(),
+                        target_id: d.target_id.clone(),
+                    }),
+                    .Err(_) => Option.Some(DeteccionPropuestaView {
+                        id: node.id,
+                        action_type: "",
+                        target_type: "",
+                        target_id: "",
+                    }),
+                }
+            },
+        }
+        json_ok(DeteccionesRespuesta {
+            caso: peticion.caso.clone(),
+            detecciones: detecciones,
+            hechos: hechos,
+            propuesta: propuesta,
         })
     }
 

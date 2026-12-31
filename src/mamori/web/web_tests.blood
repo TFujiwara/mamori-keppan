@@ -113,6 +113,7 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
         mamori.notify.Notifier.Log,
         std.sys.Stdio.Null,
         http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -335,6 +336,19 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
         assert c27.history.len() == 2u64
         assert c27.history[0].role == "user"
         assert c27.history[1].role == "assistant"
+        // Objetivo nuevo: detect (detecciones externas) — mismo mock
+        // determinista; lo que cambia por objetivo es el prompt de sistema.
+        let r27b = srv.post_json(
+            "/api/chat",
+            mamori.web.ChatPeticion {
+                target: "detect",
+                message: "analiza mimikatz en prod-web-server",
+                history: Vec.new<mamori.llm.Message>(),
+            },
+        )
+        assert r27b.status == 200u16
+        let c27b: mamori.web.ChatRespuesta = r27b.json()?
+        assert c27b.reply.contains("lsass")
         // Objetivo desconocido: 400 con error tipado (denegar por defecto).
         let r28 = srv.post_json(
             "/api/chat",
@@ -361,6 +375,7 @@ test "web: interfaz no aprovisionada es 500 diseñado; grafo vacío es estado va
         mamori.notify.Notifier.Log,
         std.sys.Stdio.Null,
         http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("vacio.db", "ui-falta", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -421,6 +436,7 @@ test "web: /api/prevention analiza el scope y propone contramedidas al gate" {
         mamori.notify.Notifier.Log,
         std.sys.Stdio.Null,
         http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -511,6 +527,7 @@ test "web: /api/prevention sin scope configurado es 502 (denegar por defecto)" {
         mamori.core.ActionAdapter.Stub,
         mamori.notify.Notifier.Log,
         std.sys.Stdio.Null,
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,
@@ -525,6 +542,123 @@ test "web: /api/prevention sin scope configurado es 502 (denegar por defecto)" {
         assert r.status == 502u16
         let e: mamori.web.ErrorView = r.json()?
         assert e.error == "scope-no-disponible"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// detecciones externas (lectura vendor-agnóstica al gate)
+// ---------------------------------------------------------------------------
+
+/// Respuesta fija del modelo para detect: propone la acción del registro
+/// externo (mismo wire que la batería de la CLI).
+const WEB_DETECT_PROPOSE: str =
+    "\n```json\n{\n  \"action_type\": \"darktrace_block_traffic\",\n  \"target_type\": \"device\",\n  \"target_id\": \"007\",\n  \"params\": {\"action\": \"connection\", \"duration\": \"600\", \"reason\": \"exfiltración de datos\"},\n  \"reasoning\": \"el modelo de exfiltración saltó sobre un dispositivo de producción\"\n}\n```\n"
+
+/// Detección externa fija (la procedencia que ve el modelo y la interfaz).
+priv fn web_detect_dets() -> Vec<mamori.detections.ExternalDetection> {
+    let dets: Vec<mamori.detections.ExternalDetection> = Vec.new<mamori.detections.ExternalDetection>()
+    dets.push(mamori.detections.ExternalDetection {
+        source: "darktrace",
+        kind: "model_breach",
+        ref_id: "pbid-dt-1",
+        target: "did=007 · prod-web · 10.0.0.5",
+        summary: "modelo 'Data Exfiltration' · score 90",
+        timestamp: "2026-01-02T03:04:05Z",
+        evidence: "{\"pbid\": \"pbid-dt-1\"}",
+    })
+    dets
+}
+
+test "web: /api/detecciones interpreta detecciones externas y propone al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(WEB_DETECT_PROPOSE, "stub-detect-web"),
+        mamori.detections.DetectionSource.Scripted(
+            mamori.detections.DetectionScript { dets: web_detect_dets() },
+        ),
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        // El caso existe y recibe la propuesta.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "web.db",
+            edges_path: "web.db.edges.jsonl",
+        }
+        graph.create_case("MAM-0137", "objetivo de prueba", Vec.new<str>())?
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // --- camino feliz: procedencia + propuesta del gate
+        let r = srv.post_json("/api/detecciones", mamori.web.DeteccionesPeticion { caso: "MAM-0137" })
+        assert r.status == 200u16
+        let resp: mamori.web.DeteccionesRespuesta = r.json()?
+        assert resp.caso == "MAM-0137"
+        // Lo que reportó la fuente (procedencia completa, dato hostil).
+        assert resp.detecciones.len() == 1u64
+        assert resp.detecciones[0].source == "darktrace"
+        assert resp.detecciones[0].kind == "model_breach"
+        assert resp.detecciones[0].ref_id == "pbid-dt-1"
+        assert resp.detecciones[0].target == "did=007 · prod-web · 10.0.0.5"
+        assert resp.detecciones[0].timestamp == "2026-01-02T03:04:05Z"
+        // Hechos con procedencia (transparencia: lo que el modelo leyó).
+        assert resp.hechos.len() > 0u64
+        assert resp.hechos.contains("pbid-dt-1")
+        // Propuesta pendiente en la bandeja (nivel 1: propone, no ejecuta).
+        match resp.propuesta {
+            .Some(p) => {
+                assert p.action_type == "darktrace_block_traffic"
+                assert p.target_type == "device"
+                assert p.target_id == "007"
+            },
+            .None => assert false,
+        }
+        // La propuesta quedó colgada del caso (espera aprobación humana).
+        let acciones = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert acciones.len() == 1u64
+
+        // --- caso inexistente: 404 con forma estable {error, detalle}
+        let r404 = srv.post_json("/api/detecciones", mamori.web.DeteccionesPeticion { caso: "NOPE" })
+        assert r404.status == 404u16
+        let e404: mamori.web.ErrorView = r404.json()?
+        assert e404.error == "caso-no-encontrado"
+    }
+}
+
+test "web: /api/detecciones con la fuente caída es 502 (denegar por defecto)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(WEB_DETECT_PROPOSE, "stub-detect-web"),
+        // La fuente siempre falla: nunca un listado vacío que parezca
+        // «sin detecciones» (denegar por defecto).
+        mamori.detections.DetectionSource.Failing,
+        mamori.agents.ScopeSource.Scripted(empty_snapshot()),
+        mamori.core.ActionAdapter.Stub,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
+        mamori.web.MamoriWebApi.Http.App,
+        http.Exchange.FromApp,
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "web.db",
+            edges_path: "web.db.edges.jsonl",
+        }
+        graph.create_case("MAM-0137", "objetivo de prueba", Vec.new<str>())?
+        let srv: http.TestServer = http.TestServer.new()?
+        let r = srv.post_json("/api/detecciones", mamori.web.DeteccionesPeticion { caso: "MAM-0137" })
+        assert r.status == 502u16
+        let e: mamori.web.ErrorView = r.json()?
+        assert e.error == "fuente-no-disponible"
     }
 }
 
@@ -553,6 +687,7 @@ test "web: ejecutar acción aprobada con alcance explícito y registrar en el SI
                 ),
             ],
         }),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.Some(mamori.web.IndexWriter {
             store: mamori.adapters.opensearch.OpenSearchConfig {
                 base: "http://opensearch.local:9200",
@@ -634,6 +769,7 @@ test "web: fallo de registro en el SIEM es advertencia (la ejecución no cambia)
         // Sin rutas: el POST al SIEM falla (Transport) — la ejecución ya
         // ocurrió y el log ya firmó: el fallo es una advertencia.
         http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.Some(mamori.web.IndexWriter {
             store: mamori.adapters.opensearch.OpenSearchConfig {
                 base: "http://opensearch.local:9200",
@@ -686,6 +822,7 @@ test "web: /api/registros propone el alta de una sonda al gate" {
         mamori.notify.Notifier.Log,
         std.sys.Stdio.Null,
         http.Client.Stub(http.ClientStubConfig.empty()),
+        mamori.detections.DetectionSource.Failing,
         mamori.web.WebFiles("web.db", "ui", Option.None, Option.None),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

@@ -252,12 +252,13 @@ mamori register-probe --case case-123456 --name sonda-01 --ip 10.0.0.9
 | `--name` | Nombre de la sonda (agente Wazuh) |
 | `--ip` | IP propuesta (ausente: Wazuh usa su default «any») |
 
-### `mamori chat` — REPL con producto u orquestador
+### `mamori chat` — REPL con producto, detecciones u orquestador
 
-Conversación multi-turno con un producto o con el orquestador sobre el
-núcleo compartido. El chat es analítico: las acciones de nivel 2 siguen el
-flujo de aprobación existente — el comando no las propone ni aprueba.
-Salida: «salir», «quit» o «exit» (o fin de entrada).
+Conversación multi-turno con un producto, con la lectura de detecciones
+externas (`detect`) o con el orquestador sobre el núcleo compartido. El chat
+es analítico: las acciones de nivel 2 siguen el flujo de aprobación existente
+— el comando no las propone ni aprueba. Salida: «salir», «quit» o «exit» (o
+fin de entrada).
 
 ```bash
 mamori chat --target all
@@ -265,7 +266,7 @@ mamori chat --target all
 
 | Flag | Significado |
 |------|-------------|
-| `--target` | `watch`, `hunt`, `harden`, `contain` o `all` |
+| `--target` | `watch`, `hunt`, `harden`, `contain`, `detect` o `all` |
 | `--model` | `ollama` (default) u `openai` |
 
 Sin terminal donde leer deniega (código 1): el REPL es interacción humana.

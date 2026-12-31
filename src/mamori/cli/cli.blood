@@ -1998,11 +1998,12 @@ pub fn cmd_chat(args: ChatArgs) -> CmdResult
         "hunt" => mamori.chat.ChatTarget.Hunt,
         "harden" => mamori.chat.ChatTarget.Harden,
         "contain" => mamori.chat.ChatTarget.Contain,
+        "detect" => mamori.chat.ChatTarget.Detect,
         "all" => mamori.chat.ChatTarget.All,
         _ => {
             let msg: str = "❌ Objetivo no reconocido: "
             msg.push(args.target)
-            msg.push(". Usa watch, hunt, harden, contain o all.")
+            msg.push(". Usa watch, hunt, harden, contain, detect o all.")
             lines.push(msg)
             return CmdResult { code: 1, lines: lines }
         },

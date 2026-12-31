@@ -24,21 +24,30 @@ test "chat: el prompt de sistema cambia por objetivo y mantiene las reglas HITL"
     let w = chat_system_prompt(ChatTarget.Watch)
     let h = chat_system_prompt(ChatTarget.Harden)
     let c = chat_system_prompt(ChatTarget.Contain)
+    let d = chat_system_prompt(ChatTarget.Detect)
     let a = chat_system_prompt(ChatTarget.All)
     assert w != h
     assert w != c
     assert h != c
+    assert w != d
+    assert c != d
     // Todas llevan el human-in-the-loop y la prohibición de ejecutar nivel 2.
     assert w.contains("human-in-the-loop")
     assert h.contains("human-in-the-loop")
     assert c.contains("human-in-the-loop")
+    assert d.contains("human-in-the-loop")
     assert a.contains("human-in-the-loop")
     assert w.contains("nunca ejecutes acciones de nivel 2")
     assert c.contains("nunca ejecutes acciones de nivel 2")
+    assert d.contains("nunca ejecutes acciones de nivel 2")
     // El rol por objetivo aparece en el prompt.
     assert w.contains("nivel 0")
     assert h.contains("nivel 1")
     assert c.contains("nivel 2")
+    assert d.contains("nivel 1")
+    // Detect: detecciones externas con procedencia y dato hostil marcado.
+    assert d.contains("detecciones")
+    assert d.contains("hostil")
     assert a.contains("orquestador")
 }
 
@@ -47,5 +56,6 @@ test "chat: el nombre del objetivo es estable" {
     assert chat_target_name(ChatTarget.Hunt) == "hunt"
     assert chat_target_name(ChatTarget.Harden) == "harden"
     assert chat_target_name(ChatTarget.Contain) == "contain"
+    assert chat_target_name(ChatTarget.Detect) == "detect"
     assert chat_target_name(ChatTarget.All) == "all"
 }

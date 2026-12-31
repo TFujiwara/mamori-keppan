@@ -104,7 +104,10 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         mamori.agents.ScopeSource.Wazuh(scope_cfg),
         mamori.notify.Notifier.Auto(notify_cfg),
         mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
-        mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg),
+        mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
+        // La fuente de detecciones (lectura) para /api/detecciones: sin
+        // MAMORI_DARKTRACE_* la capa deniega tipada — nunca un vacío fingido.
+        mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key, index_writer),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

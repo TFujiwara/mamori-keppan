@@ -97,7 +97,7 @@ completa en [`docs/cli.md`](docs/cli.md).
 | `mamori prevent` | Prevention (prevención, propuestas) | Analiza el scope vivo y propone contramedidas al gate |
 | `mamori detect` | — (responder) | Interpreta detecciones externas (Darktrace) y propone respuesta al gate |
 | `mamori register-probe` | — (prevención) | Propone el alta de una sonda Wazuh (otra puerta) |
-| `mamori chat` | — | REPL con un producto o el orquestador |
+| `mamori chat` | — | REPL con un producto, las detecciones externas o el orquestador |
 
 Los comandos son biblioteca (`cmd_*` con struct de argumentos, testeada con
 `blood test`) y el wrapper binario (`src/mamori/cli/bin.blood`) parsea argv

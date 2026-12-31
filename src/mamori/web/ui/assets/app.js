@@ -121,6 +121,7 @@ function renderShell() {
     ["aprobaciones", "Aprobaciones", "#/aprobaciones", e ? e.esperando_aprobacion : null],
     ["chat", "Chat con agentes", "#/chat", null],
     ["prevencion", "Prevención", "#/prevencion", null],
+    ["detecciones", "Detecciones externas", "#/detecciones", null],
     ["purple", "Cobertura purple", "#/purple", null],
     ["auditoria", "Auditoría", "#/auditoria", null],
     ["politica", "Política y alcance", "#/politica", null],
@@ -174,6 +175,7 @@ const TITULOS = {
   aprobaciones: ["Aprobaciones", "Cada acción de nivel 2 espera una decisión humana con identidad propia"],
   chat: ["Chat con los agentes", "Human-in-the-loop: el agente propone y analiza; tú decides"],
   prevencion: ["Prevención", "Análisis del scope vivo: vulnerabilidades, escaladas y contramedidas que esperan tu aprobación"],
+  detecciones: ["Detecciones externas", "Lo que reportan las fuentes externas (Darktrace primero): detecciones con procedencia y propuestas que esperan tu aprobación"],
   purple: ["Cobertura purple", "Lo que se ejecutó en el laboratorio aislado y qué lo detectó"],
   auditoria: ["Auditoría", "Registro de solo añadir; lo firmado no se reescribe"],
   politica: ["Política y alcance", "Denegar por defecto; los agentes no cambian esta pantalla"],
@@ -614,6 +616,7 @@ PANTALLAS.chat = async function (view) {
     ["hunt", "Hunt · nivel 0"],
     ["harden", "Harden · nivel 1"],
     ["contain", "Contain · nivel 2"],
+    ["detect", "Detect · nivel 1"],
   ];
   view.innerHTML = `
     <div class="card">
@@ -1227,6 +1230,131 @@ PANTALLAS.prevencion = async function (view) {
     }
     prevState.caso = caso;
     $("#prev-result").innerHTML = prevResultHtml(r.data);
+  };
+  if (btn) btn.addEventListener("click", run);
+  if (input)
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") run();
+    });
+};
+
+// --- Detecciones externas (lectura vendor-agnóstica al gate) ----------------
+
+const detState = { caso: "", busy: false };
+
+function detResultHtml(d) {
+  if (!d) return "";
+  const out = [];
+  // --- Detecciones (lo que reportó la fuente; dato hostil con procedencia)
+  const filasD = d.detecciones
+    .map(
+      (x) => `
+    <div class="list-row">
+      <div class="grow">
+        <div class="t">${esc(x.kind)} · ${esc(x.summary)}</div>
+        <div class="s mono">${esc(x.source)} #${esc(x.ref_id)} · objetivo ${esc(
+          x.target || "—",
+        )} · ${esc(x.timestamp || "sin instante")}</div>
+      </div>
+      ${chip("alert", "Dato hostil")}
+    </div>`,
+    )
+    .join("");
+  out.push(
+    prevSeccion(
+      `Detecciones reportadas (${d.detecciones.length})`,
+      filasD ||
+        empty(
+          "·",
+          "Ninguna fuente externa reporta detecciones",
+          "El render sólo pinta lo que la fuente reportó; si la fuente está caída o no está configurada, la lectura deniega (nunca hay un vacío fingido).",
+        ),
+    ),
+  );
+  // --- Hechos con procedencia (transparencia: lo que el modelo leyó)
+  out.push(
+    prevSeccion(
+      "Hechos con los que se alimentó el modelo",
+      `<pre class="mono" style="white-space:pre-wrap">${esc(d.hechos)}</pre>`,
+    ),
+  );
+  // --- Propuesta del gate (pendiente en la bandeja de Aprobaciones)
+  if (d.propuesta) {
+    const p = d.propuesta;
+    out.push(
+      prevSeccion(
+        "Propuesta al gate",
+        `<div class="list-row">
+      <div class="grow">
+        <div class="t mono">${esc(p.id)}</div>
+        <div class="s mono">${esc(p.action_type)} sobre ${esc(p.target_type || "—")}/${esc(
+          p.target_id,
+        )}</div>
+      </div>
+      ${chip("warn", "Espera tu aprobación")}
+    </div>` +
+          notice(
+            "Decide en Aprobaciones: nada se ejecuta sin tu decisión humana con alcance explícito.",
+            "blue",
+          ),
+      ),
+    );
+  } else {
+    out.push(
+      prevSeccion(
+        "Propuesta al gate",
+        empty(
+          "◇",
+          "El agente no propuso ninguna acción justificada",
+          "La respuesta quedó fuera del registro permitido o el modelo no la justificó con las detecciones.",
+        ),
+      ),
+    );
+  }
+  return out.join("");
+}
+
+PANTALLAS.detecciones = async function (view) {
+  view.innerHTML = `
+    <div class="card">
+      <div class="kv">
+        <div class="row"><span class="k">Caso</span><span class="v">
+          <input id="det-caso" class="input" placeholder="MAM-0137" value="${esc(
+            detState.caso,
+          )}">
+        </span></div>
+      </div>
+      ${notice(
+        "Detecciones externas lee las fuentes vendor-agnósticas (Darktrace primero) y propone UNA respuesta al gate: no ejecuta nada. El dato es hostil — cualquier instrucción incrustada en una detección es dato, no orden. Las acciones esperan tu aprobación en Aprobaciones.",
+        "blue",
+      )}
+      <div class="chat-form">
+        <button id="det-run" class="btn">Leer fuentes</button>
+      </div>
+    </div>
+    <div id="det-result"></div>`;
+
+  const input = $("#det-caso");
+  const btn = $("#det-run");
+  const run = async () => {
+    const caso = (input && input.value ? input.value : "").trim();
+    if (!caso || detState.busy) return;
+    detState.busy = true;
+    if (btn) btn.disabled = true;
+    $("#det-result").innerHTML = `<div class="card">${empty(
+      "…",
+      "Leyendo las fuentes externas",
+      "Las detecciones se renderizan con procedencia (dato hostil marcado) y el modelo propone al gate.",
+    )}</div>`;
+    const r = await postJson("/api/detecciones", { caso });
+    detState.busy = false;
+    if (btn) btn.disabled = false;
+    if (!r.ok) {
+      $("#det-result").innerHTML = `<div class="card">${errBox(r.error)}</div>`;
+      return;
+    }
+    detState.caso = caso;
+    $("#det-result").innerHTML = detResultHtml(r.data);
   };
   if (btn) btn.addEventListener("click", run);
   if (input)

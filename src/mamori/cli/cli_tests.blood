@@ -1015,6 +1015,22 @@ test "cli: cmd_chat conversa multi-turno y termina con salir" {
     }
 }
 
+test "cli: cmd_chat conversa con el objetivo detect (detecciones externas)" {
+    let script: Vec<str> = Vec.new<str>()
+    script.push("¿qué reportan las fuentes externas?")
+    script.push("salir")
+    provide {
+        mamori.llm.LLM.Mock,
+        ChatPrompt.Scripted(ChatScript { lines: script }),
+    } {
+        let r = cmd_chat(chat_args("detect", "ollama"))?
+        assert r.code == 0
+        // Cabecera con el nuevo objetivo + respuesta del mock + despedida.
+        assert lines_have(r.lines, "objetivo: detect")
+        assert lines_have(r.lines, "Sesión de chat cerrada")
+    }
+}
+
 test "cli: cmd_chat termina cuando el guion se agota (EOF)" {
     let script: Vec<str> = Vec.new<str>()
     script.push("¿qué ves en el scope?")

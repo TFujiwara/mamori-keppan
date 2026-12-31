@@ -644,6 +644,8 @@ priv fn ar_test() -> mamori.adapters.wazuh.ActiveResponseConfig {
         unblock: "",
         disable_account: "disable-account",
         enable_account: "",
+        honeypot_deploy: "",
+        honeypot_retire: "",
     }
 }
 

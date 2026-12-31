@@ -1461,3 +1461,299 @@ test "cli: cmd_register_probe con caso inexistente sale 1" {
         assert lines_have(r.lines, "El caso no existe")
     }
 }
+
+// ---------------------------------------------------------------------------
+// deploy-honeypot (despliegue de honeypots: propuesta al gate vía registro
+// de honeypots — la ejecución es un paso humano aparte)
+// ---------------------------------------------------------------------------
+
+/// Config de manager Wazuh de prueba (mismo host que los tests del adaptador).
+priv fn wazuh_cfg_test() -> mamori.adapters.wazuh.WazuhConfig {
+    mamori.adapters.wazuh.WazuhConfig {
+        host: "wazuh.local",
+        ..mamori.adapters.wazuh.WazuhConfig { host: "wazuh.local" }
+    }
+}
+
+/// Config de active-response de prueba con los comandos de honeypot del
+/// manager configurados (comando custom con variantes Windows y Linux).
+priv fn ar_honeypot_cli_test() -> mamori.adapters.wazuh.ActiveResponseConfig {
+    mamori.adapters.wazuh.ActiveResponseConfig {
+        isolate: "host-isolation",
+        unisolate: "",
+        block: "firewall-drop",
+        unblock: "",
+        disable_account: "disable-account",
+        enable_account: "",
+        honeypot_deploy: "honeypot-deploy",
+        honeypot_retire: "honeypot-retire",
+    }
+}
+
+/// Config de active-response sin comandos de honeypot (denegación tipada: no
+/// hay script stock de honeypot en Wazuh, el manager lo define).
+priv fn ar_sin_honeypot_cli_test() -> mamori.adapters.wazuh.ActiveResponseConfig {
+    mamori.adapters.wazuh.ActiveResponseConfig {
+        isolate: "host-isolation",
+        unisolate: "",
+        block: "firewall-drop",
+        unblock: "",
+        disable_account: "disable-account",
+        enable_account: "",
+        honeypot_deploy: "",
+        honeypot_retire: "",
+    }
+}
+
+test "cli: cmd_deploy_honeypot propone el despliegue al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+    } {
+        // El caso existe y recibe la propuesta.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-h", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: "nodes.jsonl",
+            case_id: "case-h",
+            host: "host-01",
+            name: "canary-share-01",
+            kind: Option.Some("share canario"),
+            placement: Option.Some("directorio compartido de invitados"),
+        })?
+        assert r.code == 0
+        assert lines_have(r.lines, "Honeypot propuesto")
+        assert lines_have(r.lines, "honeypot_deploy")
+        // La ejecución es un paso humano aparte: nada se ejecuta aquí.
+        assert lines_have(r.lines, "aprobación humana")
+        // Voz honesta: «dispatched» = el manager lo aceptó; la ejecución en el
+        // endpoint la registra el agente (no se promete lo que el framework
+        // no puede afirmar).
+        assert lines_have(r.lines, "active-responses.log")
+        // Una propuesta pendiente en el grafo (tipo acción).
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1u64
+        // El log firmado registró la propuesta (agente prevent/esquema 2).
+        let audit = mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" }
+        let entries = audit.entries()?
+        assert entries.len() >= 1u64
+    }
+}
+
+test "cli: cmd_deploy_honeypot con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+    } {
+        let r = cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: "nodes.jsonl",
+            case_id: "fantasma",
+            host: "host-01",
+            name: "canary-share-01",
+            kind: Option.None,
+            placement: Option.None,
+        })?
+        assert r.code == 1
+        assert lines_have(r.lines, "El caso no existe")
+    }
+}
+
+test "cli: contain ejecuta honeypot con wazuh de producción (dispatch real)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg_test(), ar_honeypot_cli_test()),
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"TOKEN123\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"Command dispatched\", \"error\": 0}",
+                ),
+            ],
+        }),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-h", "Objetivo de prueba", Vec.new<str>())?
+        let r1 = cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: "nodes.jsonl",
+            case_id: "case-h",
+            host: "host-01",
+            name: "canary-share-01",
+            kind: Option.Some("share canario"),
+            placement: Option.Some("directorio compartido de invitados"),
+        })?
+        assert r1.code == 0
+        // Aprobación humana por la misma puerta que consume contain.
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" },
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1u64
+        let decision = gate.approve(actions[0].id.clone(), "ana")?
+        assert decision.status == "approved"
+        // Contain ejecuta la acción aprobada: despacho real vía active-response.
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "nodes.jsonl.audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        assert r2.code == 0
+        assert lines_contain(r2.lines, "Ejecutada:")
+        assert lines_contain(r2.lines, "dispatched")
+        // El despacho real: PUT /active-response con el comando del manager,
+        // el agente objetivo y el nombre del honeypot como argumento (no una
+        // simulación).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].clone().url == "https://wazuh.local:55000/active-response"
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent =
+            match try std.json.decode<mamori.adapters.wazuh.ActiveResponseWire>(body) {
+                .Ok(w) => w,
+                .Err(_) => mamori.adapters.wazuh.ActiveResponseWire {
+                    command: "",
+                    agents_list: Vec.new<str>(),
+                    arguments: Vec.new<str>(),
+                    custom: false,
+                },
+            }
+        assert sent.command == "honeypot-deploy"
+        assert sent.agents_list.len() == 1u64
+        assert sent.agents_list[0].clone() == "host-01"
+        assert sent.arguments.len() == 1u64
+        assert sent.arguments[0].clone() == "canary-share-01"
+        assert sent.custom == true
+    }
+}
+
+test "cli: contain niega tipado sin comando AR de honeypot" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg_test(), ar_sin_honeypot_cli_test()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-h", "Objetivo de prueba", Vec.new<str>())?
+        let r1 = cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: "nodes.jsonl",
+            case_id: "case-h",
+            host: "host-01",
+            name: "canary-share-01",
+            kind: Option.None,
+            placement: Option.None,
+        })?
+        assert r1.code == 0
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" },
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        gate.approve(actions[0].id.clone(), "ana")?
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "nodes.jsonl.audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        // Sin MAMORI_AR_HONEYPOT_DEPLOY no hay comando AR: la escritura rehúsa
+        // tipada (denegar por defecto), nunca se simula un éxito.
+        assert r2.code == 1
+        assert lines_contain(r2.lines, "no está configurado")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "cli: contain honeypot deniega tipado sin configuración Wazuh" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Empty,
+        mamori.notify.Notifier.Log,
+        std.sys.Stdio.Null,
+        mamori.adapters.wazuh.ActionAdapter.WazuhManager(
+            mamori.adapters.wazuh.WazuhConfig {
+                host: "",
+                ..mamori.adapters.wazuh.WazuhConfig { host: "" }
+            },
+            ar_honeypot_cli_test(),
+        ),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-h", "Objetivo de prueba", Vec.new<str>())?
+        let r1 = cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: "nodes.jsonl",
+            case_id: "case-h",
+            host: "host-01",
+            name: "canary-share-01",
+            kind: Option.None,
+            placement: Option.None,
+        })?
+        assert r1.code == 0
+        let gate = mamori.core.ApprovalGate {
+            graph: graph.clone(),
+            audit: mamori.core.AuditLog { path: "nodes.jsonl.audit.jsonl" },
+            policy: mamori.core.PolicyEngine.new(),
+        }
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        gate.approve(actions[0].id.clone(), "ana")?
+        let scope: Vec<str> = Vec.new<str>()
+        scope.push("host-01")
+        let r2 = cmd_contain(ContainArgs {
+            database: "nodes.jsonl",
+            audit_database: "nodes.jsonl.audit.jsonl",
+            proposal_id: actions[0].id.clone(),
+            scope: scope,
+        })?
+        // Sin MAMORI_WAZUH_HOST no hay camino hacia sistemas externos: la
+        // escritura rehúsa tipada (denegar por defecto).
+        assert r2.code == 1
+        assert lines_contain(r2.lines, "MAMORI_WAZUH_HOST")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}

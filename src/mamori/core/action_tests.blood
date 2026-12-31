@@ -82,7 +82,42 @@ test "action: simetría mutua reversible en el registro de inventario" {
     assert specs.len() == 2u64
 }
 
-test "action: get_gate_spec unifica las dos tablas sin mezclarlas" {
+test "action: el registro de honeypots deniega por defecto" {
+    assert is_known_honeypot("honeypot_deploy")
+    assert is_known_honeypot("honeypot_retire")
+    // Fuera del registro de honeypots: ni contención, ni inventario, ni
+    // inventado.
+    assert !is_known_honeypot("isolate_host")
+    assert !is_known_honeypot("register_probe")
+    assert !is_known_honeypot("delete_everything")
+    assert get_honeypot_spec("delete_everything").is_none()
+}
+
+test "action: simetría mutua reversible en el registro de honeypots" {
+    // desplegar ↔ retirar: la inversa existe y apunta de vuelta.
+    assert is_honeypot_reversible("honeypot_deploy")
+    assert is_honeypot_reversible("honeypot_retire")
+    // La contención no es reversible por el registro de honeypots.
+    assert !is_honeypot_reversible("isolate_host")
+    assert !is_honeypot_reversible("delete_everything")
+    let specs = all_honeypot_specs()
+    assert specs.len() == 2u64
+}
+
+test "action: los honeypots declaran el contrato de params" {
+    // El nombre viaja como argumento AR: el registro lleva el contrato de
+    // params (la guía del prompt y la coerción del adaptador son el mismo
+    // dato) y la lectura unificada de reversibilidad cubre las cuatro tablas.
+    let deploy = std.Option.get(get_honeypot_spec("honeypot_deploy"))?
+    assert deploy.params_hint.len() > 0
+    assert deploy.params_hint.contains("name")
+    let retire = std.Option.get(get_honeypot_spec("honeypot_retire"))?
+    assert retire.params_hint.contains("name")
+    assert is_action_reversible("honeypot_deploy")
+    assert is_action_reversible("honeypot_retire")
+}
+
+test "action: get_gate_spec unifica las tablas sin mezclarlas" {
     // Contención: resuelve desde el registro de contención.
     match get_gate_spec("isolate_host") {
         .Some(s) => {
@@ -99,7 +134,7 @@ test "action: get_gate_spec unifica las dos tablas sin mezclarlas" {
         },
         .None => assert false,
     }
-    // Fuera de ambas tablas: None (denegar por defecto).
+    // Fuera de las tablas: None (denegar por defecto).
     assert get_gate_spec("delete_everything").is_none()
     assert get_gate_spec("").is_none()
 }
@@ -160,15 +195,19 @@ test "action: is_external_reversible exige declaración y simetría mutua" {
     assert !is_action_reversible("darktrace_block_traffic")
 }
 
-test "action: la puerta unifica las tres tablas y el registro externo es completo" {
+test "action: la puerta unifica las cuatro tablas y el registro externo es completo" {
     let gs = std.Option.get(get_gate_spec("darktrace_block_traffic"))?
     assert gs.action_type == "darktrace_block_traffic"
     assert gs.target_type == "device"
     assert gs.inverse_type == ""
-    // Contención e inventario siguen resolviendo por la puerta.
+    // Contención, inventario y honeypots siguen resolviendo por la puerta.
     assert get_gate_spec("isolate_host").is_some()
     assert get_gate_spec("register_probe").is_some()
-    // Fuera de las tres tablas: denegar por defecto.
+    let hp = std.Option.get(get_gate_spec("honeypot_deploy"))?
+    assert hp.action_type == "honeypot_deploy"
+    assert hp.target_type == "host"
+    assert hp.inverse_type == "honeypot_retire"
+    // Fuera de las cuatro tablas: denegar por defecto.
     assert get_gate_spec("delete_everything").is_none()
     // Registro externo completo, en orden de declaración.
     let all = all_external_specs()

@@ -204,9 +204,9 @@ MAMORI_PLUGIN_KEY=<clave> mamori sign-plugin ./mi-plugin
 
 ## Comandos de prevención, detecciones y chat
 
-Cuatro comandos que ahora viven en las dos versiones (la referencia Python
+Cinco comandos que ahora viven en las dos versiones (la referencia Python
 los espeja — paridad completa): prevención, detecciones externas, alta de
-sondas y chat.
+sondas, despliegue de honeypots y chat.
 
 ### `mamori prevent` — análisis de scope y contramedidas al gate
 
@@ -266,6 +266,50 @@ mamori register-probe --case case-123456 --name sonda-01 --ip 10.0.0.9
 | `--database` | Grafo del caso |
 | `--name` | Nombre de la sonda (agente Wazuh) |
 | `--ip` | IP propuesta (ausente: Wazuh usa su default «any») |
+
+### `mamori deploy-honeypot` — proponer el despliegue de un honeypot
+
+Propone el despliegue de un honeypot/decoy (`honeypot_deploy`) en el
+registro de honeypots (cuarto registro explícito): la puerta valida y la
+propuesta queda pendiente de aprobación humana. La ejecución es un paso
+humano aparte (`contain`): despacha por **active-response del manager** —
+el comando AR lo define el manager (comando custom con variantes
+**Windows y Linux**; el wire es idéntico para ambos) y el nombre del
+honeypot viaja como argumento. «dispatched» = el manager lo aceptó y lo
+releyó al agente; la ejecución en el endpoint la registra el agente en
+`active-responses.log` (no se afirma lo que el framework no puede ver).
+
+```bash
+mamori deploy-honeypot --case case-123456 --host host-01 \
+  --name canary-share-01 --kind "share canario" \
+  --placement "directorio compartido de invitados"
+```
+
+| Flag | Significado |
+|------|-------------|
+| `--case` | Caso al que se cuelga la propuesta (debe existir) |
+| `--database` | Grafo del caso |
+| `--host` | Host (agente Wazuh) donde se despliega el decoy |
+| `--name` | Nombre del honeypot (viaja como argumento del comando AR) |
+| `--kind` | Tipo de decoy (metadata de auditoría; opcional) |
+| `--placement` | Dónde se coloca y por qué (metadata de auditoría; opcional) |
+
+**Configuración del manager**: no hay comando AR stock de honeypot en
+Wazuh (sin default — denegar por defecto). El comando custom se define en
+el manager con las dos variantes de script (Windows: PowerShell/batch;
+Linux: sh) y se cablea a la CLI por entorno:
+
+```bash
+MAMORI_AR_HONEYPOT_DEPLOY="honeypot-deploy"  # despliegue
+MAMORI_AR_HONEYPOT_RETIRE="honeypot-retire"  # retiro (inversa)
+```
+
+Sin configuración, la escritura rehúsa tipada — nunca se simula un éxito.
+La inversa (`honeypot_retire`, retiro del decoy) está en el registro con
+simetría mutua: se revierte por la puerta (`revert`, con aprobación humana
+y su propio comando AR configurado); la CLI no tiene comando dedicado de
+retiro. El agente de prevención (`mamori prevent`) solo **diseña** los
+honeypots: el despliegue es decisión humana con su propia puerta.
 
 ### `mamori chat` — REPL con producto, detecciones u orquestador
 

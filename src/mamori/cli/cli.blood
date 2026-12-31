@@ -1906,6 +1906,125 @@ pub fn cmd_register_probe(args: RegisterProbeArgs) -> CmdResult
 }
 
 // ---------------------------------------------------------------------------
+// deploy-honeypot (despliegue de honeypots: propuesta al gate vía registro
+// de honeypots — la ejecución es un paso humano aparte)
+// ---------------------------------------------------------------------------
+
+/// Argumentos del comando `deploy-honeypot`: propone el despliegue de un
+/// honeypot/decoy en un host vía la puerta (aprobación humana + ejecución
+/// posterior vía Contain CLI o web).
+pub struct DeployHoneypotArgs {
+    /// Ruta del grafo JSONL.
+    pub database: str
+    /// Caso al que se cuelga la propuesta.
+    pub case_id: str
+    /// Host (agente Wazuh) donde se despliega el decoy.
+    pub host: str
+    /// Nombre del honeypot (viaja como argumento del comando AR).
+    pub name: str
+    /// Tipo de decoy (metadata de auditoría; opcional).
+    pub kind: Option<str>
+    /// Dónde se coloca y por qué (metadata de auditoría; opcional).
+    pub placement: Option<str>
+}
+
+/// Propone el despliegue de un honeypot (`honeypot_deploy`): la puerta
+/// valida contra el registro de honeypots (cuarto registro explícito — la
+/// contención sigue cerrada en ocho tipos) y la propuesta queda pendiente de
+/// aprobación humana. La ejecución (Contain CLI o Aprobaciones → Ejecutar) es
+/// un paso humano aparte: despacha por active-response del manager — el
+/// comando AR lo define el manager (variantes Windows y Linux; el wire es
+/// idéntico y la ejecución en el endpoint la registra el agente en
+/// active-responses.log).
+///
+/// Denegar por defecto: caso inexistente es error; el tipo va cableado al
+/// registro (nunca texto libre del operador).
+pub fn cmd_deploy_honeypot(args: DeployHoneypotArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.core.ApprovalError,
+        mamori.core.PermissionError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // El caso debe existir (la propuesta se cuelga de él).
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("prevent"),
+        profile: Option.Some("prevention"),
+    }
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit,
+        policy: mamori.core.PolicyEngine.new(),
+    }
+    // params: name (viaja como argumento AR) + metadata del diseño (log
+    // firmado).
+    let params = std.json.encode(mamori.adapters.wazuh.HoneypotParams {
+        name: args.name.clone(),
+        kind: args.kind.clone(),
+        placement: args.placement.clone(),
+    })
+    let node = try {
+        gate.propose(
+            mamori.core.ProposalSpec {
+                case_id: args.case_id.clone(),
+                action_type: "honeypot_deploy",
+                target_type: "host",
+                target_id: args.host.clone(),
+            },
+            Option.Some(params),
+            Option.None,
+            "prevention",
+        )?
+    } catch {
+        mamori.core.ApprovalError.BadConfig { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.Denied { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.ForbiddenApprover { .. } => {
+            // propose no lleva identidad; brazo inalcanzable por exhaustividad.
+            let msg: str = "⛔ la propuesta no lleva identidad"
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        _ => ?,
+    }
+    let msg: str = "🍯 Honeypot propuesto: ${node.id} · honeypot_deploy sobre host/${args.host} (nombre: ${args.name})"
+    lines.push(msg)
+    lines.push("⏳ Espera tu aprobación humana (bandeja de Aprobaciones).")
+    lines.push(
+        "La ejecución es un paso humano aparte (Contain CLI o Aprobaciones → Ejecutar): despacha por active-response del manager (comando AR con variantes Windows y Linux definido en el manager; «dispatched» = el manager lo aceptó, la ejecución en el endpoint la registra el agente en active-responses.log).",
+    )
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
 // chat (superficie CLI del human-in-the-loop: REPL con los agentes)
 // ---------------------------------------------------------------------------
 

@@ -78,6 +78,12 @@ pub struct ParsedCli {
     pub audit: Option<str>
     pub name: str
     pub ip: Option<str>
+    /// deploy-honeypot: host (agente Wazuh) donde se despliega el decoy.
+    pub host: str
+    /// deploy-honeypot: tipo de decoy (metadata de auditoría; opcional).
+    pub kind: Option<str>
+    /// deploy-honeypot: dónde se coloca y por qué (metadata de auditoría; opcional).
+    pub placement: Option<str>
     pub target: str
 }
 
@@ -107,6 +113,9 @@ priv fn parsed_defaults() -> ParsedCli {
         audit: Option.None,
         name: "",
         ip: Option.None,
+        host: "",
+        kind: Option.None,
+        placement: Option.None,
         target: "",
     }
 }
@@ -131,6 +140,7 @@ priv fn usage_help() -> str {
     s.push("  prevent           análisis de scope y contramedidas al gate\n")
     s.push("  detect            interpretar detecciones externas y proponer al gate\n")
     s.push("  register-probe   proponer el alta de una sonda Wazuh\n")
+    s.push("  deploy-honeypot   proponer el despliegue de un honeypot/decoy vía active-response\n")
     s.push("  chat              REPL con un producto o con el orquestador\n")
     s.push("\nFlags comunes: --database (default mamori.db), --scope (alcance explícito),\n")
     s.push("--model ollama|openai, --ollama-model (default mistral), --openai-model (default gpt-4o).\n")
@@ -165,12 +175,13 @@ priv fn is_known_command(command: str) -> bool {
         || command == "prevent"
         || command == "detect"
         || command == "register-probe"
+        || command == "deploy-honeypot"
         || command == "chat"
 }
 
 /// Si el comando declara --model (y con él, choices ollama|openai del
-/// original). sign-plugin/contain/audit/register-probe no lo declaran:
-/// pasárselo es flag desconocido (fiel a argparse).
+/// original). sign-plugin/contain/audit/register-probe/deploy-honeypot no lo
+/// declaran: pasárselo es flag desconocido (fiel a argparse).
 priv fn accepts_model(command: str) -> bool {
     command == "triage"
         || command == "respond"
@@ -210,6 +221,8 @@ priv fn accepts(command: str, flag: str) -> bool {
         "detect" => flag == "--case" || flag == "--database" || llm,
         "register-probe" =>
             flag == "--case" || flag == "--database" || flag == "--name" || flag == "--ip",
+        "deploy-honeypot" =>
+            flag == "--case" || flag == "--database" || flag == "--host" || flag == "--name" || flag == "--kind" || flag == "--placement",
         "chat" => flag == "--target" || llm,
         _ => false,
     }
@@ -342,6 +355,9 @@ pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
             "--audit" => p.audit = Option.Some(val),
             "--name" => p.name = val,
             "--ip" => p.ip = Option.Some(val),
+            "--host" => p.host = val,
+            "--kind" => p.kind = Option.Some(val),
+            "--placement" => p.placement = Option.Some(val),
             "--target" => p.target = val,
             _ => {}, // --scope/--enable-response: tratados arriba.
         }
@@ -380,6 +396,17 @@ pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
         "register-probe" => {
             if p.case_id.len() == 0 {
                 fail BinError.Usage { detail: usage_text("falta --case (obligatorio)") }
+            }
+            if p.name.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --name (obligatorio)") }
+            }
+        },
+        "deploy-honeypot" => {
+            if p.case_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --case (obligatorio)") }
+            }
+            if p.host.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --host (obligatorio)") }
             }
             if p.name.len() == 0 {
                 fail BinError.Usage { detail: usage_text("falta --name (obligatorio)") }
@@ -525,6 +552,14 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             case_id: p.case_id.clone(),
             name: p.name.clone(),
             ip: p.ip.clone(),
+        })?,
+        "deploy-honeypot" => cmd_deploy_honeypot(DeployHoneypotArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+            host: p.host.clone(),
+            name: p.name.clone(),
+            kind: p.kind.clone(),
+            placement: p.placement.clone(),
         })?,
         "chat" => cmd_chat(ChatArgs {
             target: p.target.clone(),

@@ -149,8 +149,8 @@ pub fn all_action_specs() -> Vec<ActionSpec> {
 // ---------------------------------------------------------------------------
 
 /// Spec de una escritura de inventario Wazuh. Registro SEPARADO del de
-/// contención (que sigue cerrado en ocho tipos): toda escritura fuera de
-/// ambas tablas se deniega. Misma disciplina: simetría mutua (la inversa
+/// contención (que sigue cerrado en ocho tipos): toda escritura fuera de las
+/// cuatro tablas se deniega. Misma disciplina: simetría mutua (la inversa
 /// debe existir y apuntar de vuelta).
 pub struct RegistrationSpec {
     pub action_type: str
@@ -220,7 +220,7 @@ pub fn all_registration_specs() -> Vec<RegistrationSpec> {
 
 /// Spec de una acción de respuesta externa (paneles NDR/EDR/XDR: Antigena de
 /// Darktrace, etc.). TERCER registro, separado del de contención y del de
-/// inventario: toda escritura fuera de las tres tablas se deniega. Misma
+/// inventario: toda escritura fuera de las cuatro tablas se deniega. Misma
 /// disciplina: registro explícito y simetría mutua cuando la acción es
 /// reversible; la reversibilidad se DECLARA por tipo (no toda acción externa
 /// es reversible: ver darktrace_block_traffic).
@@ -305,12 +305,14 @@ pub fn is_external_reversible(action_type: str) -> bool {
     inverse.inverse_type == action_type
 }
 
-/// ¿La acción existe en alguna de las tres tablas y su registro declara
-/// reversibilidad con simetría mutua? (contención, inventario o externo).
+/// ¿La acción existe en alguna de las cuatro tablas y su registro declara
+/// reversibilidad con simetría mutua? (contención, inventario, externo o
+/// honeypots).
 pub fn is_action_reversible(action_type: str) -> bool {
     is_reversible(action_type)
         || is_registration_reversible(action_type)
         || is_external_reversible(action_type)
+        || is_honeypot_reversible(action_type)
 }
 
 /// El registro externo completo, en orden de declaración.
@@ -328,13 +330,94 @@ pub fn all_external_specs() -> Vec<ExternalSpec> {
 }
 
 // ---------------------------------------------------------------------------
+// Registro explícito de honeypots/decoys (cuarto registro explícito)
+// ---------------------------------------------------------------------------
+
+/// Spec de una acción de despliegue de honeypot/decoy. CUARTO registro,
+/// separado del de contención, del de inventario y del externo: toda
+/// escritura fuera de las cuatro tablas se deniega. Misma disciplina:
+/// registro explícito y simetría mutua (desplegar ↔ retirar — ambas
+/// direcciones son comandos AR que define el manager; sin comando
+/// configurado, denegación tipada).
+pub struct HoneypotSpec {
+    pub action_type: str
+    pub inverse_type: str
+    /// host (el decoy se coloca en el host del agente)
+    pub target_type: str
+    pub description: str = ""
+    /// Contrato de params que exige el transporte para esta acción (mismo
+    /// mecanismo que el params_hint del registro de contención).
+    pub params_hint: str = ""
+}
+
+/// Devuelve la spec de `action_type`, o None si no existe (denegar por
+/// defecto: el registro explícito es la única fuente de verdad).
+pub fn get_honeypot_spec(action_type: str) -> Option<HoneypotSpec> {
+    if action_type == "honeypot_deploy" {
+        Option.Some(HoneypotSpec {
+            action_type: "honeypot_deploy",
+            inverse_type: "honeypot_retire",
+            target_type: "host",
+            description:
+                "Despliega un honeypot/decoy en un host vía active-response de Wazuh (comando AR custom del manager; el wire es idéntico en agentes Windows y Linux — las variantes de script las define el manager)",
+            params_hint:
+                "params: {\"name\": \"<nombre del honeypot>\", \"kind\": \"opcional\", \"placement\": \"opcional\"}",
+        })
+    } else if action_type == "honeypot_retire" {
+        Option.Some(HoneypotSpec {
+            action_type: "honeypot_retire",
+            inverse_type: "honeypot_deploy",
+            target_type: "host",
+            description:
+                "Retira un honeypot/decoy desplegado en un host (comando AR inverso del manager; sin comando configurado se deniega)",
+            params_hint: "params: {\"name\": \"<nombre del honeypot>\"}",
+        })
+    } else {
+        Option.None
+    }
+}
+
+/// ¿Existe `action_type` en el registro de honeypots?
+pub fn is_known_honeypot(action_type: str) -> bool {
+    get_honeypot_spec(action_type).is_some()
+}
+
+/// Simetría mutua en el registro de honeypots (desplegar ↔ retirar: la
+/// inversa existe y apunta de vuelta).
+pub fn is_honeypot_reversible(action_type: str) -> bool {
+    let spec = match get_honeypot_spec(action_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let inverse = match get_honeypot_spec(spec.inverse_type) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    inverse.inverse_type == action_type
+}
+
+/// El registro de honeypots completo, en orden de declaración.
+pub fn all_honeypot_specs() -> Vec<HoneypotSpec> {
+    let types = Vec.new<str>()
+    types.push("honeypot_deploy")
+    types.push("honeypot_retire")
+    let specs = Vec.new<HoneypotSpec>()
+    for t in types {
+        let .Some(s) = get_honeypot_spec(t) else { continue }
+        specs.push(s)
+    }
+    specs
+}
+
+// ---------------------------------------------------------------------------
 // Spec unificada para la puerta de aprobación
 // ---------------------------------------------------------------------------
 
 /// Spec unificada que consume la puerta: el registro de contención (ocho
-/// tipos), el registro de inventario Wazuh (escrituras de sondas) o el
-/// registro externo (respuestas NDR/EDR/XDR). None = tipo fuera de las tres
-/// tablas (denegar por defecto).
+/// tipos), el registro de inventario Wazuh (escrituras de sondas), el
+/// registro externo (respuestas NDR/EDR/XDR) o el registro de honeypots
+/// (despliegue vía active-response). None = tipo fuera de las cuatro tablas
+/// (denegar por defecto).
 pub struct GateSpec {
     pub action_type: str
     pub inverse_type: str
@@ -343,7 +426,7 @@ pub struct GateSpec {
 }
 
 /// Busca `action_type` en el registro de contención y, si no está, en el de
-/// inventario y, si no está, en el externo. Las tablas siguen siendo
+/// inventario, el externo y el de honeypots. Las tablas siguen siendo
 /// independientes: esto solo unifica la lectura para la puerta
 /// (propose/revert).
 pub fn get_gate_spec(action_type: str) -> Option<GateSpec> {
@@ -368,7 +451,15 @@ pub fn get_gate_spec(action_type: str) -> Option<GateSpec> {
                     target_type: e.target_type,
                     description: e.description,
                 }),
-                .None => Option.None,
+                .None => match get_honeypot_spec(action_type) {
+                    .Some(h) => Option.Some(GateSpec {
+                        action_type: h.action_type,
+                        inverse_type: h.inverse_type,
+                        target_type: h.target_type,
+                        description: h.description,
+                    }),
+                    .None => Option.None,
+                },
             },
         },
     }

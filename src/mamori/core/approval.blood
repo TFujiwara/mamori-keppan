@@ -66,10 +66,12 @@ pub shareable service ActionAdapter {
     fn reverse(action_type: str, target_id: str, params: str) -> str fails { AdapterError }
 }
 
-/// Capa de prueba determinista: conoce los trece tipos registrados (ocho de
-/// contención + dos de registro de sondas en el inventario Wazuh + tres de
-/// respuesta externa Darktrace) y responde con un marcador fijo; cualquier
-/// otro tipo es NoAdapter.
+/// Capa de prueba determinista: conoce los trece tipos con camino de
+/// ejecución (seis de contención vía active-response —los escaneos yara no
+/// tienen endpoint de active-response en Wazuh, así que el stub no los
+/// simula— + dos de registro de sondas en el inventario Wazuh + tres de
+/// respuesta externa Darktrace + dos de honeypots) y responde con un
+/// marcador fijo; cualquier otro tipo es NoAdapter.
 pub layer ActionAdapter.Stub: ActionAdapter {
     fn execute(action_type: str, target_id: str, params: str) -> str fails { AdapterError } {
         stub_marker(action_type)?
@@ -87,6 +89,7 @@ priv fn stub_marker(action_type: str) -> str fails { AdapterError } {
         || action_type == "darktrace_block_traffic"
         || action_type == "darktrace_tag_device"
         || action_type == "darktrace_untag_device"
+        || action_type == "honeypot_deploy" || action_type == "honeypot_retire"
     {
         "stub-ok"
     } else {
@@ -279,10 +282,10 @@ pub struct ProposalSpec {
 
 /// Redacta una acción de respuesta y la deja pendiente de aprobación.
 ///
-/// Denegar por defecto: el tipo debe estar en el registro explícito (el de
-/// contención —ocho tipos— o el de escrituras de inventario Wazuh), ser
-/// reversible (simetría mutua en su tabla) y coincidir con su tipo de
-/// objetivo. Proponer es actividad de nivel 1 (PROPOSE).
+/// Denegar por defecto: el tipo debe estar en el registro explícito
+/// (contención —ocho tipos—, inventario Wazuh, respuesta externa o
+/// honeypots), ser reversible (simetría mutua en su tabla) y coincidir con
+/// su tipo de objetivo. Proponer es actividad de nivel 1 (PROPOSE).
 pub fn ApprovalGate.propose(
     gate: ApprovalGate,
     spec: ProposalSpec,
@@ -301,19 +304,20 @@ pub fn ApprovalGate.propose(
         PermissionError,
     }
 {
-    // Validación de tipo: registro de contención (ocho tipos) o registro de
-    // inventario Wazuh (escrituras de sondas). Fuera de ambas tablas:
-    // denegar por defecto.
+    // Validación de tipo: registro de contención (ocho tipos), de
+    // inventario Wazuh (escrituras de sondas), de respuesta externa o de
+    // honeypots. Fuera de las cuatro tablas: denegar por defecto.
     let gate_spec = match get_gate_spec(spec.action_type) {
         .Some(g) => g,
         .None => fail ApprovalError.BadConfig {
             detail: "tipo de acción no registrado (denegar por defecto)"
         },
     }
-    // Validación de tipo: registro de contención, de inventario Wazuh o de
-    // respuesta externa (Darktrace...). Fuera de las tres tablas: denegar por
-    // defecto. La simetría mutua se exige a toda acción reversible; la única
-    // excepción es la declaración explícita del registro externo
+    // Validación de tipo: registro de contención, de inventario Wazuh, de
+    // respuesta externa (Darktrace...) o de honeypots. Fuera de las cuatro
+    // tablas: denegar por defecto. La simetría mutua se exige a toda acción
+    // reversible; la única excepción es la declaración explícita del registro
+    // externo
     // (darktrace_block_traffic: reversible false — las acciones manuales de
     // Antigena expiran por duración y retirarla antes exige el codeid, que
     // solo existe tras ejecutar: se propone, pero revert la deniega tipado y
@@ -325,6 +329,7 @@ pub fn ApprovalGate.propose(
     if !is_reversible(spec.action_type)
         && !is_registration_reversible(spec.action_type)
         && !is_external_reversible(spec.action_type)
+        && !is_honeypot_reversible(spec.action_type)
         && !declared_irreversible {
         fail ApprovalError.BadConfig { detail: "la acción no tiene inversa definida" }
     }
@@ -535,15 +540,17 @@ pub fn ApprovalGate.revert(
         fail PermissionError.Denied { detail: "nivel 2 desactivado: no se pueden revertir acciones" }
     }
     let data = proposal_data(gate, proposal_id)?
-    // Spec unificada: contención, registro de inventario Wazuh o registro
-    // externo (misma disciplina de simetría mutua en las tres tablas).
+    // Spec unificada: contención, registro de inventario Wazuh, registro
+    // externo o registro de honeypots (misma disciplina de simetría mutua en
+    // las cuatro tablas).
     let spec = match get_gate_spec(data.action_type) {
         .Some(s) => s,
         .None => fail ApprovalError.BadConfig { detail: "la acción no es reversible" },
     }
     if !is_reversible(data.action_type)
         && !is_registration_reversible(data.action_type)
-        && !is_external_reversible(data.action_type) {
+        && !is_external_reversible(data.action_type)
+        && !is_honeypot_reversible(data.action_type) {
         fail ApprovalError.BadConfig { detail: "la acción no es reversible" }
     }
     let result = ActionAdapter.reverse(data.action_type, data.target_id, data.params)?

@@ -79,11 +79,12 @@ interactiva; la ejecución exige nivel 2 activado explícitamente con
 (HMAC-SHA256). El camino de ejecución de la CLI (`mamori contain` y
 `mamori respond --enable-response`, vía el entrypoint binario) y la web
 (ruta de ejecución) cablean la capa de producción: `WazuhManagerAdapter`
-(contención vía active-response + alta/baja de sondas) y `DarktraceAdapter`
-(respuestas NDR/EDR/XDR: Antigena y tags). Sin configuración, las
-escrituras rehúsan tipadas — nunca se simula un éxito (denegar por
-defecto). EDR/firewall/identidad adicionales son integración de la
-organización.
+(contención vía active-response + alta/baja de sondas + despliegue de
+honeypots) y `DarktraceAdapter` (respuestas NDR/EDR/XDR: Antigena y tags).
+Sin configuración, las escrituras rehúsan tipadas — nunca se simula un
+éxito (denegar por defecto); el comando AR de honeypots lo define el
+manager (variantes Windows y Linux). EDR/firewall/identidad adicionales
+son integración de la organización.
 
 ## Línea de comandos (v1.0)
 
@@ -104,6 +105,7 @@ completa en [`docs/cli.md`](docs/cli.md).
 | `mamori prevent` | Prevention (prevención, propuestas) | Analiza el scope vivo, propone contramedidas al gate y diseña honeypots/sondas (nunca despliega) |
 | `mamori detect` | — (responder) | Interpreta detecciones externas (Darktrace) y propone respuesta al gate |
 | `mamori register-probe` | — (prevención) | Propone el alta de una sonda Wazuh (otra puerta) |
+| `mamori deploy-honeypot` | — (prevención) | Propone el despliegue de un honeypot/decoy vía active-response (otra puerta) |
 | `mamori chat` | — | REPL con un producto, las detecciones externas o el orquestador |
 
 Los comandos son biblioteca (`cmd_*` con struct de argumentos, testeada con
@@ -165,7 +167,7 @@ CLI y en [`docs/cli.md`](docs/cli.md).
 | v0.4 | ✅ | Respuesta con aprobación humana: registro explícito, log firmado |
 | v0.5 | ✅ | Modo purple: emulación en laboratorio aislado + matriz de cobertura |
 | v1.0 | ✅ | Versión estable: plugins firmados (HMAC-SHA256), guía de adaptadores, interfaz web local con API viva |
-| Mamori Keppan (血判, este repo) | ✅ experimental | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva con ruta de ejecución, detecciones externas (Darktrace), prevención (diseños, sin despliegue), chat, capas Live, cableado de producción en CLI y web — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
+| Mamori Keppan (血判, este repo) | ✅ experimental | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva con ruta de ejecución, detecciones externas (Darktrace), prevención (diseños) y despliegue de honeypots (active-response con aprobación humana), chat, capas Live, cableado de producción en CLI y web — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
 
 ## Plugins firmados (v1.0)
 
@@ -180,10 +182,10 @@ plugin rechazado no se importa nunca. Ver `docs/writing-an-adapter.md`.
 Núcleo del framework estable (v1.0). Las acciones de nivel 2+ están
 **desactivadas por defecto**: el entrypoint binario y la web cablean las
 capas de producción desde el entorno (`WazuhManagerAdapter` para
-contención y sondas, `DarktraceAdapter` para respuestas NDR/EDR/XDR; la
-web, con identidad humana obligatoria en su ruta de ejecución): sin
-configuración, las escrituras rehúsan tipadas — nunca se simula un éxito
-(denegar por defecto).
+contención, sondas y honeypots, `DarktraceAdapter` para respuestas
+NDR/EDR/XDR; la web, con identidad humana obligatoria en su ruta de
+ejecución): sin configuración, las escrituras rehúsan tipadas — nunca se
+simula un éxito (denegar por defecto).
 EDR/firewall/identidad adicionales son integración de la organización. El
 modo purple solo funciona en laboratorio demostrado aislado. No se debe
 conectar a producción sin revisión completa.

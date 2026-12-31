@@ -34,7 +34,8 @@ pub struct ResponderAgent {
 /// El registro de acciones permitidas como lista para el prompt del modelo
 /// (fiel a _allowed_actions_prompt). Superficies visibles: registro de
 /// contención + registro externo (respuestas NDR/EDR/XDR); el registro de
-/// inventario tiene su propio comando y no se ve desde aquí.
+/// inventario y el de honeypots tienen sus propios comandos y no se ven
+/// desde aquí.
 pub fn allowed_actions_prompt() -> str {
     let lines: Vec<str> = Vec.new<str>()
     for spec in mamori.core.all_action_specs() {

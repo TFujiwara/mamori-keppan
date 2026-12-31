@@ -344,6 +344,17 @@ pub struct ProbeWire {
     pub ip: str
 }
 
+/// Parámetros de despliegue/retiro de un honeypot (JSON crudo de los params
+/// de la propuesta — la puerta los recibe como dato). name viaja como
+/// argumento del comando AR (el script del manager nombra el decoy con él);
+/// kind/placement son metadata del diseño para el log firmado (opcionales).
+@derive(std.Json)
+pub struct HoneypotParams {
+    pub name: str
+    pub kind: Option<str> = Option.None
+    pub placement: Option<str> = Option.None
+}
+
 /// Resultado de una escritura de inventario: solo el id del agente. La
 /// clave que el manager devuelve en la respuesta es un secreto: nunca se
 /// registra ni se devuelve (se descarta aquí). outcome: "registered" |
@@ -593,11 +604,13 @@ priv fn inventory_guarded(cfg: WazuhConfig, action_type: str, params: str) -> st
 // ---------------------------------------------------------------------------
 
 /// Configuración de comandos de active-response: qué comando AR ejecuta cada
-/// acción de contención. Los despliegues varían (scripts stock vs custom con
-/// !prefijo): todo configurable por env. Las inversas quedan sin default — el
-/// API de Wazuh solo acepta la acción "add" de los scripts stock (no revierte
-/// firewall-drop), así que retirar un bloqueo/aislamiento exige un script AR
-/// inverso explícito; sin él, la inversa se deniega tipada.
+/// acción de contención y de honeypots. Los despliegues varían (scripts stock
+/// vs custom con !prefijo): todo configurable por env. Las inversas quedan
+/// sin default — el API de Wazuh solo acepta la acción "add" de los scripts
+/// stock (no revierte firewall-drop), así que retirar un bloqueo/aislamiento
+/// exige un script AR inverso explícito; sin él, la inversa se deniega
+/// tipada. Los comandos de honeypot tampoco tienen default: el manager define
+/// el comando custom (con variantes Windows y Linux).
 pub struct ActiveResponseConfig {
     /// isolate_host → comando AR (default "host-isolation"; suele requerir
     /// script custom de cuarentena en el agente).
@@ -612,10 +625,18 @@ pub struct ActiveResponseConfig {
     pub disable_account: str
     /// enable_account → comando AR inverso (default vacío → denegación tipada).
     pub enable_account: str
+    /// honeypot_deploy → comando AR custom del manager (sin default: el
+    /// manager define el comando con variantes Windows y Linux; sin él,
+    /// denegación tipada — no hay script stock de honeypot en Wazuh).
+    pub honeypot_deploy: str
+    /// honeypot_retire → comando AR inverso del manager (sin default →
+    /// denegación tipada).
+    pub honeypot_retire: str
 }
 
 /// Configuración de AR leída del entorno (MAMORI_AR_*). Defaults stock
-/// documentados; las inversas sin default (el API no revierte scripts stock).
+/// documentados; las inversas y los honeypots sin default (el API no revierte
+/// scripts stock y el comando de honeypot lo define el manager).
 pub fn active_response_config_from_env() -> ActiveResponseConfig
     needs { std.sys.Env }
 {
@@ -626,6 +647,8 @@ pub fn active_response_config_from_env() -> ActiveResponseConfig
         unblock: std.sys.Env.var_non_empty("MAMORI_AR_UNBLOCK") ?? "",
         disable_account: std.sys.Env.var_non_empty("MAMORI_AR_DISABLE") ?? "disable-account",
         enable_account: std.sys.Env.var_non_empty("MAMORI_AR_ENABLE") ?? "",
+        honeypot_deploy: std.sys.Env.var_non_empty("MAMORI_AR_HONEYPOT_DEPLOY") ?? "",
+        honeypot_retire: std.sys.Env.var_non_empty("MAMORI_AR_HONEYPOT_RETIRE") ?? "",
     }
 }
 
@@ -660,6 +683,19 @@ pub struct ContainmentResult {
     pub message: str
 }
 
+/// Resultado de un despacho de honeypot: solo lo que el manager reportó (más
+/// el nombre del decoy). Misma honestidad que la contención: «dispatched» =
+/// el manager lo aceptó y lo releyó al agente; la ejecución en el endpoint la
+/// registra el agente en active-responses.log.
+@derive(std.Json)
+pub struct HoneypotResult {
+    pub command: str
+    pub agent: str
+    pub outcome: str
+    pub message: str
+    pub honeypot: str
+}
+
 /// Vec de un elemento (los cuerpos del AR llevan arrays).
 priv fn vec1(move s: str) -> Vec<str> {
     let v = Vec.new<str>()
@@ -690,6 +726,31 @@ priv fn require_agent(params: str) -> str fails { WazuhError } {
         }
     }
     agent
+}
+
+/// Extrae el nombre del honeypot de los params JSON. El comando AR lo recibe
+/// como argumento (el script del manager nombra el decoy con él). Sin nombre
+/// → WriteDenied (denegar por defecto: no se adivina el nombre).
+priv fn require_name(params: str) -> str fails { WazuhError } {
+    if params.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "falta el nombre del honeypot en params (campo \"name\")",
+        }
+    }
+    let doc = try { std.json.Doc.parse(params)? }
+        catch { std.json.Bad { .. } => fail WazuhError.BadResponse {
+            detail: "params de honeypot ilegibles",
+        } }
+    let name = match node_str(doc.root(), "name") {
+        .Some(n) => n,
+        .None => "",
+    }
+    if name.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "falta el nombre del honeypot en params (campo \"name\")",
+        }
+    }
+    name
 }
 
 /// Extrae el message que el manager reportó (honesto: se reporta lo que dijo
@@ -790,6 +851,69 @@ priv fn containment_write(
     })
 }
 
+/// Despacho de honeypots vía active-response (PUT /active-response): el
+/// comando AR lo define el manager (comando custom con variantes Windows y
+/// Linux — el wire es idéntico para ambos; la ejecución en el endpoint la
+/// registra el agente en active-responses.log). El nombre del honeypot viaja
+/// como primer argumento (el script del manager nombra el decoy con él).
+/// Denegar por defecto: sin host, sin comando AR configurado o sin nombre en
+/// params → error tipado.
+priv fn honeypot_write(
+    cfg: WazuhConfig,
+    ar: ActiveResponseConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client }
+    fails { http.ClientError, WazuhError }
+{
+    if cfg.host.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "manager Wazuh no configurado (MAMORI_WAZUH_HOST)",
+        }
+    }
+    let name = require_name(params)?
+    let command = if action_type == "honeypot_deploy" {
+        ar.honeypot_deploy.clone()
+    } else {
+        ar.honeypot_retire.clone()
+    }
+    if command.len() == 0 {
+        fail WazuhError.WriteDenied {
+            detail: "el comando AR de '${action_type}' no está configurado (MAMORI_AR_HONEYPOT_DEPLOY / MAMORI_AR_HONEYPOT_RETIRE): define el comando custom en el manager con variantes Windows y Linux",
+        }
+    }
+    let token = authenticate(cfg)?
+    // Cuerpo wire (mismo formato que la contención): command + agents_list
+    // (array de ids) + arguments (array; el nombre del honeypot viaja en
+    // primero) + custom.
+    let payload = std.json.encode(ActiveResponseWire {
+        command: command.clone(),
+        agents_list: vec1(target_id.clone()),
+        arguments: vec1(name.clone()),
+        custom: true,
+    })
+    let url = "https://${cfg.host}:${cfg.port}/active-response"
+    let resp = http.Client.put(
+        url,
+        http.ClientBody.Json { data: payload },
+        http.RequestOptions {
+            headers: bearer_headers(token),
+            ..http.RequestOptions {}
+        },
+    )?
+    let text = wazuh_text(resp)?
+    let message = ar_message(text)?
+    std.json.encode(HoneypotResult {
+        command: command,
+        agent: target_id.clone(),
+        outcome: "dispatched",
+        message: message,
+        honeypot: name,
+    })
+}
+
 /// Mapeo de fallos de contención al puerto de acciones (misma disciplina que
 /// el inventario: la puerta y las superficies no saben qué transporte falló).
 priv fn containment_guarded(
@@ -824,9 +948,44 @@ priv fn containment_guarded(
     }
 }
 
+/// Mapeo de fallos de honeypots al puerto de acciones (misma disciplina que
+/// la contención: la puerta y las superficies no saben qué transporte falló).
+priv fn honeypot_guarded(
+    cfg: WazuhConfig,
+    ar: ActiveResponseConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client }
+    fails { mamori.core.AdapterError }
+{
+    try {
+        honeypot_write(cfg, ar, action_type, target_id, params)?
+    } catch {
+        http.ClientError.Request { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "no se pudo contactar al manager Wazuh",
+            },
+        http.ClientError.Response { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "respuesta de red ilegible del manager Wazuh",
+            },
+        WazuhError.Http { status: s, detail: d } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "el manager respondió con error ${s}: ${d}",
+            },
+        WazuhError.BadResponse { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+        WazuhError.WriteDenied { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+    }
+}
+
 /// Despacho unificado de escrituras: enruta por registro. Inventario (sondas)
-/// → escrituras de inventario; contención → active-response (yara → NoAdapter:
-/// sin endpoint AR en Wazuh); fuera de ambas tablas → NoAdapter (denegar por
+/// → escrituras de inventario; honeypots → active-response con el comando
+/// custom del manager; contención → active-response (yara → NoAdapter: sin
+/// endpoint AR en Wazuh); fuera de las tablas → NoAdapter (denegar por
 /// defecto).
 priv fn guarded_write(
     cfg: WazuhConfig,
@@ -840,6 +999,8 @@ priv fn guarded_write(
 {
     if mamori.core.get_registration_spec(action_type).is_some() {
         inventory_guarded(cfg, action_type, params)?
+    } else if mamori.core.get_honeypot_spec(action_type).is_some() {
+        honeypot_guarded(cfg, ar, action_type, target_id, params)?
     } else if mamori.core.get_action_spec(action_type).is_some() {
         if action_type == "yara_scan" || action_type == "yara_scan_cancel" {
             fail mamori.core.AdapterError.NoAdapter {
@@ -856,10 +1017,12 @@ priv fn guarded_write(
 
 /// Capa de producción unificada del manager Wazuh: el único camino desde la
 /// puerta de aprobación hacia las escrituras reales. Despacha por registro:
-/// sondas (register/unregister_probe) → POST/DELETE /agents; contención →
-/// PUT /active-response; yara y tipos fuera de registro → NoAdapter. La clave
-/// que devuelve el manager en el alta de sondas NUNCA sale de este módulo.
-/// Denegar por defecto: host vacío → Failed; yara/desconocido → NoAdapter.
+/// sondas (register/unregister_probe) → POST/DELETE /agents; honeypots
+/// (honeypot_deploy/honeypot_retire) → PUT /active-response con el comando
+/// custom del manager; contención → PUT /active-response; yara y tipos fuera
+/// de registro → NoAdapter. La clave que devuelve el manager en el alta de
+/// sondas NUNCA sale de este módulo. Denegar por defecto: host vacío →
+/// Failed; yara/desconocido → NoAdapter.
 pub layer ActionAdapter.WazuhManager(move cfg: WazuhConfig, move ar: ActiveResponseConfig): mamori.core.ActionAdapter
     needs { http.Client }
 {
@@ -872,8 +1035,9 @@ pub layer ActionAdapter.WazuhManager(move cfg: WazuhConfig, move ar: ActiveRespo
         fails { mamori.core.AdapterError }
     {
         // La inversa sale del registro unificado (simetría mutua): registrar
-        // ↔ desregistrar (inventario) o aislar ↔ desaislar / bloquear ↔
-        // desbloquear / deshabilitar ↔ habilitar (contención).
+        // ↔ desregistrar (inventario), desplegar ↔ retirar honeypot o aislar
+        // ↔ desaislar / bloquear ↔ desbloquear / deshabilitar ↔ habilitar
+        // (contención).
         let spec = match mamori.core.get_gate_spec(action_type) {
             .Some(s) => s,
             .None => fail mamori.core.AdapterError.NoAdapter {

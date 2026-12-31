@@ -22,7 +22,8 @@ priv fn cfg_test() -> WazuhConfig {
 }
 
 /// Config de active-response de prueba: forward con defaults stock, inversas
-/// sin configurar (el API no revierte scripts stock → denegación tipada).
+/// y honeypots sin configurar (el API no revierte scripts stock y el comando
+/// de honeypot lo define el manager → denegación tipada).
 priv fn ar_test() -> ActiveResponseConfig {
     ActiveResponseConfig {
         isolate: "host-isolation",
@@ -31,6 +32,8 @@ priv fn ar_test() -> ActiveResponseConfig {
         unblock: "",
         disable_account: "disable-account",
         enable_account: "",
+        honeypot_deploy: "",
+        honeypot_retire: "",
     }
 }
 
@@ -851,5 +854,255 @@ test "wazuh: sin host configurado la contención se niega (Failed)" {
             mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
         }
         assert outcome.contains("MAMORI_WAZUH_HOST")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Honeypots vía active-response (cuarto registro explícito)
+// ---------------------------------------------------------------------------
+
+/// Config de active-response de prueba con los comandos de honeypot del
+/// manager configurados (comando custom con variantes Windows y Linux; sin
+/// configuración → denegación tipada).
+priv fn ar_honeypot_test() -> ActiveResponseConfig {
+    ActiveResponseConfig {
+        isolate: "host-isolation",
+        unisolate: "",
+        block: "firewall-drop",
+        unblock: "",
+        disable_account: "disable-account",
+        enable_account: "",
+        honeypot_deploy: "honeypot-deploy",
+        honeypot_retire: "honeypot-retire",
+    }
+}
+
+test "wazuh: honeypot_deploy despacha active-response con el comando del manager" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"TOKEN123\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"Command dispatched\", \"error\": 0}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhManager(cfg_test(), ar_honeypot_test()),
+    } {
+        let out = mamori.core.ActionAdapter.execute(
+            "honeypot_deploy",
+            "007",
+            "{\"name\": \"canary-share-01\"}",
+        )?
+        // Resultado honesto: solo lo que reportó el manager (la ejecución en
+        // el endpoint la registra el agente en active-responses.log).
+        let result = match try std.json.decode<HoneypotResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => HoneypotResult {
+                command: "",
+                agent: "",
+                outcome: "",
+                message: "",
+                honeypot: "",
+            },
+        }
+        assert result.command == "honeypot-deploy"
+        assert result.agent == "007"
+        assert result.outcome == "dispatched"
+        assert result.message == "Command dispatched"
+        assert result.honeypot == "canary-share-01"
+        // Forma del wire (idéntica a la contención — el comando lo define el
+        // manager): command + agents_list + arguments (el nombre del
+        // honeypot viaja en primero) + custom.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].clone().url == "https://wazuh.local:55000/active-response"
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ActiveResponseWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ActiveResponseWire {
+                command: "",
+                agents_list: Vec.new<str>(),
+                arguments: Vec.new<str>(),
+                custom: false,
+            },
+        }
+        assert sent.command == "honeypot-deploy"
+        assert sent.agents_list.len() == 1u64
+        assert sent.agents_list[0].clone() == "007"
+        assert sent.arguments.len() == 1u64
+        assert sent.arguments[0].clone() == "canary-share-01"
+        assert sent.custom == true
+        // Bearer en la escritura (token del authenticate).
+        let auth = match http.ClientHeaders.get(reqs[1].clone().headers, "Authorization") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert auth == "Bearer TOKEN123"
+    }
+}
+
+test "wazuh: honeypot_retire despacha el comando inverso (y la inversa también)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"ok\", \"error\": 0}",
+                ),
+            ],
+        }),
+        ActionAdapter.WazuhManager(cfg_test(), ar_honeypot_test()),
+    } {
+        // La inversa sale del registro unificado (simetría mutua): el reverse
+        // de un honeypot_deploy despacha honeypot_retire.
+        let out = mamori.core.ActionAdapter.reverse(
+            "honeypot_deploy",
+            "007",
+            "{\"name\": \"canary-share-01\"}",
+        )?
+        let result = match try std.json.decode<HoneypotResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => HoneypotResult {
+                command: "",
+                agent: "",
+                outcome: "",
+                message: "",
+                honeypot: "",
+            },
+        }
+        assert result.command == "honeypot-retire"
+        assert result.outcome == "dispatched"
+        let reqs = http.ClientStubCtrl.requests()
+        let body = match reqs[1].clone().body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let sent = match try std.json.decode<ActiveResponseWire>(body) {
+            .Ok(w) => w,
+            .Err(_) => ActiveResponseWire {
+                command: "",
+                agents_list: Vec.new<str>(),
+                arguments: Vec.new<str>(),
+                custom: false,
+            },
+        }
+        assert sent.command == "honeypot-retire"
+        // El tipo propio también despacha (propuesta directa de honeypot_retire).
+        let out2 = mamori.core.ActionAdapter.execute(
+            "honeypot_retire",
+            "007",
+            "{\"name\": \"canary-share-01\"}",
+        )?
+        let result2 = match try std.json.decode<HoneypotResult>(out2) {
+            .Ok(r) => r,
+            .Err(_) => HoneypotResult {
+                command: "",
+                agent: "",
+                outcome: "",
+                message: "",
+                honeypot: "",
+            },
+        }
+        assert result2.command == "honeypot-retire"
+    }
+}
+
+test "wazuh: honeypot sin comando configurado se niega tipada (Failed)" {
+    // Sin comando AR configurado (MAMORI_AR_HONEYPOT_*): denegación tipada —
+    // no hay script stock de honeypot en Wazuh, el manager lo define. Y no se
+    // toca la red: la denegación es anterior a cualquier petición.
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_test()),
+    } {
+        let outcome = try {
+            mamori.core.ActionAdapter.execute(
+                "honeypot_deploy",
+                "007",
+                "{\"name\": \"canary-share-01\"}",
+            )?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("no está configurado")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "wazuh: honeypot sin nombre en params se niega tipada (Failed)" {
+    // El nombre viaja como argumento AR: sin él no se adivina (denegar por
+    // defecto).
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg_test(), ar_honeypot_test()),
+    } {
+        let outcome = try {
+            mamori.core.ActionAdapter.execute("honeypot_deploy", "007", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("nombre del honeypot")
+        let outcome2 = try {
+            mamori.core.ActionAdapter.execute(
+                "honeypot_deploy",
+                "007",
+                "{\"name\": \"\"}",
+            )?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome2.contains("nombre del honeypot")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+    }
+}
+
+test "wazuh: honeypot sin host configurado se niega tipada (Failed)" {
+    let cfg = WazuhConfig {
+        host: "",
+        ..WazuhConfig { host: "" }
+    }
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ActionAdapter.WazuhManager(cfg, ar_honeypot_test()),
+    } {
+        let outcome = try {
+            mamori.core.ActionAdapter.execute(
+                "honeypot_deploy",
+                "007",
+                "{\"name\": \"canary-share-01\"}",
+            )?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+        }
+        assert outcome.contains("MAMORI_WAZUH_HOST")
+        assert http.ClientStubCtrl.requests().len() == 0u64
     }
 }

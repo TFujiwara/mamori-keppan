@@ -140,6 +140,73 @@ test "bin: register-probe con y sin --ip" {
     assert q.ip.is_none()
 }
 
+test "bin: deploy-honeypot parsea flags y exige obligatorios" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("deploy-honeypot")
+    argv.push("--case")
+    argv.push("c-1")
+    argv.push("--host")
+    argv.push("host-01")
+    argv.push("--name")
+    argv.push("canary-01")
+    argv.push("--kind")
+    argv.push("share canario")
+    argv.push("--placement")
+    argv.push("directorio compartido")
+    let p = parse_cli_args(argv)?
+    assert p.case_id == "c-1"
+    assert p.host == "host-01"
+    assert p.name == "canary-01"
+    match p.kind {
+        .Some(v) => assert v == "share canario",
+        .None => assert false,
+    }
+    match p.placement {
+        .Some(v) => assert v == "directorio compartido",
+        .None => assert false,
+    }
+    // Sin kind/placement: None (metadata opcional).
+    let minimal: Vec<str> = Vec.new<str>()
+    minimal.push("deploy-honeypot")
+    minimal.push("--case")
+    minimal.push("c-1")
+    minimal.push("--host")
+    minimal.push("host-01")
+    minimal.push("--name")
+    minimal.push("canary-02")
+    let q = parse_cli_args(minimal)?
+    assert q.kind.is_none()
+    assert q.placement.is_none()
+    // Sin --host: obligatorio (Usage).
+    let no_host: Vec<str> = Vec.new<str>()
+    no_host.push("deploy-honeypot")
+    no_host.push("--case")
+    no_host.push("c-1")
+    no_host.push("--name")
+    no_host.push("canary-03")
+    let outcome = try {
+        parse_cli_args(no_host)?
+        "ok"
+    } catch {
+        BinError.Usage { .. } => "usage",
+    }
+    assert outcome == "usage"
+    // Sin --name: obligatorio.
+    let no_name: Vec<str> = Vec.new<str>()
+    no_name.push("deploy-honeypot")
+    no_name.push("--case")
+    no_name.push("c-1")
+    no_name.push("--host")
+    no_name.push("host-01")
+    let outcome2 = try {
+        parse_cli_args(no_name)?
+        "ok"
+    } catch {
+        BinError.Usage { .. } => "usage",
+    }
+    assert outcome2 == "usage"
+}
+
 test "bin: chat con --target y model default" {
     let argv: Vec<str> = Vec.new<str>()
     argv.push("chat")

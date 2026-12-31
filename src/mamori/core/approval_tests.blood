@@ -484,10 +484,83 @@ test "approval: la contención no pasa por el registro de inventario" {
             target_id: "host-01",
         })?
         assert gate.get_status(node.id)? == "proposed"
-        // Ejecutarlo con alcance de host: la stub lo conoce (ocho + dos).
+        // Ejecutarlo con alcance de host: la stub lo conoce (trece tipos).
         let decision = gate.approve(node.id, "ana")?
         assert decision.status == "approved"
         let exec = gate.execute(node.id)?
         assert exec.result == "stub-ok"
+    }
+}
+
+test "approval: una acción externa no reversible se propone (el registro la declara)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(false)?
+        // darktrace_block_traffic: el registro externo lo declara no
+        // reversible (Antigena expira por duración; retirarla antes exige el
+        // codeid). propose lo acepta — la decisión está documentada en el
+        // registro, no se adivina ni se finge.
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "darktrace_block_traffic",
+            target_type: "device",
+            target_id: "007",
+        }, Option.Some("{\"action\": \"connection\", \"duration\": \"600\", \"reason\": \"exfiltración\"}"))?
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<ProposalData>(node.data)?
+        assert data.action_type == "darktrace_block_traffic"
+        assert data.target_type == "device"
+        assert data.target_id == "007"
+        // Reversibilidad honesta: computada del registro, no un true fijo.
+        assert !data.reversible
+    }
+}
+
+test "approval: revert de una acción externa no reversible se deniega tipado" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        gate.policy.add_scope(ScopeRule { resource_type: "device", resource_id: "007" })
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "darktrace_block_traffic",
+            target_type: "device",
+            target_id: "007",
+        }, Option.Some("{\"action\": \"connection\", \"duration\": \"600\"}"))?
+        gate.approve(node.id, "ana")?
+        let exec = gate.execute(node.id)?
+        assert exec.status == "executed"
+        // revert: el registro declara la acción no reversible → denegación
+        // tipada en la puerta (nunca se finge una reversión; el desbloqueo
+        // manual en el panel es la decisión documentada).
+        let outcome = try {
+            gate.revert(node.id, "ana")?
+            "ok"
+        } catch {
+            ApprovalError.BadConfig { .. } => "bad_config",
+            _ => ?,
+        }
+        assert outcome == "bad_config"
+    }
+}
+
+test "approval: el ciclo completo de una acción externa reversible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, ActionAdapter.Stub } {
+        let gate = test_gate(true)?
+        gate.policy.add_scope(ScopeRule { resource_type: "device", resource_id: "007" })
+        let node = gate.propose(ProposalSpec {
+            case_id: "case-001",
+            action_type: "darktrace_tag_device",
+            target_type: "device",
+            target_id: "007",
+        }, Option.Some("{\"tag\": \"Active Threat\"}"))?
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<ProposalData>(node.data)?
+        assert data.reversible
+        gate.approve(node.id, "ana")?
+        let exec = gate.execute(node.id)?
+        assert exec.result == "stub-ok"
+        // Revert mediante la simetría mutua del registro externo.
+        let reverted = gate.revert(node.id, "ana")?
+        assert reverted.status == "reverted"
+        assert reverted.inverse_type == "darktrace_untag_device"
     }
 }

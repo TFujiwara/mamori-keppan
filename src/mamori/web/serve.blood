@@ -88,6 +88,13 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
     let wazuh_cfg = mamori.adapters.wazuh.wazuh_config_from_env()
     let ar_cfg = mamori.adapters.wazuh.active_response_config_from_env()
 
+    // Manager Darktrace (fuentes de detección externas + respuestas
+    // Antigena/RESPOND). La capa DarktraceAdapter envuelve a WazuhManager:
+    // los tipos del registro externo se despachan a Darktrace y el resto se
+    // delega (Wazuh no se toca). Sin MAMORI_DARKTRACE_* la capa deniega
+    // tipada — nunca una escritura a ciegas.
+    let dt_cfg = mamori.adapters.darktrace.darktrace_config_from_env()
+
     // Una capa: la API sobre el núcleo + los ficheros de la interfaz.
     provide {
         std.tasks.PoolTasks,
@@ -97,6 +104,7 @@ fails { ServeConfigError, std.sys.IoError, http.RouteConflict } {
         mamori.agents.ScopeSource.Wazuh(scope_cfg),
         mamori.notify.Notifier.Auto(notify_cfg),
         mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
+        mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg),
         mamori.web.WebFiles(db, ui_dir, signing_key, index_writer),
         mamori.web.MamoriWebApi.Http.App,
         http.Exchange.FromApp,

@@ -1,0 +1,751 @@
+/// Adaptador de Darktrace — lectura de model breaches (detecciones NDR) y
+/// escritura de respuestas Antigena/RESPOND (bloqueo de tráfico, asignación
+/// y retiro de tags) sobre el panel de Darktrace.
+///
+/// Autenticación (verificada contra fuentes de referencia — guía oficial del
+/// API, SDK de referencia y integraciones Demisto/Splunk): firma HMAC-SHA1
+/// de "{ruta}\n{token_public}\n{fecha UTC %Y%m%dT%H%M%S}" con la clave
+/// privada (hex minúsculas); headers DTAPI-Token, DTAPI-Date y
+/// DTAPI-Signature. DTAPI-Date debe estar a ≤30 minutos de la hora del
+/// sistema Darktrace (un reloj desviado falla la firma: se surfacea, no se
+/// finge). Los POST van form-urlencoded y la firma cubre exactamente el
+/// cuerpo enviado (un cuerpo JSON falla con API INVALID SIGNATURE); las
+/// queries se firman tal como se envían (la guía manda añadir cada parámetro
+/// POST al query string firmado).
+///
+/// La clave privada nunca sale de este módulo: no se loguea, no se devuelve
+/// en resultados ni se incluye en trazas.
+///
+/// Denegar por defecto: sin configuración completa no hay lecturas ni
+/// escrituras; los tipos fuera del registro externo son NoAdapter en esta
+/// capa — el resto los despacha la capa encerrante (WazuhManager, sin
+/// cambios): el enrutado por registro vive en la capa, no dentro de Wazuh.
+namespace mamori.adapters.darktrace
+
+// ---------------------------------------------------------------------------
+// Errores y configuración
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub enum DarktraceError {
+    /// No se pudo contactar al manager Darktrace o no está configurado.
+    Unreachable { detail: str }
+    /// La respuesta no es JSON legible (denegar por defecto).
+    BadResponse { detail: str }
+    /// El manager respondió con un status no-2xx.
+    Http { status: u16, detail: str }
+    /// Escritura denegada por el registro/contrato (falta un dato exigido).
+    WriteDenied { detail: str }
+}
+
+/// Configuración del adaptador Darktrace. La clave privada solo se usa para
+/// firmar: nunca se loguea ni se devuelve.
+pub struct DarktraceConfig {
+    /// URL base del manager (p. ej. https://instance.cloud.darktrace.com;
+    /// la barra final es opcional).
+    pub url: str
+    /// Token público (header DTAPI-Token).
+    pub public_token: str
+    /// Token privado (firma HMAC-SHA1; secreto — no sale del módulo).
+    pub private_token: str
+    /// Ventana de lectura de detecciones en segundos (default 24 h).
+    pub lookback_seconds: u64 = 86_400
+}
+
+/// Configuración leída del entorno:
+/// `MAMORI_DARKTRACE_URL` / `MAMORI_DARKTRACE_PUBLIC_TOKEN` /
+/// `MAMORI_DARKTRACE_PRIVATE_TOKEN` / `MAMORI_DARKTRACE_LOOKBACK` (segundos,
+/// default 86400). Denegar por defecto: sin variables la configuración queda
+/// vacía y las capas fallan tipadas — nunca una fuente inventada.
+pub fn darktrace_config_from_env() -> DarktraceConfig
+    needs { std.sys.Env }
+{
+    let url = std.sys.Env.var_non_empty("MAMORI_DARKTRACE_URL") ?? ""
+    let public_token = std.sys.Env.var_non_empty("MAMORI_DARKTRACE_PUBLIC_TOKEN") ?? ""
+    let private_token = std.sys.Env.var_non_empty("MAMORI_DARKTRACE_PRIVATE_TOKEN") ?? ""
+    let lookback_raw = std.sys.Env.var_non_empty("MAMORI_DARKTRACE_LOOKBACK") ?? ""
+    let lookback: u64 = if lookback_raw.len() == 0 {
+        86_400
+    } else {
+        // Valor ilegible → default documentado (no se adivina otro).
+        try {
+            std.num.parse_u64(lookback_raw)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 86_400,
+        }
+    }
+    DarktraceConfig {
+        url: url,
+        public_token: public_token,
+        private_token: private_token,
+        lookback_seconds: lookback,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firma (HMAC-SHA1 + stamp UTC %Y%m%dT%H%M%S)
+// ---------------------------------------------------------------------------
+
+/// Hex minúsculas de un buffer (la firma viaja como hexdigest).
+priv fn hex_lower(bytes: [u8]) -> str {
+    let nibbles: str = "0123456789abcdef"
+    let out: str = ""
+    let n = bytes.len() * 2
+    for i in 0..n {
+        let byte = bytes[i / 2]
+        let nibble = if i % 2 == 0 { byte / 16 } else { byte % 16 }
+        out.push(nibbles[nibble..nibble + 1].clone())
+    }
+    out
+}
+
+/// Dos dígitos cero-rellenos (horas/minutos/segundos del stamp).
+priv fn pad2(n: i64) -> str {
+    let digits: str = "0123456789"
+    let out: str = ""
+    let hi = (n / 10).to_u64()
+    let lo = (n % 10).to_u64()
+    out.push(digits[hi..hi + 1].clone())
+    out.push(digits[lo..lo + 1].clone())
+    out
+}
+
+/// Stamp UTC `%Y%m%dT%H%M%S` de un wall-clock en nanosegundos (el formato
+/// que exige la firma de Darktrace). std.time trae el calendario civil; el
+/// formateo compacto es aquí. Reloj por delante de 1970 → "" (quien llama
+/// falla tipado: nunca se finge una fecha).
+priv fn utc_stamp(ns: i64) -> str {
+    if ns < 0 {
+        return ""
+    }
+    let day_ns: i64 = 86_400_000_000_000
+    let days = ns / day_ns
+    let secs = (ns - days * day_ns) / 1_000_000_000
+    let date_part = std.time.format_date(std.time.civil_from_days(days))
+    let out: str = ""
+    out.push(date_part[0..4].clone())
+    out.push(date_part[5..7].clone())
+    out.push(date_part[8..10].clone())
+    out.push("T")
+    out.push(pad2(secs / 3600))
+    out.push(pad2((secs % 3600) / 60))
+    out.push(pad2(secs % 60))
+    out
+}
+
+/// Headers de autenticación Darktrace para una ruta firmada (path+query tal
+/// como viaja; para POST form, el cuerpo urlencoded cuenta como query — la
+/// guía del API manda firmar cada parámetro POST como si fuera query).
+/// La firma es HMAC-SHA1 de "{ruta}\n{public}\n{stamp}" con la clave
+/// privada; la clave no sale de este módulo.
+pub fn darktrace_headers(cfg: DarktraceConfig, signed_path: str) -> Vec<(str, str)>
+    needs { std.sys.Clock }
+    fails { DarktraceError }
+{
+    let ns = std.sys.Clock.wall().ns
+    let stamp = utc_stamp(ns)
+    if stamp.len() == 0 {
+        fail DarktraceError.Unreachable {
+            detail: "el reloj del sistema no permite firmar (wall clock por delante de 1970): Darktrace rechazaría la firma",
+        }
+    }
+    let to_sign: str = ""
+    to_sign.push(signed_path)
+    to_sign.push("\n")
+    to_sign.push(cfg.public_token)
+    to_sign.push("\n")
+    to_sign.push(stamp)
+    let mac: [u8; 20] = [0; 20]
+    std.crypto.hmac_sha1_into(
+        std.bytes.of_str(cfg.private_token),
+        std.bytes.of_str(to_sign),
+        mut mac,
+    )
+    let headers = Vec.new<(str, str)>()
+    headers.push(("DTAPI-Token", cfg.public_token.clone()))
+    headers.push(("DTAPI-Date", stamp.clone()))
+    headers.push(("DTAPI-Signature", hex_lower(mac)))
+    headers
+}
+
+/// URL completa: base (sin barra final) + path.
+priv fn darktrace_url(cfg: DarktraceConfig, path: str) -> str {
+    let base = cfg.url.clone()
+    let trimmed: str = ""
+    let bs = std.bytes.of_str(base)
+    if bs.len() > 0 && bs[bs.len() - 1] == 47 {
+        trimmed.push(base[0..base.len() - 1].clone())
+    } else {
+        trimmed.push(base)
+    }
+    trimmed.push(path)
+    trimmed
+}
+
+/// Cuerpo de respuesta legible: status no-2xx → Http; cuerpo no-UTF8 →
+/// BadResponse (misma disciplina que el adaptador Wazuh).
+priv fn dt_text(resp: http.ClientResponse) -> str fails { DarktraceError } {
+    if resp.status < 200 || resp.status >= 300 {
+        fail DarktraceError.Http {
+            status: resp.status,
+            detail: "el manager Darktrace respondió con status ${resp.status}",
+        }
+    }
+    let text = try { std.text.from_utf8_slice(resp.body)? }
+        catch { std.Malformed { .. } => fail DarktraceError.BadResponse {
+            detail: "el cuerpo de la respuesta no es UTF-8",
+        } }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Lectura: model breaches (detecciones)
+// ---------------------------------------------------------------------------
+
+/// GET /modelbreaches — detecciones de la ventana dada. La query se firma
+/// tal como se envía (parámetros en orden alfabético: minscore < starttime).
+pub fn get_model_breaches(cfg: DarktraceConfig, starttime: u64, min_score: str) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { DarktraceError, http.ClientError }
+{
+    let path: str = "/modelbreaches?minscore="
+    std.url.encode_component(mut path, min_score)
+    path.push("&starttime=")
+    std.text.push_u64(mut path, starttime)
+    let headers = darktrace_headers(cfg, path)?
+    let url = darktrace_url(cfg, path)
+    let resp = http.Client.get(
+        url,
+        http.RequestOptions {
+            headers: headers,
+            ..http.RequestOptions {}
+        },
+    )?
+    dt_text(resp)?
+}
+
+/// Texto de un nodo JSON: `as_str` si es string; si no, el texto crudo del
+/// nodo (cubre números como pbid/score/did/time sin reimprimirlos).
+priv fn node_text(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => std.text.from_utf8_slice(v.raw_bytes()) ?? "",
+        },
+        .None => "",
+    }
+}
+
+/// epoch ms → UTC ISO 8601 ("YYYY-MM-DDTHH:MM:SSZ"); ausente/negativo → ""
+/// (nunca se inventa una hora).
+priv fn ms_to_iso(ms: i64) -> str {
+    if ms <= 0 {
+        return ""
+    }
+    let day_ms: i64 = 86_400_000
+    let days = ms / day_ms
+    let secs = (ms - days * day_ms) / 1000
+    let date_part = std.time.format_date(std.time.civil_from_days(days))
+    let out: str = ""
+    out.push(date_part)
+    out.push("T")
+    out.push(pad2(secs / 3600))
+    out.push(":")
+    out.push(pad2((secs % 3600) / 60))
+    out.push(":")
+    out.push(pad2(secs % 60))
+    out.push("Z")
+    out
+}
+
+/// Normaliza la respuesta de GET /modelbreaches (array JSON) a detecciones
+/// externas: solo lo que la fuente reporta (los campos ausentes quedan
+/// vacíos — nunca se inventa identidad, IP ni indicadores). Denegar por
+/// defecto: respuesta no-JSON o root no-array es BadResponse.
+pub fn normalize_model_breaches(text: str) -> Vec<mamori.detections.ExternalDetection>
+    fails { mamori.detections.DetectionError }
+{
+    let doc = try { std.json.Doc.parse(text)? }
+        catch { std.json.Bad { .. } => fail mamori.detections.DetectionError.BadResponse {
+            detail: "la respuesta de /modelbreaches no es JSON válido",
+        } }
+    let root = doc.root()
+    if !root.is_array() {
+        fail mamori.detections.DetectionError.BadResponse {
+            detail: "la respuesta de /modelbreaches no es un array",
+        }
+    }
+    let count = root.len()
+    let out: Vec<mamori.detections.ExternalDetection> = Vec.new<mamori.detections.ExternalDetection>()
+    for i in 0..count {
+        let item = match root.at(i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        // Dispositivo reportado (si la fuente lo da).
+        let device = match item.get("device") {
+            .Some(d) => d,
+            .None => doc.root(),
+        }
+        let did = node_text(device, "did")
+        let hostname = node_text(device, "hostname")
+        let ip = node_text(device, "ip")
+        // Modelo que saltó (si la fuente lo da).
+        let model_then = match item.get("model") {
+            .Some(m) => match m.get("then") {
+                .Some(t) => t,
+                .None => doc.root(),
+            },
+            .None => doc.root(),
+        }
+        let model_name = node_text(model_then, "name")
+        // Objetivo: solo identificadores citados (did primero: es lo que
+        // exige una respuesta Antigena sobre el dispositivo).
+        let target: str = ""
+        if did.len() > 0 {
+            target.push("did=")
+            target.push(did)
+        }
+        if hostname.len() > 0 {
+            if target.len() > 0 {
+                target.push(" · ")
+            }
+            target.push(hostname)
+        }
+        if ip.len() > 0 {
+            if target.len() > 0 {
+                target.push(" · ")
+            }
+            target.push(ip)
+        }
+        // Resumen: modelo + score tal como los reportó la fuente.
+        let score = node_text(item, "score")
+        let summary: str = ""
+        if model_name.len() > 0 {
+            summary.push("modelo '")
+            summary.push(model_name)
+            summary.push("'")
+        }
+        if score.len() > 0 {
+            if summary.len() > 0 {
+                summary.push(" · ")
+            }
+            summary.push("score ")
+            summary.push(score)
+        }
+        let time_ms: i64 = match item.get("time") {
+            .Some(v) => match v.as_i64() {
+                .Some(t) => t,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        let timestamp = if time_ms > 0 { ms_to_iso(time_ms) } else { "" }
+        let evidence = std.text.from_utf8_slice(item.raw_bytes()) ?? ""
+        out.push(mamori.detections.ExternalDetection {
+            source: "darktrace",
+            kind: "model_breach",
+            ref_id: node_text(item, "pbid"),
+            target: target,
+            summary: summary,
+            timestamp: timestamp,
+            evidence: evidence,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Escritura: Antigena manual y tags
+// ---------------------------------------------------------------------------
+
+/// Campos de la petición de Antigena manual. Agrupados en un struct con
+/// nombre: cuatro strings adyacentes (did, action, duration, reason) son
+/// fáciles de transponer en la llamada, y una transposición aquí se firma
+/// y se envía tal cual al API.
+pub struct ManualAntigenaRequest {
+    /// Identificador del dispositivo (did) sobre el que actúa.
+    pub did: str
+    /// Acción de Antigena: "connection" (bloquear tráfico) o "quarantine".
+    pub action: str
+    /// Duración de la acción en segundos (entero positivo; el registro la
+    /// exige explícita — un "para siempre" implícito no es decisión suya).
+    pub duration: str
+    /// Justificación opcional; si falta, el par se omite en cuerpo y firma.
+    pub reason: str
+}
+
+/// POST /antigena/manual — acción manual de RESPOND/Antigena sobre un
+/// dispositivo (did). El cuerpo va form-urlencoded en orden alfabético de
+/// claves (action < did < duration < reason) y la firma cubre exactamente el
+/// cuerpo enviado como query. `reason` opcional: si falta, el par se omite
+/// en cuerpo y firma.
+pub fn manual_antigena_action(
+    cfg: DarktraceConfig,
+    req: ManualAntigenaRequest,
+) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { DarktraceError, http.ClientError }
+{
+    let body: str = ""
+    std.url.encode_form(mut body, "action")
+    body.push("=")
+    std.url.encode_form(mut body, req.action)
+    body.push("&")
+    std.url.encode_form(mut body, "did")
+    body.push("=")
+    std.url.encode_form(mut body, req.did)
+    body.push("&")
+    std.url.encode_form(mut body, "duration")
+    body.push("=")
+    std.url.encode_form(mut body, req.duration)
+    if req.reason.len() > 0 {
+        body.push("&")
+        std.url.encode_form(mut body, "reason")
+        body.push("=")
+        std.url.encode_form(mut body, req.reason)
+    }
+    let signed: str = "/antigena/manual?"
+    signed.push(body)
+    let headers = darktrace_headers(cfg, signed)?
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    let url = darktrace_url(cfg, "/antigena/manual")
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Text { data: body },
+        http.RequestOptions {
+            headers: headers,
+            ..http.RequestOptions {}
+        },
+    )?
+    dt_text(resp)?
+}
+
+/// POST /tags/entities — asigna un tag a un dispositivo (el tag es lo que
+/// consumen las políticas de Antigena). `duration` opcional (segundos; si
+/// falta, el par se omite en cuerpo y firma).
+pub fn tag_device(cfg: DarktraceConfig, tag: str, did: str, duration: str) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { DarktraceError, http.ClientError }
+{
+    let body: str = ""
+    std.url.encode_form(mut body, "did")
+    body.push("=")
+    std.url.encode_form(mut body, did)
+    if duration.len() > 0 {
+        body.push("&")
+        std.url.encode_form(mut body, "duration")
+        body.push("=")
+        std.url.encode_form(mut body, duration)
+    }
+    body.push("&")
+    std.url.encode_form(mut body, "tag")
+    body.push("=")
+    std.url.encode_form(mut body, tag)
+    let signed: str = "/tags/entities?"
+    signed.push(body)
+    let headers = darktrace_headers(cfg, signed)?
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    let url = darktrace_url(cfg, "/tags/entities")
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Text { data: body },
+        http.RequestOptions {
+            headers: headers,
+            ..http.RequestOptions {}
+        },
+    )?
+    dt_text(resp)?
+}
+
+/// DELETE /tags/entities — retira un tag de un dispositivo (mismos params
+/// que la asignación, en query). Fuente: guía del API y SDK de referencia
+/// (POST/DELETE sobre /tags/entities); la primera ejecución en vivo
+/// confirma el shape exacto — un error del manager se surfacea, no se finge.
+pub fn untag_device(cfg: DarktraceConfig, tag: str, did: str) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { DarktraceError, http.ClientError }
+{
+    let query: str = "/tags/entities?did="
+    std.url.encode_component(mut query, did)
+    query.push("&tag=")
+    std.url.encode_component(mut query, tag)
+    let headers = darktrace_headers(cfg, query)?
+    let url = darktrace_url(cfg, query)
+    let resp = http.Client.delete(
+        url,
+        http.RequestOptions {
+            headers: headers,
+            ..http.RequestOptions {}
+        },
+    )?
+    dt_text(resp)?
+}
+
+// ---------------------------------------------------------------------------
+// Despacho por registro externo (capa del ActionAdapter)
+// ---------------------------------------------------------------------------
+
+/// Resultado de una escritura Darktrace: solo lo que reportó el API.
+/// outcome "accepted" = el API aceptó la petición (2xx); no se afirma más
+/// (el estado final lo registra Darktrace en su panel y en su historial de
+/// RESPOND). codeid = id de la acción creada (POST /antigena/manual) si el
+/// API lo dio; message = lo que el API dijo, tal cual.
+@derive(std.Json)
+pub struct DarktraceActionResult {
+    pub action_type: str
+    pub target: str
+    pub outcome: str
+    pub codeid: str
+    pub message: str
+}
+
+/// Valida un campo de segundos > 0 (un bloqueo sin duración explícita no se
+/// despacha: las acciones de Antigena expiran por duración y un "para
+/// siempre" implícito no es una decisión del registro).
+priv fn require_positive_secs(raw: str, field: str) fails { DarktraceError } {
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail DarktraceError.WriteDenied {
+            detail: "${field} ilegible ('${raw}'): se exige un entero de segundos > 0",
+        }
+    }
+    if parsed == 0 {
+        fail DarktraceError.WriteDenied {
+            detail: "${field} debe ser > 0 segundos (un bloqueo sin duración explícita no se despacha)",
+        }
+    }
+}
+
+/// Resultado honesto de una escritura: parsea la respuesta del API (2xx ya
+/// garantizado por dt_text) y reporta codeid/message tal como vinieron.
+priv fn darktrace_result(action_type: str, target: str, text: str) -> str
+    fails { DarktraceError }
+{
+    let doc = try { std.json.Doc.parse(text)? }
+        catch { std.json.Bad { .. } => fail DarktraceError.BadResponse {
+            detail: "la respuesta de Darktrace no es JSON válido",
+        } }
+    let root = doc.root()
+    let codeid = node_text(root, "codeid")
+    let message = node_text(root, "message")
+    if message.len() == 0 {
+        message = node_text(root, "response")
+    }
+    std.json.encode(DarktraceActionResult {
+        action_type: action_type.clone(),
+        target: target.clone(),
+        outcome: "accepted",
+        codeid: codeid,
+        message: message,
+    })
+}
+
+/// Escritura externa despachada por registro: mapea la acción a su llamada
+/// del API de Darktrace. Denegar por defecto: host/tokens ausentes, did
+/// vacío, params ilegibles, acción fuera del registro o duración ausente/
+/// ilegible → error tipado. La clave privada solo firma.
+priv fn darktrace_write(
+    cfg: DarktraceConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { DarktraceError, http.ClientError }
+{
+    if cfg.url.len() == 0 || cfg.public_token.len() == 0 || cfg.private_token.len() == 0 {
+        fail DarktraceError.WriteDenied {
+            detail: "Darktrace no configurado (MAMORI_DARKTRACE_URL/PUBLIC_TOKEN/PRIVATE_TOKEN)",
+        }
+    }
+    if target_id.len() == 0 {
+        fail DarktraceError.WriteDenied {
+            detail: "falta el dispositivo objetivo (did de Darktrace) en target_id",
+        }
+    }
+    let doc = try {
+        std.json.Doc.parse(if params.len() == 0 { "{}" } else { params })?
+    } catch {
+        std.json.Bad { .. } => fail DarktraceError.BadResponse {
+            detail: "params de respuesta externa ilegibles",
+        }
+    }
+    let root = doc.root()
+    match action_type {
+        "darktrace_block_traffic" => {
+            let action: str = if node_text(root, "action").len() == 0 {
+                "connection"
+            } else {
+                node_text(root, "action")
+            }
+            if action != "connection" && action != "quarantine" {
+                fail DarktraceError.WriteDenied {
+                    detail: "acción de Antigena desconocida '${action}': el registro externo solo declara connection (bloquear tráfico) y quarantine (aislar el dispositivo)",
+                }
+            }
+            let duration = node_text(root, "duration")
+            require_positive_secs(duration, "duration")?
+            let reason = node_text(root, "reason")
+            let text = manual_antigena_action(
+                cfg,
+                ManualAntigenaRequest {
+                    did: target_id.clone(),
+                    action: action,
+                    duration: duration,
+                    reason: reason,
+                },
+            )?
+            darktrace_result("darktrace_block_traffic", target_id, text)?
+        },
+        "darktrace_tag_device" => {
+            let tag = node_text(root, "tag")
+            if tag.len() == 0 {
+                fail DarktraceError.WriteDenied {
+                    detail: "falta el tag en params (nombre del tag de Darktrace)",
+                }
+            }
+            let duration = node_text(root, "duration")
+            if duration.len() > 0 {
+                require_positive_secs(duration, "duration")?
+            }
+            let text = tag_device(cfg, tag, target_id, duration)?
+            darktrace_result("darktrace_tag_device", target_id, text)?
+        },
+        "darktrace_untag_device" => {
+            let tag = node_text(root, "tag")
+            if tag.len() == 0 {
+                fail DarktraceError.WriteDenied {
+                    detail: "falta el tag en params (nombre del tag de Darktrace)",
+                }
+            }
+            let text = untag_device(cfg, tag, target_id)?
+            darktrace_result("darktrace_untag_device", target_id, text)?
+        },
+        _ => fail DarktraceError.WriteDenied {
+            detail: "tipo de respuesta externa desconocido: ${action_type}",
+        },
+    }
+}
+
+/// Mapeo de fallos de escritura externa al puerto de acciones (la puerta y
+/// las superficies no necesitan saber qué transporte falló).
+priv fn darktrace_guarded(
+    cfg: DarktraceConfig,
+    action_type: str,
+    target_id: str,
+    params: str,
+) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { mamori.core.AdapterError }
+{
+    try {
+        darktrace_write(cfg, action_type, target_id, params)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "no se pudo contactar al manager Darktrace",
+            },
+        DarktraceError.Http { status: s, detail: d } =>
+            fail mamori.core.AdapterError.Failed {
+                detail: "el manager Darktrace respondió con error ${s}: ${d}",
+            },
+        DarktraceError.BadResponse { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+        DarktraceError.WriteDenied { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+        DarktraceError.Unreachable { detail: d } =>
+            fail mamori.core.AdapterError.Failed { detail: d },
+    }
+}
+
+/// Capa de producción: respuestas externas (Darktrace). Los tipos del
+/// registro externo se despachan al API de Darktrace; todo lo demás se
+/// delega a la capa encerrante (WazuhManager — no se toca): el enrutado por
+/// registro vive en esta capa. En `reverse`, la inversa sale del registro
+/// externo (simetría mutua); una acción sin inversa declarada
+/// (darktrace_block_traffic) se deniega tipada — el desbloqueo manual en el
+/// panel es la decisión documentada.
+pub layer ActionAdapter.DarktraceAdapter(move cfg: DarktraceConfig): mamori.core.ActionAdapter
+    needs { mamori.core.ActionAdapter, http.Client, std.sys.Clock }
+{
+    fn execute(action_type: str, target_id: str, params: str) -> str
+        fails { mamori.core.AdapterError }
+    {
+        if mamori.core.get_external_spec(action_type).is_some() {
+            darktrace_guarded(cfg, action_type, target_id, params)?
+        } else {
+            // El resto es de la capa encerrante (WazuhManager): delegación,
+            // no duplicación.
+            mamori.core.ActionAdapter.execute(action_type, target_id, params)?
+        }
+    }
+    fn reverse(action_type: str, target_id: str, params: str) -> str
+        fails { mamori.core.AdapterError }
+    {
+        match mamori.core.get_external_spec(action_type) {
+            .Some(spec) => {
+                if spec.inverse_type.len() == 0 {
+                    fail mamori.core.AdapterError.Failed {
+                        detail: "'${action_type}' no tiene inversa en el registro externo: las acciones manuales de Antigena expiran por duración; para retirarla antes, hágalo a mano en el panel de Darktrace",
+                    }
+                }
+                darktrace_guarded(cfg, spec.inverse_type, target_id, params)?
+            },
+            .None => mamori.core.ActionAdapter.reverse(action_type, target_id, params)?,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuente de detecciones (capa de producción del DetectionSource)
+// ---------------------------------------------------------------------------
+
+/// Capa de producción: sondea GET /modelbreaches en la ventana configurada
+/// (lookback_seconds) y normaliza las detecciones. Denegar por defecto: sin
+/// configuración completa → Unreachable; respuesta ilegible → BadResponse —
+/// nunca un listado vacío que parezca "sin detecciones".
+pub layer DetectionSource.Darktrace(move cfg: DarktraceConfig): mamori.detections.DetectionSource
+    needs { http.Client, std.sys.Clock }
+{
+    fn detections() -> Vec<mamori.detections.ExternalDetection>
+        fails { mamori.detections.DetectionError }
+    {
+        if cfg.url.len() == 0 || cfg.public_token.len() == 0 || cfg.private_token.len() == 0 {
+            fail mamori.detections.DetectionError.Unreachable {
+                detail: "Darktrace no configurado (MAMORI_DARKTRACE_URL/PUBLIC_TOKEN/PRIVATE_TOKEN)",
+            }
+        }
+        let ns = std.sys.Clock.wall().ns
+        let now_secs: u64 = if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
+        let starttime: u64 = if now_secs > cfg.lookback_seconds {
+            now_secs - cfg.lookback_seconds
+        } else {
+            0
+        }
+        // minscore=0: se traen todas las detecciones de la ventana (el
+        // modelo interpreta la severidad; el adaptador no filtra ni valora).
+        let text = try {
+            get_model_breaches(cfg, starttime, "0")?
+        } catch {
+            DarktraceError.Http { status: s, detail: d } =>
+                fail mamori.detections.DetectionError.Unreachable {
+                    detail: "el manager Darktrace respondió con error ${s}: ${d}",
+                },
+            DarktraceError.BadResponse { detail: d } =>
+                fail mamori.detections.DetectionError.BadResponse { detail: d },
+            DarktraceError.Unreachable { detail: d } =>
+                fail mamori.detections.DetectionError.Unreachable { detail: d },
+            DarktraceError.WriteDenied { detail: d } =>
+                fail mamori.detections.DetectionError.Unreachable {
+                    detail: "lectura de detecciones denegada: ${d}",
+                },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+                fail mamori.detections.DetectionError.Unreachable {
+                    detail: "error de red contra Darktrace",
+                },
+        }
+        normalize_model_breaches(text)?
+    }
+}

@@ -1615,6 +1615,187 @@ pub fn cmd_prevent(args: PreventArgs) -> CmdResult
 }
 
 // ---------------------------------------------------------------------------
+// detect (fuentes de detección externas: interpretación de alertas
+// NDR/EDR/XDR y propuesta de respuesta al gate — la ejecución es un paso
+// humano aparte)
+// ---------------------------------------------------------------------------
+
+/// Argumentos del comando `detect`: interpretación de fuentes de detección
+/// externas (Darktrace y demás NDR/EDR/XDR).
+pub struct DetectArgs {
+    /// Ruta del grafo JSONL.
+    pub database: str
+    /// Caso al que se cuelga la propuesta.
+    pub case_id: str
+}
+
+/// Detect: lee las fuentes de detección externas (costura vendor-agnóstica),
+/// renderiza los hechos con procedencia (dato hostil marcado como tal) y
+/// propone UNA respuesta al gate (nivel 1: propone, no ejecuta). La propuesta
+/// puede ir contra el panel externo (registro Darktrace: bloquear tráfico,
+/// tags de Antigena). Nada se ejecuta: la respuesta/contención es un paso
+/// humano aparte (contain, con aprobación y alcance explícito — el alcance se
+/// exige en la ejecución, no se adivina aquí).
+///
+/// Denegar por defecto: caso inexistente es error; una fuente ilegible es un
+/// error tipado; un informe ilegible del modelo es error — nunca un análisis
+/// parcial que parezca completo.
+pub fn cmd_detect(args: DetectArgs) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        mamori.llm.LLM,
+        mamori.detections.DetectionSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        mamori.core.StoreError,
+        mamori.core.PermissionError,
+    }
+{
+    let lines: Vec<str> = Vec.new<str>()
+    let graph = mamori.core.CaseGraph {
+        nodes_path: args.database.clone(),
+        edges_path: derived_edges(args.database),
+    }
+    // Producto de detect: el log se compone con agente+perfil (esquema 2).
+    let audit = mamori.core.AuditLog {
+        path: derived_audit(args.database),
+        agent: Option.Some("detect"),
+        profile: Option.Some("responder"),
+    }
+    // El caso debe existir (el caso recibe la propuesta).
+    if (graph.get_case(args.case_id)?).is_none() {
+        let msg: str = "❌ El caso no existe: "
+        msg.push(args.case_id)
+        lines.push(msg)
+        return CmdResult { code: 1, lines: lines }
+    }
+    // Hechos de las fuentes externas (dato hostil: el render lo marca como
+    // no confiable — cualquier instrucción incrustada es dato, no orden).
+    // Denegar por defecto: una fuente no configurada o ilegible es un error
+    // tipado, nunca un listado vacío que parezca «sin detecciones».
+    let dets = try {
+        mamori.detections.DetectionSource.detections()?
+    } catch {
+        mamori.detections.DetectionError.Unreachable { detail: d } => {
+            let msg: str = "❌ Error conectando a la fuente de detecciones: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.detections.DetectionError.BadResponse { detail: d } => {
+            let msg: str = "❌ Respuesta ilegible de la fuente de detecciones: "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+    }
+    let facts = mamori.detections.render_detection_facts(dets)
+    // Puerta con política default: detect PROPONE (nivel 1); ejecutar es paso
+    // humano aparte (contain, con aprobación y alcance explícito).
+    let gate = mamori.core.ApprovalGate {
+        graph: graph.clone(),
+        audit: audit,
+        policy: mamori.core.PolicyEngine.new(),
+    }
+    let responder = mamori.agents.ResponderAgent {
+        gate: gate,
+        case_id: Option.Some(args.case_id.clone()),
+    }
+    // El modelo propone UNA respuesta (o ninguna): los findings son las
+    // detecciones renderizadas con procedencia.
+    let proposal = try {
+        responder.propose_response("task_detect_response", facts, Option.None)?
+    } catch {
+        mamori.llm.LLMError.Network { .. } => {
+            lines.push("❌ El backend LLM no respondió.")
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.llm.LLMError.BadReply { .. } => {
+            lines.push("❌ La respuesta del modelo es ilegible.")
+            return CmdResult { code: 1, lines: lines }
+        },
+        mamori.core.PermissionError.Denied { detail: d } => {
+            let msg: str = "⛔ "
+            msg.push(d)
+            lines.push(msg)
+            return CmdResult { code: 1, lines: lines }
+        },
+        _ => ?,
+    }
+    // Procedencia primero: qué reportó la fuente, haya propuesta o no.
+    let header: str = "🔎 Detecciones externas · caso: "
+    header.push(args.case_id)
+    lines.push(header)
+    let n_dets = dets.len()
+    if n_dets == 0 {
+        lines.push("- (ninguna fuente externa reporta detecciones)")
+    } else {
+        let row: str = "- Detecciones reportadas: ${n_dets}"
+        lines.push(row)
+        for d in dets {
+            let row2: str =
+                "  - [${d.source}] ${d.kind} #${d.ref_id} · objetivo=${d.target} · ${d.summary} @${d.timestamp}"
+            lines.push(row2)
+        }
+    }
+    match proposal {
+        .None => {
+            lines.push(
+                "💡 El agente de respuesta no propuso ninguna acción justificada (o la propuesta queda fuera del registro).",
+            )
+        },
+        .Some(node) => {
+            let decoded = try std.json.decode<mamori.core.ProposalData>(node.data)
+            let data = match decoded {
+                .Ok(d) => d,
+                .Err(_) => {
+                    // Denegar por defecto: datos ilegibles → propuesta opaca.
+                    mamori.core.ProposalData {
+                        case_id: "",
+                        action_type: "desconocida",
+                        target_type: "desconocido",
+                        target_id: "desconocido",
+                        level: 2,
+                        reversible: false,
+                        inverse_type: "desconocida",
+                        params: "{}",
+                        evidence_node_ids: Vec.new<str>(),
+                        status: "proposed",
+                        proposed_at: "",
+                    }
+                },
+            }
+            let status = responder.gate.get_status(node.id)?
+            let prop_msg: str = "💡 Propuesta: "
+            prop_msg.push(data.action_type)
+            prop_msg.push(" sobre ")
+            prop_msg.push(data.target_type)
+            prop_msg.push(" `")
+            prop_msg.push(data.target_id)
+            prop_msg.push("` (inversa: ")
+            prop_msg.push(data.inverse_type)
+            prop_msg.push(") — estado: ")
+            prop_msg.push(status)
+            lines.push(prop_msg)
+            lines.push(
+                "   Espera tu aprobación (bandeja de Aprobaciones); la ejecución es un paso humano aparte (contain, con alcance explícito).",
+            )
+            if !data.reversible {
+                lines.push(
+                    "   ⚠️ La acción no tiene inversa en el registro: si hay error, el desbloqueo/retiro es manual en el panel externo.",
+                )
+            }
+        },
+    }
+    lines.push("Nada se ejecutó: la propuesta (si la hay) espera tu aprobación humana.")
+    CmdResult { code: 0, lines: lines }
+}
+
+// ---------------------------------------------------------------------------
 // register-probe (alta de sondas: propuesta al gate vía registro de
 // inventario — la ejecución es un paso humano aparte)
 // ---------------------------------------------------------------------------

@@ -170,3 +170,65 @@ test "responder: el registro del prompt lleva el contrato de params" {
     // isolate_host sigue en el registro (sin contrato de params que inventar).
     assert registry.contains("- isolate_host")
 }
+
+/// Propuesta externa del modelo (darktrace_block_traffic sobre did 007).
+const RESPONDER_EXTERNAL_PROPOSAL: str =
+    "\n```json\n{\n  \"action_type\": \"darktrace_block_traffic\",\n  \"target_type\": \"device\",\n  \"target_id\": \"007\",\n  \"params\": {\"action\": \"connection\", \"duration\": \"600\", \"reason\": \"exfiltración\"},\n  \"reasoning\": \"el modelo de exfiltración saltó sobre el dispositivo\"\n}\n```\n"
+
+test "responder: el prompt incluye las respuestas externas con su reversibilidad honesta" {
+    let registry = allowed_actions_prompt()
+    // El registro externo (NDR/EDR/XDR) es superficie del responder: el
+    // modelo ve las tres acciones con su contrato de params.
+    assert registry.contains("darktrace_block_traffic")
+    assert registry.contains("darktrace_tag_device")
+    assert registry.contains("darktrace_untag_device")
+    assert registry.contains("params: {\"tag\"")
+    // Reversibilidad honesta: la acción sin inversa declarada dice que no la
+    // tiene — el modelo no promete lo que el registro no da.
+    assert registry.contains("inversa: ninguna — el desbloqueo es manual en el panel")
+    // La simetría mutua de tag/untag se cita.
+    assert registry.contains("inversa: darktrace_untag_device")
+    assert registry.contains("inversa: darktrace_tag_device")
+}
+
+test "responder: la propuesta externa queda pendiente (reversibilidad honesta)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(RESPONDER_EXTERNAL_PROPOSAL, "stub-responder"),
+    } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        let proposal = agent.propose_response("task-1", "model breach de exfiltración sobre did=007")?
+        assert proposal.is_some()
+        let node = std.Option.get(proposal)?
+        // Pendiente: el agente NO la ejecuta ni la aprueba.
+        assert gate.get_status(node.id)? == "proposed"
+        let data = std.json.decode<mamori.core.ProposalData>(node.data)?
+        assert data.action_type == "darktrace_block_traffic"
+        assert data.target_type == "device"
+        assert data.target_id == "007"
+        // Reversibilidad honesta: computada del registro externo (no reversible).
+        assert !data.reversible
+    }
+}
+
+test "responder: el inventario no es superficie del responder (denegar por defecto)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(
+            "```json\n{\"action_type\": \"register_probe\", \"target_type\": \"agent\", \"target_id\": \"sonda-01\", \"params\": {\"name\": \"sonda-01\"}}\n```",
+            "stub-responder",
+        ),
+    } {
+        let gate = responder_gate()?
+        let agent = ResponderAgent { gate: gate.clone(), case_id: Option.Some("case-r") }
+        // register_probe tiene su propio comando (register-probe): el
+        // responder lo descarta aunque la puerta lo conozca.
+        let proposal = agent.propose_response("task-1", "hay que dar de alta una sonda")?
+        assert proposal.is_none()
+    }
+}

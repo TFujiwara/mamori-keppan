@@ -124,3 +124,56 @@ test "action: las acciones sobre agente declaran el contrato de params" {
     let yara = std.Option.get(get_action_spec("yara_scan"))?
     assert yara.params_hint.len() == 0
 }
+
+test "action: el registro externo declara la reversibilidad por tipo" {
+    // darktrace_block_traffic: no reversible a declaración — las acciones
+    // manuales de Antigena expiran por duración y retirarla antes exige el
+    // codeid (que solo existe tras ejecutar): revert se deniega tipado y el
+    // desbloqueo es manual en el panel (decisión humana documentada).
+    let block = std.Option.get(get_external_spec("darktrace_block_traffic"))?
+    assert !block.reversible
+    assert block.inverse_type == ""
+    assert block.target_type == "device"
+    // tag ↔ untag: simetría mutua (misma disciplina que contención e inventario).
+    let tag = std.Option.get(get_external_spec("darktrace_tag_device"))?
+    assert tag.reversible
+    assert tag.inverse_type == "darktrace_untag_device"
+    let untag = std.Option.get(get_external_spec("darktrace_untag_device"))?
+    assert untag.reversible
+    assert untag.inverse_type == "darktrace_tag_device"
+    // Desconocidos: denegar por defecto; los de contención no son externos.
+    assert !is_known_external("delete_everything")
+    assert !is_known_external("isolate_host")
+    assert !is_known_external("")
+}
+
+test "action: is_external_reversible exige declaración y simetría mutua" {
+    assert is_external_reversible("darktrace_tag_device")
+    assert is_external_reversible("darktrace_untag_device")
+    // Declarada no reversible: ninguna simetría la rescata.
+    assert !is_external_reversible("darktrace_block_traffic")
+    assert !is_external_reversible("delete_everything")
+    // Lectura unificada de reversibilidad en las tres tablas.
+    assert is_action_reversible("isolate_host")
+    assert is_action_reversible("register_probe")
+    assert is_action_reversible("darktrace_tag_device")
+    assert !is_action_reversible("darktrace_block_traffic")
+}
+
+test "action: la puerta unifica las tres tablas y el registro externo es completo" {
+    let gs = std.Option.get(get_gate_spec("darktrace_block_traffic"))?
+    assert gs.action_type == "darktrace_block_traffic"
+    assert gs.target_type == "device"
+    assert gs.inverse_type == ""
+    // Contención e inventario siguen resolviendo por la puerta.
+    assert get_gate_spec("isolate_host").is_some()
+    assert get_gate_spec("register_probe").is_some()
+    // Fuera de las tres tablas: denegar por defecto.
+    assert get_gate_spec("delete_everything").is_none()
+    // Registro externo completo, en orden de declaración.
+    let all = all_external_specs()
+    assert all.len() == 3u64
+    assert all[0].action_type == "darktrace_block_traffic"
+    assert all[1].action_type == "darktrace_tag_device"
+    assert all[2].action_type == "darktrace_untag_device"
+}

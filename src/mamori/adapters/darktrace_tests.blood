@@ -1,0 +1,744 @@
+/// Tests del adaptador Darktrace: wire (firma HMAC-SHA1, bodies form,
+/// queries), normalización de detecciones, despacho por registro externo y
+/// stacking con la capa WazuhManager.
+///
+/// Los KAT de firma se calcularon contra una implementación de referencia
+/// independiente (python hmac/hashlib con la misma clave pública/privada de
+/// prueba): la firma viaja clavada al byte. Clock.Fixed deja el wall clock en
+/// el epoch → stamp "19700101T000000" (determinista).
+namespace mamori.adapters.darktrace
+
+/// Config de prueba (tokens de KAT; host sin barra final).
+priv fn cfg_test() -> DarktraceConfig {
+    DarktraceConfig {
+        url: "https://dt.test",
+        public_token: "test_public",
+        private_token: "private_test",
+        ..DarktraceConfig {
+            url: "https://dt.test",
+            public_token: "test_public",
+            private_token: "private_test",
+        }
+    }
+}
+
+/// Config vacía (denegar por defecto: sin URL/tokens no hay lecturas ni
+/// escrituras).
+priv fn cfg_empty() -> DarktraceConfig {
+    DarktraceConfig {
+        url: "",
+        public_token: "",
+        private_token: "",
+        ..DarktraceConfig {
+            url: "",
+            public_token: "",
+            private_token: "",
+        }
+    }
+}
+
+/// Valor de un header de la respuesta de darktrace_headers.
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    let out: str = ""
+    for h in headers {
+        if h.0 == name {
+            out = h.1.clone()
+        }
+    }
+    out
+}
+
+/// Valor de un header de una petición registrada por el stub.
+priv fn req_header(req: http.ClientRequest, name: str) -> str {
+    match http.ClientHeaders.get(req.headers, name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuración
+// ---------------------------------------------------------------------------
+
+test "darktrace: la configuración lee el entorno (defaults documentados)" {
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("MAMORI_DARKTRACE_URL", "https://dt.test"),
+            ("MAMORI_DARKTRACE_PUBLIC_TOKEN", "pub"),
+            ("MAMORI_DARKTRACE_PRIVATE_TOKEN", "priv"),
+            ("MAMORI_DARKTRACE_LOOKBACK", "3600"),
+        ])?),
+    } {
+        let cfg = darktrace_config_from_env()
+        assert cfg.url == "https://dt.test"
+        assert cfg.public_token == "pub"
+        assert cfg.private_token == "priv"
+        assert cfg.lookback_seconds == 3600u64
+    }
+    // Sin entorno: configuración vacía (las capas fallan tipadas — nunca una
+    // fuente inventada) y ventana de 24 h.
+    provide { std.sys.Env.Empty } {
+        let cfg = darktrace_config_from_env()
+        assert cfg.url == ""
+        assert cfg.public_token == ""
+        assert cfg.private_token == ""
+        assert cfg.lookback_seconds == 86_400u64
+    }
+    // Lookback ilegible: default documentado (no se adivina otro).
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([("MAMORI_DARKTRACE_LOOKBACK", "abc")])?),
+    } {
+        let cfg = darktrace_config_from_env()
+        assert cfg.lookback_seconds == 86_400u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firma (KAT al byte)
+// ---------------------------------------------------------------------------
+
+test "darktrace: la firma HMAC-SHA1 casa con el KAT (stamp de Clock.Fixed)" {
+    provide { std.sys.Clock.Fixed } {
+        let headers = darktrace_headers(cfg_test(), "/modelbreaches?minscore=0&starttime=1700000000")?
+        assert headers.len() == 3u64
+        assert header_of(headers, "DTAPI-Token") == "test_public"
+        // Stamp UTC %Y%m%dT%H%M%S del reloj (epoch en Clock.Fixed).
+        assert header_of(headers, "DTAPI-Date") == "19700101T000000"
+        // KAT: HMAC-SHA1 de "{ruta}\n{public}\n{stamp}" con la clave privada,
+        // hex minúsculas (implementación de referencia independiente).
+        assert header_of(headers, "DTAPI-Signature") == "9ab025612266d344b8f80a965ae6c1b16c3cc764"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lectura: GET /modelbreaches
+// ---------------------------------------------------------------------------
+
+test "darktrace: get_model_breaches consulta la ruta exacta firmada" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/modelbreaches" },
+                    200,
+                    "[]",
+                ),
+            ],
+        }),
+    } {
+        let out = get_model_breaches(cfg_test(), 1_700_000_000, "0")?
+        assert out == "[]"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0].clone()
+        assert req.method == http.Method.Get
+        // Query en orden alfabético de parámetros (minscore < starttime).
+        assert req.url == "https://dt.test/modelbreaches?minscore=0&starttime=1700000000"
+        assert req_header(req, "DTAPI-Token") == "test_public"
+        assert req_header(req, "DTAPI-Date") == "19700101T000000"
+        // KAT de la firma de la query exacta enviada.
+        assert req_header(req, "DTAPI-Signature") == "9ab025612266d344b8f80a965ae6c1b16c3cc764"
+    }
+}
+
+test "darktrace: status no-2xx es DarktraceError.Http" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/modelbreaches" },
+                    500,
+                    "server error",
+                ),
+            ],
+        }),
+    } {
+        let outcome = try {
+            get_model_breaches(cfg_test(), 0, "0")?
+            "ok"
+        } catch {
+            DarktraceError.Http { .. } => "http",
+            _ => ?,
+        }
+        assert outcome == "http"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalización de detecciones (dato hostil)
+// ---------------------------------------------------------------------------
+
+test "darktrace: normalize_model_breaches normaliza con procedencia" {
+    let text =
+        "[{\"pbid\": \"pb-1\", \"time\": 1704067200000, \"score\": 85, \"device\": {\"did\": \"007\", \"hostname\": \"prod-web\", \"ip\": \"10.0.0.5\", \"macaddress\": \"aa:bb:cc:dd:ee:ff\"}, \"model\": {\"then\": {\"name\": \"Data Exfiltration\", \"pid\": \"m-1\", \"priority\": 9}}}]"
+    let dets = normalize_model_breaches(text)?
+    assert dets.len() == 1u64
+    let d = dets[0].clone()
+    assert d.source == "darktrace"
+    assert d.kind == "model_breach"
+    assert d.ref_id == "pb-1"
+    // Objetivo: solo identificadores citados por la fuente (did primero).
+    assert d.target.contains("did=007")
+    assert d.target.contains("prod-web")
+    assert d.target.contains("10.0.0.5")
+    // Resumen: modelo + score tal como los reportó la fuente.
+    assert d.summary.contains("Data Exfiltration")
+    assert d.summary.contains("85")
+    // epoch ms → UTC ISO 8601 (1704067200000 = 2024-01-01T00:00:00Z).
+    assert d.timestamp == "2024-01-01T00:00:00Z"
+    // Evidencia: el JSON crudo de la detección.
+    assert d.evidence.contains("pb-1")
+}
+
+test "darktrace: normalize no inventa identidad (campos ausentes quedan vacíos)" {
+    let dets = normalize_model_breaches("[{\"pbid\": \"pb-2\"}]")?
+    assert dets.len() == 1u64
+    let d = dets[0].clone()
+    assert d.ref_id == "pb-2"
+    assert d.target == ""
+    assert d.summary == ""
+    assert d.timestamp == ""
+}
+
+test "darktrace: normalize deniega por defecto (JSON roto o root no-array)" {
+    let bad_json = try {
+        normalize_model_breaches("no-es-json")?
+        "ok"
+    } catch {
+        mamori.detections.DetectionError.BadResponse { .. } => "bad",
+        _ => ?,
+    }
+    assert bad_json == "bad"
+    let not_array = try {
+        normalize_model_breaches("{\"a\": 1}")?
+        "ok"
+    } catch {
+        mamori.detections.DetectionError.BadResponse { .. } => "bad",
+        _ => ?,
+    }
+    assert not_array == "bad"
+}
+
+// ---------------------------------------------------------------------------
+// Escritura: Antigena manual y tags (wire firmado)
+// ---------------------------------------------------------------------------
+
+test "darktrace: manual_antigena_action envía el form firmado exactamente" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/antigena/manual" },
+                    200,
+                    "{\"codeid\": \"C-1\", \"message\": \"accepted\"}",
+                ),
+            ],
+        }),
+    } {
+        let out = manual_antigena_action(
+            cfg_test(),
+            ManualAntigenaRequest {
+                did: "007",
+                action: "connection",
+                duration: "600",
+                reason: "manual test",
+            },
+        )?
+        assert out == "{\"codeid\": \"C-1\", \"message\": \"accepted\"}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0].clone()
+        assert req.method == http.Method.Post
+        assert req.url == "https://dt.test/antigena/manual"
+        // Body form-urlencoded, claves en orden alfabético; la firma cubre
+        // exactamente el cuerpo enviado como query (un cuerpo JSON fallaría
+        // con API INVALID SIGNATURE).
+        let body = match req.body {
+            http.ClientBody.Text { data } => data,
+            _ => "",
+        }
+        assert body == "action=connection&did=007&duration=600&reason=manual+test"
+        assert req_header(req, "Content-Type") == "application/x-www-form-urlencoded"
+        // KAT de la firma del body exacto enviado.
+        assert req_header(req, "DTAPI-Signature") == "d648d4356278188e7142750f7ec0fa666499d278"
+    }
+}
+
+test "darktrace: manual_antigena_action omite reason ausente (cuerpo y firma)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/antigena/manual" },
+                    200,
+                    "{}",
+                ),
+            ],
+        }),
+    } {
+        manual_antigena_action(
+            cfg_test(),
+            ManualAntigenaRequest { did: "007", action: "quarantine", duration: "60", reason: "" },
+        )?
+        let reqs = http.ClientStubCtrl.requests()
+        let req = reqs[0].clone()
+        let body = match req.body {
+            http.ClientBody.Text { data } => data,
+            _ => "",
+        }
+        assert body == "action=quarantine&did=007&duration=60"
+        // reason ausente → el par se omite en cuerpo y firma.
+        assert req_header(req, "DTAPI-Date") == "19700101T000000"
+    }
+}
+
+test "darktrace: tag_device envía el form firmado (duration opcional)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/tags/entities" },
+                    200,
+                    "{}",
+                ),
+            ],
+        }),
+    } {
+        tag_device(cfg_test(), "Active Threat", "007", "")?
+        let reqs = http.ClientStubCtrl.requests()
+        let req = reqs[0].clone()
+        assert req.method == http.Method.Post
+        assert req.url == "https://dt.test/tags/entities"
+        let body = match req.body {
+            http.ClientBody.Text { data } => data,
+            _ => "",
+        }
+        // duration ausente → el par se omite (did, tag).
+        assert body == "did=007&tag=Active+Threat"
+        // KAT de la firma del body exacto enviado.
+        assert req_header(req, "DTAPI-Signature") == "63fdb7debae45327f8a8e1850e036ee52855b77b"
+    }
+}
+
+test "darktrace: untag_device borra el tag con la query firmada (reversible de verdad)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Delete,
+                    http.StubMatch.Exact { path: "/tags/entities" },
+                    200,
+                    "{}",
+                ),
+            ],
+        }),
+    } {
+        untag_device(cfg_test(), "Active Threat", "007")?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0].clone()
+        assert req.method == http.Method.Delete
+        // DELETE sin body: la query viaja firmada tal como se envía (component
+        // percent-encoding: espacio → %20).
+        assert req.url == "https://dt.test/tags/entities?did=007&tag=Active%20Threat"
+        // KAT de la firma de la query exacta.
+        assert req_header(req, "DTAPI-Signature") == "83cd2ca067db98a3b386cab59e91e6af9dcb4901"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuente de detecciones (capa de producción)
+// ---------------------------------------------------------------------------
+
+test "darktrace: la fuente sin configuración falla Unreachable (denegar por defecto)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        DetectionSource.Darktrace(cfg_empty()),
+    } {
+        let outcome = try {
+            mamori.detections.DetectionSource.detections()?
+            "ok"
+        } catch {
+            mamori.detections.DetectionError.Unreachable { .. } => "unreachable",
+            mamori.detections.DetectionError.BadResponse { .. } => "bad",
+        }
+        assert outcome == "unreachable"
+    }
+}
+
+test "darktrace: la fuente trae las detecciones de la ventana (Clock.Fixed → starttime 0)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/modelbreaches" },
+                    200,
+                    "[{\"pbid\": \"pb-9\", \"score\": 50, \"device\": {\"did\": \"009\"}}]",
+                ),
+            ],
+        }),
+        DetectionSource.Darktrace(cfg_test()),
+    } {
+        let dets = mamori.detections.DetectionSource.detections()?
+        assert dets.len() == 1u64
+        assert dets[0].clone().ref_id == "pb-9"
+        assert dets[0].clone().target.contains("did=009")
+        // minscore=0: todas las detecciones de la ventana (el modelo interpreta
+        // la severidad; el adaptador no filtra ni valora).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].clone().url == "https://dt.test/modelbreaches?minscore=0&starttime=0"
+    }
+}
+
+test "darktrace: la fuente traduce errores del manager a DetectionError" {
+    // status no-2xx → Unreachable (nunca un vacío que parezca «sin detecciones»).
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/modelbreaches" },
+                    503,
+                    "unavailable",
+                ),
+            ],
+        }),
+        DetectionSource.Darktrace(cfg_test()),
+    } {
+        let outcome = try {
+            mamori.detections.DetectionSource.detections()?
+            "ok"
+        } catch {
+            mamori.detections.DetectionError.Unreachable { .. } => "unreachable",
+            mamori.detections.DetectionError.BadResponse { .. } => "bad",
+        }
+        assert outcome == "unreachable"
+    }
+    // JSON ilegible → BadResponse.
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Get,
+                    http.StubMatch.Exact { path: "/modelbreaches" },
+                    200,
+                    "no-es-json",
+                ),
+            ],
+        }),
+        DetectionSource.Darktrace(cfg_test()),
+    } {
+        let outcome = try {
+            mamori.detections.DetectionSource.detections()?
+            "ok"
+        } catch {
+            mamori.detections.DetectionError.Unreachable { .. } => "unreachable",
+            mamori.detections.DetectionError.BadResponse { .. } => "bad",
+        }
+        assert outcome == "bad"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Despacho por registro externo
+// ---------------------------------------------------------------------------
+
+test "darktrace: block_traffic despacha POST /antigena/manual y reporta lo que dijo el API" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/antigena/manual" },
+                    200,
+                    "{\"codeid\": \"C-77\", \"message\": \"accepted\"}",
+                ),
+            ],
+        }),
+    } {
+        let params =
+            "{\"action\": \"connection\", \"duration\": \"600\", \"reason\": \"exfiltración\"}"
+        let out = darktrace_write(cfg_test(), "darktrace_block_traffic", "007", params)?
+        let result = match try std.json.decode<DarktraceActionResult>(out) {
+            .Ok(r) => r,
+            .Err(_) => DarktraceActionResult {
+                action_type: "",
+                target: "",
+                outcome: "",
+                codeid: "",
+                message: "",
+            },
+        }
+        assert result.action_type == "darktrace_block_traffic"
+        assert result.target == "007"
+        // Outcome honesto: el API aceptó la petición (2xx); no se afirma más.
+        assert result.outcome == "accepted"
+        assert result.codeid == "C-77"
+        assert result.message == "accepted"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].clone().url == "https://dt.test/antigena/manual"
+    }
+}
+
+test "darktrace: tag/untag despachan por registro (wire de tags)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/tags/entities" },
+                    200,
+                    "{}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Delete,
+                    http.StubMatch.Exact { path: "/tags/entities" },
+                    200,
+                    "{}",
+                ),
+            ],
+        }),
+    } {
+        let tagged = darktrace_write(cfg_test(), "darktrace_tag_device", "007", "{\"tag\": \"Active Threat\"}")?
+        let r1 = match try std.json.decode<DarktraceActionResult>(tagged) {
+            .Ok(r) => r,
+            .Err(_) => DarktraceActionResult {
+                action_type: "",
+                target: "",
+                outcome: "",
+                codeid: "",
+                message: "",
+            },
+        }
+        assert r1.action_type == "darktrace_tag_device"
+        assert r1.outcome == "accepted"
+        let untagged =
+            darktrace_write(cfg_test(), "darktrace_untag_device", "007", "{\"tag\": \"Active Threat\"}")?
+        let r2 = match try std.json.decode<DarktraceActionResult>(untagged) {
+            .Ok(r) => r,
+            .Err(_) => DarktraceActionResult {
+                action_type: "",
+                target: "",
+                outcome: "",
+                codeid: "",
+                message: "",
+            },
+        }
+        assert r2.action_type == "darktrace_untag_device"
+        assert r2.outcome == "accepted"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].clone().method == http.Method.Post
+        assert reqs[1].clone().method == http.Method.Delete
+    }
+}
+
+test "darktrace: la escritura externa deniega por defecto (datos faltantes o registro)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // Sin configuración (host/tokens ausentes): WriteDenied.
+        let unconfigured = try {
+            darktrace_write(cfg_empty(), "darktrace_block_traffic", "007", "{}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert unconfigured == "denegado"
+        // did vacío: no se adivina el objetivo.
+        let no_did = try {
+            darktrace_write(cfg_test(), "darktrace_block_traffic", "", "{}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert no_did == "denegado"
+        // duration 0: un bloqueo sin duración explícita no se despacha.
+        let zero = try {
+            darktrace_write(cfg_test(), "darktrace_block_traffic", "007", "{\"duration\": \"0\"}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert zero == "denegado"
+        // duration ilegible.
+        let bad_duration = try {
+            darktrace_write(cfg_test(), "darktrace_block_traffic", "007", "{\"duration\": \"abc\"}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert bad_duration == "denegado"
+        // Acción de Antigena desconocida.
+        let bad_action = try {
+            darktrace_write(cfg_test(), "darktrace_block_traffic", "007", "{\"action\": \"borrar_todo\", \"duration\": \"600\"}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert bad_action == "denegado"
+        // tag sin tag en params.
+        let no_tag = try {
+            darktrace_write(cfg_test(), "darktrace_tag_device", "007", "{}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert no_tag == "denegado"
+        // Tipo fuera del registro externo.
+        let unknown = try {
+            darktrace_write(cfg_test(), "borrar_ledger", "007", "{}")?
+            "ok"
+        } catch {
+            DarktraceError.WriteDenied { .. } => "denegado",
+            _ => ?,
+        }
+        assert unknown == "denegado"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stacking: DarktraceAdapter envuelve a WazuhManager (enrutado por registro)
+// ---------------------------------------------------------------------------
+
+/// Config Wazuh de prueba (para la capa encerrante del stacking).
+priv fn wazuh_cfg_test() -> mamori.adapters.wazuh.WazuhConfig {
+    mamori.adapters.wazuh.WazuhConfig {
+        host: "wazuh.local",
+        ..mamori.adapters.wazuh.WazuhConfig { host: "wazuh.local" }
+    }
+}
+
+/// Config de active-response de prueba: forward con defaults stock.
+priv fn ar_test() -> mamori.adapters.wazuh.ActiveResponseConfig {
+    mamori.adapters.wazuh.ActiveResponseConfig {
+        isolate: "host-isolation",
+        unisolate: "",
+        block: "firewall-drop",
+        unblock: "",
+        disable_account: "disable-account",
+        enable_account: "",
+    }
+}
+
+test "darktrace: el adaptador enruta por registro y delega el resto (stacking)" {
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/antigena/manual" },
+                    200,
+                    "{\"codeid\": \"C-1\"}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Delete,
+                    http.StubMatch.Exact { path: "/tags/entities" },
+                    200,
+                    "{}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/security/user/auth" },
+                    200,
+                    "{\"data\": {\"token\": \"T\"}}",
+                ),
+                http.StubRoute.text(
+                    http.Method.Put,
+                    http.StubMatch.Exact { path: "/active-response" },
+                    200,
+                    "{\"message\": \"ok\"}",
+                ),
+            ],
+        }),
+        // Capa encerrante (Wazuh, sin cambios) + envolvente (Darktrace): el
+        // enrutado por registro vive en la capa envolvente.
+        mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg_test(), ar_test()),
+        ActionAdapter.DarktraceAdapter(cfg_test()),
+    } {
+        // Tipo externo: enruta a Darktrace (POST /antigena/manual), no a Wazuh.
+        let ext = mamori.core.ActionAdapter.execute(
+            "darktrace_block_traffic",
+            "007",
+            "{\"action\": \"connection\", \"duration\": \"600\"}",
+        )?
+        let r1 = match try std.json.decode<DarktraceActionResult>(ext) {
+            .Ok(r) => r,
+            .Err(_) => DarktraceActionResult {
+                action_type: "",
+                target: "",
+                outcome: "",
+                codeid: "",
+                message: "",
+            },
+        }
+        assert r1.outcome == "accepted"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].clone().url == "https://dt.test/antigena/manual"
+
+        // Tipo de contención: se delega a la capa encerrante (auth Wazuh +
+        // PUT /active-response) — el envolvente no lo intercepta.
+        mamori.core.ActionAdapter.execute("isolate_host", "001", "{}")?
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 3u64
+        assert reqs2[1].clone().url == "https://wazuh.local:55000/security/user/auth"
+        assert reqs2[2].clone().url == "https://wazuh.local:55000/active-response"
+
+        // Tipo fuera de las tablas: NoAdapter (lo deniega la capa encerrante).
+        let unknown = try {
+            mamori.core.ActionAdapter.execute("delete_everything", "x", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.NoAdapter { .. } => "no_adapter",
+            _ => ?,
+        }
+        assert unknown == "no_adapter"
+
+        // reverse de una acción externa no reversible: denegación tipada (el
+        // desbloqueo manual en el panel es la decisión documentada).
+        let rev = try {
+            mamori.core.ActionAdapter.reverse("darktrace_block_traffic", "007", "{}")?
+            "ok"
+        } catch {
+            mamori.core.AdapterError.Failed { detail: d } => d,
+            _ => ?,
+        }
+        assert std.text.contains(rev, "no tiene inversa")
+
+        // reverse de una acción externa reversible: enruta a la inversa del
+        // registro (DELETE /tags/entities — simetría mutua).
+        mamori.core.ActionAdapter.reverse("darktrace_tag_device", "007", "{\"tag\": \"Active Threat\"}")?
+        let reqs3 = http.ClientStubCtrl.requests()
+        let last = reqs3[reqs3.len() - 1].clone()
+        assert last.method == http.Method.Delete
+        assert last.url == "https://dt.test/tags/entities?did=007&tag=Active%20Threat"
+    }
+}

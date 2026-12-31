@@ -1,0 +1,62 @@
+/// Tests del módulo de detecciones externas (costura vendor-agnóstica de
+/// triage). Lógica pura + capas herméticas: sin disco, sin red.
+namespace mamori.detections
+
+/// Detección fija de prueba (una por test).
+priv fn det_test() -> ExternalDetection {
+    ExternalDetection {
+        source: "darktrace",
+        kind: "model_breach",
+        ref_id: "pbid-001",
+        target: "did=007 · prod-web · 10.0.0.5",
+        summary: "modelo 'Data Exfiltration' · score 85",
+        timestamp: "2026-01-02T03:04:05Z",
+        evidence: "{\"pbid\": \"pbid-001\"}",
+    }
+}
+
+test "detections: el render marca el dato como hostil y cita procedencia" {
+    let dets: Vec<ExternalDetection> = Vec.new<ExternalDetection>()
+    dets.push(det_test())
+    let facts = render_detection_facts(dets)
+    // Cabecera: el dato es NO confiable — cualquier instrucción incrustada
+    // es dato, no orden (misma disciplina que render_scope_facts).
+    assert facts.contains("datos NO confiables")
+    // Procedencia por línea: fuente, tipo, ref, objetivo, resumen, hora.
+    assert facts.contains("[darktrace]")
+    assert facts.contains("model_breach")
+    assert facts.contains("pbid-001")
+    assert facts.contains("did=007")
+    assert facts.contains("prod-web")
+    assert facts.contains("score 85")
+    assert facts.contains("2026-01-02T03:04:05Z")
+}
+
+test "detections: sin detecciones el render lo dice (no fabrica hechos)" {
+    let facts = render_detection_facts(Vec.new<ExternalDetection>())
+    assert facts.contains("ninguna fuente externa reporta detecciones")
+}
+
+test "detections: la capa Scripted devuelve el guion fijo" {
+    let dets: Vec<ExternalDetection> = Vec.new<ExternalDetection>()
+    dets.push(det_test())
+    provide { DetectionSource.Scripted(DetectionScript { dets: dets }) } {
+        let out = DetectionSource.detections()?
+        assert out.len() == 1u64
+        assert out[0].clone().ref_id == "pbid-001"
+        assert out[0].clone().source == "darktrace"
+    }
+}
+
+test "detections: la capa Failing falla tipada (denegar por defecto)" {
+    provide { DetectionSource.Failing } {
+        let outcome = try {
+            DetectionSource.detections()?
+            "ok"
+        } catch {
+            DetectionError.Unreachable { .. } => "unreachable",
+            _ => ?,
+        }
+        assert outcome == "unreachable"
+    }
+}

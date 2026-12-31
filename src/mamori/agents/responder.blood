@@ -32,7 +32,9 @@ pub struct ResponderAgent {
 }
 
 /// El registro de acciones permitidas como lista para el prompt del modelo
-/// (fiel a _allowed_actions_prompt).
+/// (fiel a _allowed_actions_prompt). Superficies visibles: registro de
+/// contención + registro externo (respuestas NDR/EDR/XDR); el registro de
+/// inventario tiene su propio comando y no se ve desde aquí.
 pub fn allowed_actions_prompt() -> str {
     let lines: Vec<str> = Vec.new<str>()
     for spec in mamori.core.all_action_specs() {
@@ -44,6 +46,22 @@ pub fn allowed_actions_prompt() -> str {
             ""
         }
         lines.push("- ${spec.action_type} (objetivo: ${spec.target_type}; inversa: ${spec.inverse_type}): ${spec.description}${hint}")
+    }
+    for spec in mamori.core.all_external_specs() {
+        let hint: str = if spec.params_hint.len() > 0 {
+            " · ${spec.params_hint}"
+        } else {
+            ""
+        }
+        // Reversibilidad honesta: la acción sin inversa declarada dice que no
+        // la tiene (el desbloqueo es manual en el panel) — el modelo no
+        // promete lo que el registro no da.
+        let inverse: str = if spec.inverse_type.len() > 0 {
+            spec.inverse_type.clone()
+        } else {
+            "ninguna — el desbloqueo es manual en el panel"
+        }
+        lines.push("- ${spec.action_type} (objetivo: ${spec.target_type}; inversa: ${inverse}): ${spec.description}${hint}")
     }
     std.text.join(lines, "\n")
 }
@@ -154,21 +172,27 @@ pub fn ResponderAgent.propose_response(
         }
         .None => return Option.None,
     }
-    // Denegar por defecto: tipo de acción fuera del registro explícito.
-    let spec = match mamori.core.get_action_spec(action_type) {
-        .Some(s) => s,
-        .None => return Option.None,
+    // Denegar por defecto: tipo de acción fuera de las superficies que este
+    // agente conoce: registro de contención + registro externo (respuestas
+    // NDR/EDR/XDR). El registro de inventario tiene su propio comando
+    // (register-probe): el responder no lo propone.
+    let target_default = match mamori.core.get_action_spec(action_type) {
+        .Some(s) => s.target_type.clone(),
+        .None => match mamori.core.get_external_spec(action_type) {
+            .Some(e) => e.target_type.clone(),
+            .None => return Option.None,
+        },
     }
     // Fiel al `or` de Python: vacío cuenta como ausente → tipo del registro.
     let target_type = match reply.target_type {
         .Some(t) => {
             if t.is_empty() {
-                spec.target_type.clone()
+                target_default.clone()
             } else {
                 t
             }
         }
-        .None => spec.target_type.clone(),
+        .None => target_default.clone(),
     }
     // Sin objetivo no se puede proponer.
     let target_id = match reply.target_id {

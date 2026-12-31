@@ -1274,6 +1274,125 @@ test "cli: cmd_prevent con informe ilegible sale 1" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// detect (fuentes de detección externas: interpretación + propuesta al gate)
+// ---------------------------------------------------------------------------
+
+/// Propuesta externa del modelo para detect (darktrace_block_traffic sobre
+/// did 007 — acción del registro externo, no reversible a declaración).
+const DETECT_PROPOSE: str =
+    "\n```json\n{\n  \"action_type\": \"darktrace_block_traffic\",\n  \"target_type\": \"device\",\n  \"target_id\": \"007\",\n  \"params\": {\"action\": \"connection\", \"duration\": \"600\", \"reason\": \"exfiltración de datos\"},\n  \"reasoning\": \"el modelo de exfiltración saltó sobre un dispositivo de producción\"\n}\n```\n"
+
+/// Detección externa fija (la procedencia que ve el modelo y muestra el CLI).
+priv fn detect_dets() -> Vec<mamori.detections.ExternalDetection> {
+    let dets: Vec<mamori.detections.ExternalDetection> = Vec.new<mamori.detections.ExternalDetection>()
+    dets.push(mamori.detections.ExternalDetection {
+        source: "darktrace",
+        kind: "model_breach",
+        ref_id: "pbid-dt-1",
+        target: "did=007 · prod-web · 10.0.0.5",
+        summary: "modelo 'Data Exfiltration' · score 90",
+        timestamp: "2026-01-02T03:04:05Z",
+        evidence: "{\"pbid\": \"pbid-dt-1\"}",
+    })
+    dets
+}
+
+test "cli: cmd_detect interpreta detecciones externas y propone al gate" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(DETECT_PROPOSE, "stub-detect"),
+        mamori.detections.DetectionSource.Scripted(
+            mamori.detections.DetectionScript { dets: detect_dets() },
+        ),
+    } {
+        // El caso existe y recibe la propuesta.
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-d", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_detect(DetectArgs { database: "nodes.jsonl", case_id: "case-d" })?
+        assert r.code == 0
+        // Procedencia primero: lo que reportó la fuente (dato hostil).
+        assert lines_have(r.lines, "Detecciones externas")
+        assert lines_have(r.lines, "pbid-dt-1")
+        assert lines_have(r.lines, "did=007")
+        // Propuesta pendiente en el gate (nivel 1: propone, no ejecuta).
+        assert lines_have(r.lines, "darktrace_block_traffic")
+        assert lines_have(r.lines, "Espera tu aprobación")
+        // Reversibilidad honesta: el registro la declara no reversible →
+        // aviso explícito (el desbloqueo es manual en el panel).
+        assert lines_have(r.lines, "no tiene inversa")
+        assert lines_have(r.lines, "Nada se ejecutó")
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 1u64
+    }
+}
+
+test "cli: cmd_detect con caso inexistente sale 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(DETECT_PROPOSE, "stub-detect"),
+        mamori.detections.DetectionSource.Scripted(
+            mamori.detections.DetectionScript { dets: detect_dets() },
+        ),
+    } {
+        let r = cmd_detect(DetectArgs { database: "nodes.jsonl", case_id: "fantasma" })?
+        assert r.code == 1
+        assert lines_have(r.lines, "El caso no existe")
+    }
+}
+
+test "cli: cmd_detect con fuente caída sale 1 (nunca un vacío fingido)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed(DETECT_PROPOSE, "stub-detect"),
+        mamori.detections.DetectionSource.Failing,
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-d", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_detect(DetectArgs { database: "nodes.jsonl", case_id: "case-d" })?
+        assert r.code == 1
+        assert lines_have(r.lines, "fuente de detecciones")
+    }
+}
+
+test "cli: cmd_detect sin propuesta sale 0 (el modelo no propone nada)" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        mamori.llm.LLM.Fixed("```json\n{\"action_type\": null}\n```", "stub-detect"),
+        mamori.detections.DetectionSource.Scripted(
+            mamori.detections.DetectionScript { dets: detect_dets() },
+        ),
+    } {
+        let graph = mamori.core.CaseGraph {
+            nodes_path: "nodes.jsonl",
+            edges_path: "nodes.jsonl.edges.jsonl",
+        }
+        graph.create_case("case-d", "Objetivo de prueba", Vec.new<str>())?
+        let r = cmd_detect(DetectArgs { database: "nodes.jsonl", case_id: "case-d" })?
+        assert r.code == 0
+        // La procedencia se muestra siempre (qué reportó la fuente).
+        assert lines_have(r.lines, "Detecciones reportadas: 1")
+        assert lines_have(r.lines, "no propuso ninguna acción")
+        assert lines_have(r.lines, "Nada se ejecutó")
+        let actions = graph.query_nodes(Option.Some(mamori.core.NODE_TYPE_ACTION))?
+        assert actions.len() == 0u64
+    }
+}
+
 test "cli: cmd_register_probe propone el alta de una sonda al gate" {
     provide {
         std.sys.MemFs,

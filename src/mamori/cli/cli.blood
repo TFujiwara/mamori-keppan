@@ -5,8 +5,8 @@
 /// `audit verify` (documentados en el README y docs/cli.md). Cada `cmd_*` es
 /// una función con su struct de argumentos que devuelve código de salida +
 /// líneas de salida (el original imprimía con `print` y devolvía `int` vía
-/// `sys.exit`); el wrapper binario (opcional, fase posterior) imprime las
-/// líneas y sale con el código.
+/// `sys.exit`); el wrapper binario (`bin.blood`) parsea argv, monta el stack
+/// de producción, imprime las líneas y sale con el código.
 ///
 /// Los comandos de producto componen el log de auditoría con el agente y el
 /// perfil del producto (esquema 2): watch/hunt (lector), harden (ingeniero),

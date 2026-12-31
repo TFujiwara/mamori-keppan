@@ -43,16 +43,18 @@ blood check        # chequeo de tipos de todo el árbol
 blood test         # suite completa (con caché incremental)
 blood lint         # avisos estáticos (incluye unwired_export)
 blood run mamori.web.main   # interfaz web local + API viva
+blood run mamori.cli.main -- <comando>   # CLI (superficie en docs/cli.md)
 ```
 
 ## Uso básico (v0.1 — triaje de Wazuh)
 
-En esta versión el comando vive como biblioteca testeada: `cmd_triage` con su
-struct de argumentos (`src/mamori/cli/cli.blood`), verificada por `blood test`.
-El ejemplo de shell (`mamori triage --adapter wazuh --alert-id 123456 --model
-ollama`) pertenece a la versión de referencia Python, que trae el script
-ejecutable; el wrapper binario de esta línea está documentado como fase
-posterior.
+El comando vive como biblioteca testeada: `cmd_triage` con su struct de
+argumentos (`src/mamori/cli/cli.blood`), verificada por `blood test`. El
+entrypoint binario (`src/mamori/cli/bin.blood`) parsea argv y lo despacha:
+
+```bash
+blood run mamori.cli.main -- triage --adapter wazuh --alert-id 123456 --model ollama
+```
 
 Produce un informe Markdown con cada afirmación enlazada a evidencia del grafo.
 
@@ -86,10 +88,17 @@ completa en [`docs/cli.md`](docs/cli.md).
 | `mamori triage` | — (v0.1) | Triaje de alertas Wazuh con informe y evidencias |
 | `mamori respond` | — (v0.4) | Propuesta de respuesta con aprobación humana |
 | `mamori sign-plugin` | — (v1.0) | Firma manifiestos de plugins |
+| `mamori prevent` | Prevention (prevención, propuestas) | Analiza el scope vivo y propone contramedidas al gate |
+| `mamori detect` | — (responder) | Interpreta detecciones externas (Darktrace) y propone respuesta al gate |
+| `mamori register-probe` | — (prevención) | Propone el alta de una sonda Wazuh (otra puerta) |
+| `mamori chat` | — | REPL con un producto o el orquestador |
 
-En esta versión los comandos son biblioteca (`cmd_*` con struct de argumentos,
-testeada con `blood test`); el wrapper binario que imprime líneas y sale con
-el código de salida está documentado como fase posterior (`src/mamori/cli/cli.blood`).
+Los comandos son biblioteca (`cmd_*` con struct de argumentos, testeada con
+`blood test`) y el wrapper binario (`src/mamori/cli/bin.blood`) parsea argv
+(superficie argparse del original), monta el stack de producción (capas Live,
+TTY y entorno) e imprime las líneas con el código de salida:
+`blood run mamori.cli.main -- <comando> [flags]`. `hunt` deniega tipado sin
+la capa Live de Velociraptor (responsabilidad del operador, fuera del repo).
 
 ## Interfaz web (v1.0)
 

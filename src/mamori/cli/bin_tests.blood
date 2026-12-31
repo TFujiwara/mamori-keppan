@@ -1,0 +1,295 @@
+/// Tests del entrypoint binario (bin.blood): el parser es puro (argv fijo →
+/// ParsedCli o BinError.Usage) y se prueba aquí; el despacho y el stack de
+/// producción (capas Live/TTY/entorno) se verifican en vivo con `blood run`
+/// y la lógica de cada comando vía sus cmd_* (cli_tests).
+namespace mamori.cli
+
+test "bin: triage con flags y defaults argparse" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("123")
+    argv.push("--wazuh-host")
+    argv.push("wazuh.local")
+    argv.push("--scope")
+    argv.push("host-a")
+    argv.push("host-b")
+    let p = parse_cli_args(argv)?
+    assert p.command == "triage"
+    assert p.alert_id == "123"
+    assert p.wazuh_host == "wazuh.local"
+    // --scope (nargs="*"): varios valores hasta el siguiente flag.
+    assert p.scope.len() == 2u64
+    assert p.scope[0] == "host-a"
+    assert p.scope[1] == "host-b"
+    // Defaults de argparse del original.
+    assert p.adapter == "wazuh"
+    assert p.database == "mamori.db"
+    assert p.model == "ollama"
+    assert p.ollama_model == "mistral"
+    assert p.openai_model == "gpt-4o"
+    assert p.wazuh_user == "mamori"
+    assert p.wazuh_password == ""
+    assert p.enable_response == false
+    assert p.output.is_none()
+}
+
+test "bin: --flag=valor inline" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id=9")
+    argv.push("--database=x.db")
+    let p = parse_cli_args(argv)?
+    assert p.alert_id == "9"
+    assert p.database == "x.db"
+}
+
+test "bin: --scope al final sin valores queda vacío" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--scope")
+    let p = parse_cli_args(argv)?
+    assert p.scope.len() == 0u64
+}
+
+test "bin: --alert-id repetible acumula en watch" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("watch")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--alert-id")
+    argv.push("2")
+    argv.push("--alert-id")
+    argv.push("3")
+    let p = parse_cli_args(argv)?
+    assert p.alert_ids.len() == 3u64
+    assert p.alert_ids[2] == "3"
+}
+
+test "bin: --enable-response es booleano (no consume el siguiente token)" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("respond")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--enable-response")
+    argv.push("--database")
+    argv.push("y.db")
+    let p = parse_cli_args(argv)?
+    assert p.enable_response
+    assert p.database == "y.db"
+}
+
+test "bin: audit captura el subcomando verify" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("audit")
+    argv.push("verify")
+    argv.push("--database")
+    argv.push("z.db")
+    let p = parse_cli_args(argv)?
+    assert p.command == "audit"
+    assert p.audit_command == "verify"
+    assert p.database == "z.db"
+}
+
+test "bin: sign-plugin toma el directorio posicional" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("sign-plugin")
+    argv.push("plugins/foo")
+    let p = parse_cli_args(argv)?
+    assert p.plugin_dir == "plugins/foo"
+    // Un segundo posicional es error (fiel a argparse).
+    let two: Vec<str> = Vec.new<str>()
+    two.push("sign-plugin")
+    two.push("a")
+    two.push("b")
+    let outcome = try {
+        parse_cli_args(two)?
+        "ok"
+    } catch {
+        BinError.Usage { .. } => "usage",
+    }
+    assert outcome == "usage"
+}
+
+test "bin: register-probe con y sin --ip" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("register-probe")
+    argv.push("--case")
+    argv.push("c-1")
+    argv.push("--name")
+    argv.push("sonda-01")
+    argv.push("--ip")
+    argv.push("10.0.0.9")
+    let p = parse_cli_args(argv)?
+    assert p.case_id == "c-1"
+    assert p.name == "sonda-01"
+    match p.ip {
+        .Some(v) => assert v == "10.0.0.9",
+        .None => assert false,
+    }
+    // Sin --ip: None (Wazuh usa su default "any").
+    let no_ip: Vec<str> = Vec.new<str>()
+    no_ip.push("register-probe")
+    no_ip.push("--case")
+    no_ip.push("c-1")
+    no_ip.push("--name")
+    no_ip.push("sonda-02")
+    let q = parse_cli_args(no_ip)?
+    assert q.ip.is_none()
+}
+
+test "bin: chat con --target y model default" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("chat")
+    argv.push("--target")
+    argv.push("all")
+    let p = parse_cli_args(argv)?
+    assert p.target == "all"
+    assert p.model == "ollama"
+    // chat sin --target: obligatorio.
+    let no_target: Vec<str> = Vec.new<str>()
+    no_target.push("chat")
+    let outcome = try {
+        parse_cli_args(no_target)?
+        "ok"
+    } catch {
+        BinError.Usage { .. } => "usage",
+    }
+    assert outcome == "usage"
+}
+
+test "bin: comando desconocido es Usage con ayuda" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("borrar_todo")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("comando desconocido")
+    assert detail.contains("Uso:")
+}
+
+test "bin: sin comando es Usage con ayuda" {
+    let detail = try {
+        parse_cli_args(Vec.new<str>())?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("Uso:")
+}
+
+test "bin: flag antes del comando es Usage" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("--model")
+    argv.push("ollama")
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("1")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("falta el subcomando")
+}
+
+test "bin: obligatorio faltante es Usage" {
+    // triage sin --alert-id.
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("--alert-id")
+    // contain sin --proposal-id.
+    let two: Vec<str> = Vec.new<str>()
+    two.push("contain")
+    let detail2 = try {
+        parse_cli_args(two)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail2.contains("--proposal-id")
+}
+
+test "bin: flag desconocido es Usage" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--borrar")
+    argv.push("todo")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("flag desconocido")
+}
+
+test "bin: flag que el comando no declara es Usage (fiel a argparse)" {
+    // sign-plugin no declara --model: pasárselo es flag desconocido.
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("sign-plugin")
+    argv.push("--model")
+    argv.push("ollama")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("flag desconocido")
+}
+
+test "bin: --model inválido es Usage (choices del original)" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--model")
+    argv.push("bazooka")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("Modelo no reconocido")
+    // Modelo válido pasa (y viaja al stack).
+    let ok: Vec<str> = Vec.new<str>()
+    ok.push("harden")
+    ok.push("--case")
+    ok.push("c")
+    ok.push("--model")
+    ok.push("openai")
+    ok.push("--openai-model")
+    ok.push("gpt-x")
+    let p = parse_cli_args(ok)?
+    assert p.model == "openai"
+    assert p.openai_model == "gpt-x"
+}
+
+test "bin: falta el valor de un flag es Usage" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    let detail = try {
+        parse_cli_args(argv)?
+        ""
+    } catch {
+        BinError.Usage { detail: d } => d,
+    }
+    assert detail.contains("falta el valor")
+}

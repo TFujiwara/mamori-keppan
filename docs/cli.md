@@ -14,6 +14,26 @@ Convenciones de todos los comandos:
   ella el log queda encadenado pero sin firmar (aviso explícito).
 - Salida: código 0 si el comando terminó; 1 si denegó o falló.
 
+## Entrypoint binario
+
+En esta línea (Blood) la CLI se invoca con el orquestador:
+
+```bash
+blood run mamori.cli.main -- <comando> [flags]
+```
+
+El entrypoint (`src/mamori/cli/bin.blood`) parsea argv con la superficie
+argparse del original (defaults, `--flag=valor`, `--scope` multi-valor,
+`--alert-id` repetible en watch, `--enable-response` booleano), monta el
+stack de producción (capas Live + TTY + entorno) y despacha al `cmd_*`.
+Los comandos de este documento se escriben como `mamori <comando>` por
+brevedad: el prefijo real es `blood run mamori.cli.main --`.
+
+Errores de uso (comando/flag desconocidos, obligatorios faltantes) imprimen
+la ayuda y salen 1 — el contrato de salida es 0/1, no el exit 2 de argparse.
+Los fallos tipados inesperados (E/S, log, modelo) se propagan: `blood run`
+los surfacea como failure tipado y sale ≠ 0.
+
 ## Comandos de producto (v1.0)
 
 Cuatro productos con nombre propio sobre tres perfiles de permisos. Los
@@ -63,6 +83,11 @@ mamori hunt --case case-123456 \
 El hallazgo queda en el grafo con procedencia completa (agente `hunt`,
 herramienta `velociraptor`, la consulta como evidencia) y un rastro en el log
 firmado (`hunt_query`).
+
+El canal Velociraptor (gRPC con mutual TLS) es responsabilidad del operador:
+la capa Live vive fuera del repo (como pyvelociraptor+grpcio en el original).
+Sin capa provista la entrada deniega tipado (código 1), como el ImportError
+del original — nunca un stream vacío que parezca «consulta sin resultados».
 
 ### `mamori harden` — redactar propuestas y reglas en borrador
 
@@ -162,6 +187,88 @@ clave no se firma (denegar por defecto).
 ```bash
 MAMORI_PLUGIN_KEY=<clave> mamori sign-plugin ./mi-plugin
 ```
+
+## Comandos de la línea Blood
+
+Cuatro comandos propios de esta línea (la referencia Python v1.0.0 no los
+trae): prevención, detecciones externas, alta de sondas y chat.
+
+### `mamori prevent` — análisis de scope y contramedidas al gate
+
+Perfil prevención. Analiza el scope vivo (manager Wazuh + telemetría del
+indexer), propone contramedidas al gate (nivel 1: propone, no ejecuta) y
+devuelve diseños de honeypots y planes de sonda. Nunca despliega nada: los
+honeypots y las sondas son artefactos para decisión humana; ejecutar
+cualquier contramedida es un paso humano aparte (`contain`, con aprobación).
+
+```bash
+mamori prevent --case case-123456
+```
+
+| Flag | Significado |
+|------|-------------|
+| `--case` | Caso al que se cuelgan las propuestas (debe existir) |
+| `--database` | Grafo del caso |
+| `--model` | `ollama` (default) u `openai` |
+
+### `mamori detect` — detecciones externas al gate
+
+Lee las fuentes de detección externas (costura vendor-agnóstica: Darktrace
+primero), renderiza los hechos con procedencia —dato hostil marcado como
+tal— y propone UNA respuesta al gate (nivel 1). La respuesta puede ir
+contra el panel externo (registro Darktrace: `darktrace_block_traffic`,
+`darktrace_tag_device`/`darktrace_untag_device`). Nada se ejecuta: la
+respuesta es un paso humano aparte (`contain`, con aprobación y alcance).
+
+```bash
+MAMORI_DARKTRACE_URL=... MAMORI_DARKTRACE_PUBLIC_TOKEN=... \
+MAMORI_DARKTRACE_PRIVATE_TOKEN=... mamori detect --case case-123456
+```
+
+| Flag | Significado |
+|------|-------------|
+| `--case` | Caso al que se cuelga la propuesta (debe existir) |
+| `--database` | Grafo del caso |
+| `--model` | `ollama` (default) u `openai` |
+
+Sin configuración (`MAMORI_DARKTRACE_*`) o con la fuente caída, deniega
+tipado: nunca un listado vacío que parezca «sin detecciones».
+
+### `mamori register-probe` — proponer el alta de una sonda
+
+Propone el alta de una sonda (`register_probe`) en el registro de
+inventario: la puerta valida y la propuesta queda pendiente de aprobación
+humana. La ejecución es un paso humano aparte (`contain`): alta la sonda en
+el manager Wazuh (POST /agents); la clave devuelta nunca se registra.
+
+```bash
+mamori register-probe --case case-123456 --name sonda-01 --ip 10.0.0.9
+```
+
+| Flag | Significado |
+|------|-------------|
+| `--case` | Caso al que se cuelga la propuesta (debe existir) |
+| `--database` | Grafo del caso |
+| `--name` | Nombre de la sonda (agente Wazuh) |
+| `--ip` | IP propuesta (ausente: Wazuh usa su default «any») |
+
+### `mamori chat` — REPL con producto u orquestador
+
+Conversación multi-turno con un producto o con el orquestador sobre el
+núcleo compartido. El chat es analítico: las acciones de nivel 2 siguen el
+flujo de aprobación existente — el comando no las propone ni aprueba.
+Salida: «salir», «quit» o «exit» (o fin de entrada).
+
+```bash
+mamori chat --target all
+```
+
+| Flag | Significado |
+|------|-------------|
+| `--target` | `watch`, `hunt`, `harden`, `contain` o `all` |
+| `--model` | `ollama` (default) u `openai` |
+
+Sin terminal donde leer deniega (código 1): el REPL es interacción humana.
 
 ## Modelo de seguridad de la CLI
 

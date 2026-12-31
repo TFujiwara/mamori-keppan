@@ -1,0 +1,705 @@
+// =============================================================================
+// CLI de Mamori — entrypoint binario: blood run mamori.cli.main -- <comando> [flags]
+//
+// Wrapper binario de cli.blood (el que la cabecera del módulo guardaba para
+// una fase posterior): parsea argv (la superficie argparse del original
+// cli.py), construye el stack de producción (capas Live + TTY + entorno),
+// despacha al cmd_* correspondiente, imprime las líneas y sale con el código.
+//
+// Errores de uso (comando/flag desconocidos, obligatorios faltantes, valor
+// ilegible) son BinError.Usage: se imprimen las líneas (detalle + ayuda) y se
+// sale con 1 — el contrato de la CLI (docs/cli.md) es 0/1, no el exit 2 de
+// argparse. Cualquier fallo tipado inesperado (E/S, log, modelo) se propaga:
+// blood run lo surfacea como failure tipado y sale ≠ 0 — el traceback del
+// original, con el mismo código de salida que el contrato.
+//
+// hunt requiere la capa Live de Velociraptor (responsabilidad del operador,
+// fuera del repo — ver adapters/velociraptor.blood): sin capa provista la
+// entrada deniega tipada, como el ImportError del original cuando faltaba
+// pyvelociraptor. cmd_hunt queda cableado para orquestadores que provean la
+// capa.
+//
+// Variables de entorno (todas opcionales, mismas que el servidor web):
+//   MAMORI_AUDIT_KEY      clave de firma del log de auditoría
+//   MAMORI_NOTIFY          método de recepción de alertas de ejecución (default log)
+//   MAMORI_INDEXER_URL     registro en el SIEM (contain)
+//   MAMORI_WAZUH_*         manager Wazuh (ScopeSource / contención)
+//   MAMORI_AR_*           comandos de active-response (contain)
+//   MAMORI_DARKTRACE_*    manager Darktrace (detect + respuestas externas)
+//   MAMORI_OLLAMA_URL     base del backend Ollama (default http://127.0.0.1:11434)
+//   OPENAI_API_KEY        clave del backend OpenAI (como el paquete openai)
+//   OPENAI_BASE_URL       base del backend OpenAI (vacía: la de la API)
+// =============================================================================
+
+namespace mamori.cli
+
+// ---------------------------------------------------------------------------
+// Errores de uso y argv parseado
+// ---------------------------------------------------------------------------
+
+/// Error de uso de la línea de comandos (superficie argparse del original:
+/// subcomando o flag desconocidos, obligatorios faltantes, valor ilegible).
+/// El detalle son las líneas que el entrypoint imprime (texto de ayuda
+/// incluido cuando el comando falta o es desconocido).
+pub enum BinError {
+    /// La llamada no es una invocación válida.
+    Usage { detail: str }
+}
+
+/// argv parseado (superficie plana, como el Namespace de argparse): todos los
+/// campos de todos los comandos en un struct; cada comando consume los suyos
+/// (el resto queda con el default de argparse).
+pub struct ParsedCli {
+    pub command: str
+    /// Subcomando de `audit` (verify).
+    pub audit_command: str
+    pub adapter: str
+    pub alert_id: str
+    /// watch: todos los IDs pedidos (--alert-id repetible).
+    pub alert_ids: Vec<str>
+    pub wazuh_host: str
+    pub wazuh_user: str
+    pub wazuh_password: str
+    pub database: str
+    pub output: Option<str>
+    pub scope: Vec<str>
+    pub model: str
+    pub ollama_model: str
+    pub openai_model: str
+    pub audit_database: str
+    /// `--enable-response`: activa explícitamente el nivel 2.
+    pub enable_response: bool
+    pub plugin_dir: str
+    pub case_id: str
+    pub vql: str
+    pub proposal_id: str
+    pub audit: Option<str>
+    pub name: str
+    pub ip: Option<str>
+    pub target: str
+}
+
+/// Defaults de argparse del original (los mismos flags, los mismos valores).
+priv fn parsed_defaults() -> ParsedCli {
+    ParsedCli {
+        command: "",
+        audit_command: "",
+        adapter: "wazuh",
+        alert_id: "",
+        alert_ids: Vec.new<str>(),
+        wazuh_host: "localhost",
+        wazuh_user: "mamori",
+        wazuh_password: "",
+        database: "mamori.db",
+        output: Option.None,
+        scope: Vec.new<str>(),
+        model: "ollama",
+        ollama_model: "mistral",
+        openai_model: "gpt-4o",
+        audit_database: "audit.db",
+        enable_response: false,
+        plugin_dir: "",
+        case_id: "",
+        vql: "",
+        proposal_id: "",
+        audit: Option.None,
+        name: "",
+        ip: Option.None,
+        target: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ayuda y errores de uso
+// ---------------------------------------------------------------------------
+
+/// Ayuda breve (el print_help de argparse del original, condensada): lista de
+/// comandos y flags comunes.
+priv fn usage_help() -> str {
+    let s: str = "Uso: blood run mamori.cli.main -- <comando> [flags]\n"
+    s.push("\nComandos:\n")
+    s.push("  triage            triaje de alertas de Wazuh (v0.1)\n")
+    s.push("  respond           propuesta de respuesta con aprobación humana (v0.4)\n")
+    s.push("  sign-plugin DIR   firma el manifiesto de un plugin (v1.0)\n")
+    s.push("  watch             leer telemetría cruda y agrupar alertas en casos (v1.0)\n")
+    s.push("  hunt              investigar y correlacionar (solo lectura; requiere capa Live de Velociraptor)\n")
+    s.push("  harden            redactar propuestas y reglas en borrador (v1.0)\n")
+    s.push("  contain           ejecutar una acción ya aprobada (v1.0)\n")
+    s.push("  audit verify      verificar la cadena firmada (v1.0)\n")
+    s.push("  prevent           análisis de scope y contramedidas al gate\n")
+    s.push("  detect            interpretar detecciones externas y proponer al gate\n")
+    s.push("  register-probe   proponer el alta de una sonda Wazuh\n")
+    s.push("  chat              REPL con un producto o con el orquestador\n")
+    s.push("\nFlags comunes: --database (default mamori.db), --scope (alcance explícito),\n")
+    s.push("--model ollama|openai, --ollama-model (default mistral), --openai-model (default gpt-4o).\n")
+    s.push("Entorno: MAMORI_AUDIT_KEY, MAMORI_NOTIFY, MAMORI_WAZUH_*, MAMORI_AR_*, MAMORI_DARKTRACE_*.\n")
+    s
+}
+
+/// Texto de error de uso: línea ❌ + ayuda breve (el original imprimía la
+/// ayuda tras el error de argparse).
+priv fn usage_text(detail: str) -> str {
+    let head: str = "❌ "
+    head.push(detail)
+    head.push("\n\n")
+    head.push(usage_help())
+    head
+}
+
+// ---------------------------------------------------------------------------
+// Parser (superficie argparse del original, a mano)
+// ---------------------------------------------------------------------------
+
+/// Comandos conocidos (la superficie completa del entrypoint).
+priv fn is_known_command(command: str) -> bool {
+    command == "triage"
+        || command == "respond"
+        || command == "sign-plugin"
+        || command == "watch"
+        || command == "hunt"
+        || command == "harden"
+        || command == "contain"
+        || command == "audit"
+        || command == "prevent"
+        || command == "detect"
+        || command == "register-probe"
+        || command == "chat"
+}
+
+/// Si el comando declara --model (y con él, choices ollama|openai del
+/// original). sign-plugin/contain/audit/register-probe no lo declaran:
+/// pasárselo es flag desconocido (fiel a argparse).
+priv fn accepts_model(command: str) -> bool {
+    command == "triage"
+        || command == "respond"
+        || command == "watch"
+        || command == "harden"
+        || command == "prevent"
+        || command == "detect"
+        || command == "chat"
+}
+
+/// Si el comando acepta el flag (superficie argparse por comando: lo que el
+/// comando no declara es flag desconocido).
+priv fn accepts(command: str, flag: str) -> bool {
+    // Familia de lectura con Wazuh + modelo (triage/respond/watch).
+    let wazuh_read = flag == "--adapter"
+        || flag == "--alert-id"
+        || flag == "--wazuh-host"
+        || flag == "--wazuh-user"
+        || flag == "--wazuh-password"
+        || flag == "--database"
+        || flag == "--output"
+        || flag == "--scope"
+    let llm = flag == "--model" || flag == "--ollama-model" || flag == "--openai-model"
+    match command {
+        "triage" => wazuh_read || llm,
+        "respond" =>
+            wazuh_read || llm || flag == "--audit-database" || flag == "--enable-response",
+        "watch" => wazuh_read || llm,
+        // sign-plugin: solo el directorio posicional.
+        "sign-plugin" => false,
+        "hunt" => flag == "--case" || flag == "--vql" || flag == "--scope" || flag == "--database",
+        "harden" => flag == "--case" || flag == "--database" || llm,
+        "contain" =>
+            flag == "--proposal-id" || flag == "--audit-database" || flag == "--scope" || flag == "--database",
+        "audit" => flag == "--database" || flag == "--audit",
+        "prevent" => flag == "--case" || flag == "--database" || llm,
+        "detect" => flag == "--case" || flag == "--database" || llm,
+        "register-probe" =>
+            flag == "--case" || flag == "--database" || flag == "--name" || flag == "--ip",
+        "chat" => flag == "--target" || llm,
+        _ => false,
+    }
+}
+
+/// Separa `--flag=value` en nombre y valor inline (None si no hay `=`).
+priv fn split_flag(tok: str) -> (str, Option<str>) {
+    match try tok.find("=") {
+        .Ok(i) => (tok[..i].clone(), Option.Some(tok[i + 1..].clone())),
+        .Err(_) => (tok.clone(), Option.None),
+    }
+}
+
+/// Parsea argv (superficie argparse del original): el primer token es el
+/// subcomando; `--flag valor` y `--flag=valor` se aceptan; `--scope` toma
+/// varios valores (nargs="*") hasta el siguiente flag; `--alert-id` acumula
+/// en watch (repetible) y es único en triage/respond; `--enable-response` es
+/// booleano. Comando/flag desconocidos u obligatorios faltantes son Usage
+/// (denegar por defecto: nunca un default que el operador no pidió).
+pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
+    if argv.len() == 0 {
+        // Original: parser.print_help() + sys.exit(1).
+        fail BinError.Usage { detail: usage_help() }
+    }
+    let command = argv[0].clone()
+    if command.len() == 0 || command.starts_with("--") {
+        fail BinError.Usage { detail: usage_text("falta el subcomando") }
+    }
+    if !is_known_command(command) {
+        fail BinError.Usage { detail: usage_text("comando desconocido: ${command}") }
+    }
+    let p = parsed_defaults()
+    p.command = command.clone()
+    loop (i: u64 = 1) {
+        if i >= argv.len() {
+            break
+        }
+        let tok = argv[i].clone()
+        if !tok.starts_with("--") {
+            // Posicionales: el directorio de sign-plugin / el subcomando de
+            // audit. Cualquier otro comando no los acepta.
+            match command {
+                "sign-plugin" => {
+                    if p.plugin_dir.len() > 0 {
+                        fail BinError.Usage {
+                            detail: usage_text("sign-plugin solo acepta un directorio"),
+                        }
+                    }
+                    p.plugin_dir = tok
+                },
+                "audit" => {
+                    if p.audit_command.len() == 0 {
+                        p.audit_command = tok
+                    } else {
+                        fail BinError.Usage {
+                            detail: usage_text("audit solo acepta el subcomando verify"),
+                        }
+                    }
+                },
+                _ => {
+                    fail BinError.Usage { detail: usage_text("argumento inesperado: ${tok}") }
+                },
+            }
+            continue(i + 1)
+        }
+        let (name, inline): (str, Option<str>) = split_flag(tok)
+        if !accepts(command, name) {
+            fail BinError.Usage { detail: usage_text("flag desconocido para ${command}: ${name}") }
+        }
+        if name == "--enable-response" {
+            // store_true del original: no consume el siguiente token.
+            p.enable_response = true
+            continue(i + 1)
+        }
+        if name == "--scope" {
+            // nargs="*": valores hasta el siguiente --flag o el fin de argv.
+            match inline {
+                .Some(v) => {
+                    let vals: Vec<str> = Vec.new<str>()
+                    vals.push(v)
+                    p.scope = vals
+                    continue(i + 1)
+                },
+                .None => {
+                    let vals: Vec<str> = Vec.new<str>()
+                    let end = loop (m: u64 = i + 1) {
+                        if m >= argv.len() || argv[m].starts_with("--") {
+                            break m
+                        }
+                        vals.push(argv[m].clone())
+                        continue(m + 1)
+                    }
+                    p.scope = vals
+                    continue(end)
+                },
+            }
+        }
+        // Flags con valor: --flag valor o --flag=valor. El valor consumido
+        // del siguiente token se salta (el bucle reanuda después de él).
+        let (val, next): (str, u64) = match inline {
+            .Some(v) => (v, i + 1),
+            .None => {
+                if i + 1 >= argv.len() {
+                    fail BinError.Usage { detail: usage_text("falta el valor de ${name}") }
+                }
+                (argv[i + 1].clone(), i + 2)
+            },
+        }
+        match name {
+            "--adapter" => p.adapter = val,
+            "--alert-id" => {
+                if command == "watch" {
+                    p.alert_ids.push(val)
+                } else {
+                    p.alert_id = val
+                }
+            },
+            "--wazuh-host" => p.wazuh_host = val,
+            "--wazuh-user" => p.wazuh_user = val,
+            "--wazuh-password" => p.wazuh_password = val,
+            "--database" => p.database = val,
+            "--output" => p.output = Option.Some(val),
+            "--model" => p.model = val,
+            "--ollama-model" => p.ollama_model = val,
+            "--openai-model" => p.openai_model = val,
+            "--audit-database" => p.audit_database = val,
+            "--case" => p.case_id = val,
+            "--vql" => p.vql = val,
+            "--proposal-id" => p.proposal_id = val,
+            "--audit" => p.audit = Option.Some(val),
+            "--name" => p.name = val,
+            "--ip" => p.ip = Option.Some(val),
+            "--target" => p.target = val,
+            _ => {}, // --scope/--enable-response: tratados arriba.
+        }
+        continue(next)
+    }
+    // Obligatorios (required=True del original): denegar por defecto.
+    match command {
+        "triage" | "respond" => {
+            if p.alert_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --alert-id (obligatorio)") }
+            }
+        },
+        "sign-plugin" => {
+            if p.plugin_dir.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta el directorio del plugin") }
+            }
+        },
+        "hunt" => {
+            if p.case_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --case (obligatorio)") }
+            }
+            if p.vql.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --vql (obligatorio)") }
+            }
+        },
+        "harden" | "prevent" | "detect" => {
+            if p.case_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --case (obligatorio)") }
+            }
+        },
+        "contain" => {
+            if p.proposal_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --proposal-id (obligatorio)") }
+            }
+        },
+        "register-probe" => {
+            if p.case_id.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --case (obligatorio)") }
+            }
+            if p.name.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --name (obligatorio)") }
+            }
+        },
+        "chat" => {
+            if p.target.len() == 0 {
+                fail BinError.Usage { detail: usage_text("falta --target (obligatorio)") }
+            }
+        },
+        _ => {},
+    }
+    // Valor de --model (choices=["ollama","openai"] del original): la misma
+    // línea que usan los cmd_* para que el mensaje no cambie según quien
+    // valide.
+    if accepts_model(command) && p.model != "ollama" && p.model != "openai" {
+        fail BinError.Usage { detail: "❌ Modelo no reconocido. Usa 'ollama' o 'openai'\n" }
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Despacho y salida
+// ---------------------------------------------------------------------------
+
+/// Despacha al cmd_* correspondiente. hunt deniega tipado sin la capa Live de
+/// Velociraptor (responsabilidad del operador, fuera del repo); audit sin
+/// verify imprime la ayuda y sale 1 (fiel al original).
+priv fn run_dispatch(p: ParsedCli) -> CmdResult
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        mamori.llm.LLM,
+        AlertSource,
+        HumanPrompt,
+        ChatPrompt,
+        mamori.core.ActionAdapter,
+        mamori.notify.Notifier,
+        http.Client,
+        mamori.agents.ScopeSource,
+        mamori.detections.DetectionSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        std.Malformed,
+        mamori.core.StoreError,
+        mamori.core.PermissionError,
+        mamori.core.ApprovalError,
+        mamori.llm.LLMError,
+        mamori.report.ReportError,
+        mamori.agents.ScopeError,
+        mamori.plugins.PluginError,
+        CliError,
+    }
+{
+    match p.command {
+        "triage" => cmd_triage(TriageArgs {
+            adapter: p.adapter.clone(),
+            alert_id: p.alert_id.clone(),
+            wazuh_host: p.wazuh_host.clone(),
+            wazuh_user: p.wazuh_user.clone(),
+            wazuh_password: p.wazuh_password.clone(),
+            database: p.database.clone(),
+            output: p.output.clone(),
+            scope: p.scope.clone(),
+            model: p.model.clone(),
+            ollama_model: p.ollama_model.clone(),
+            openai_model: p.openai_model.clone(),
+        })?,
+        "respond" => cmd_respond(RespondArgs {
+            adapter: p.adapter.clone(),
+            alert_id: p.alert_id.clone(),
+            wazuh_host: p.wazuh_host.clone(),
+            wazuh_user: p.wazuh_user.clone(),
+            wazuh_password: p.wazuh_password.clone(),
+            database: p.database.clone(),
+            audit_database: p.audit_database.clone(),
+            output: p.output.clone(),
+            scope: p.scope.clone(),
+            enable_response: p.enable_response,
+            model: p.model.clone(),
+            ollama_model: p.ollama_model.clone(),
+            openai_model: p.openai_model.clone(),
+        })?,
+        "sign-plugin" => cmd_sign_plugin(SignPluginArgs { plugin_dir: p.plugin_dir.clone() })?,
+        "watch" => cmd_watch(WatchArgs {
+            adapter: p.adapter.clone(),
+            alert_ids: p.alert_ids.clone(),
+            wazuh_host: p.wazuh_host.clone(),
+            wazuh_user: p.wazuh_user.clone(),
+            wazuh_password: p.wazuh_password.clone(),
+            database: p.database.clone(),
+            output: p.output.clone(),
+            scope: p.scope.clone(),
+            model: p.model.clone(),
+            ollama_model: p.ollama_model.clone(),
+            openai_model: p.openai_model.clone(),
+        })?,
+        "hunt" => {
+            // Sin capa Live de Velociraptor (el canal gRPC con mutual TLS es
+            // responsabilidad del operador, fuera del repo — ver
+            // adapters/velociraptor.blood): denegar por defecto, como el
+            // ImportError del original cuando faltaba pyvelociraptor. Nunca
+            // un stream vacío que parezca «consulta sin resultados».
+            let lines: Vec<str> = Vec.new<str>()
+            lines.push(
+                "❌ hunt requiere el canal Velociraptor (capa Live del operador, fuera del repo): sin capa provista no hay camino.",
+            )
+            lines.push(
+                "   El original fallaba con ImportError sin pyvelociraptor; aquí la capa gRPC se provee en el entrypoint.",
+            )
+            CmdResult { code: 1, lines: lines }
+        },
+        "harden" => cmd_harden(HardenArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+        })?,
+        "contain" => cmd_contain(ContainArgs {
+            database: p.database.clone(),
+            audit_database: p.audit_database.clone(),
+            proposal_id: p.proposal_id.clone(),
+            scope: p.scope.clone(),
+        })?,
+        "audit" => {
+            if p.audit_command == "verify" {
+                cmd_audit_verify(AuditVerifyArgs {
+                    database: p.database.clone(),
+                    audit: p.audit.clone(),
+                })?
+            } else {
+                // Original: audit sin verify imprime la ayuda y sale 1.
+                let lines: Vec<str> = Vec.new<str>()
+                lines.push(usage_help())
+                CmdResult { code: 1, lines: lines }
+            }
+        },
+        "prevent" => cmd_prevent(PreventArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+        })?,
+        "detect" => cmd_detect(DetectArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+        })?,
+        "register-probe" => cmd_register_probe(RegisterProbeArgs {
+            database: p.database.clone(),
+            case_id: p.case_id.clone(),
+            name: p.name.clone(),
+            ip: p.ip.clone(),
+        })?,
+        "chat" => cmd_chat(ChatArgs {
+            target: p.target.clone(),
+            model: p.model.clone(),
+            ollama_model: p.ollama_model.clone(),
+            openai_model: p.openai_model.clone(),
+        })?,
+        _ => {
+            // Defensivo (parse garantiza el comando): desconocido es uso.
+            let lines: Vec<str> = Vec.new<str>()
+            lines.push(usage_text("comando desconocido: ${p.command}"))
+            CmdResult { code: 1, lines: lines }
+        },
+    }
+}
+
+/// Despacha e imprime: cada línea a stdout y el código de salida del comando
+/// (0 terminó; 1 denegó o falló — contrato de docs/cli.md).
+priv fn finish(p: ParsedCli) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        mamori.llm.LLM,
+        AlertSource,
+        HumanPrompt,
+        ChatPrompt,
+        mamori.core.ActionAdapter,
+        mamori.notify.Notifier,
+        http.Client,
+        mamori.agents.ScopeSource,
+        mamori.detections.DetectionSource,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        std.Malformed,
+        mamori.core.StoreError,
+        mamori.core.PermissionError,
+        mamori.core.ApprovalError,
+        mamori.llm.LLMError,
+        mamori.report.ReportError,
+        mamori.agents.ScopeError,
+        mamori.plugins.PluginError,
+        CliError,
+    }
+{
+    let r = run_dispatch(p)?
+    for line in r.lines.clone() {
+        let out: str = line.clone()
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+    }
+    if r.code == 0 {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8
+    needs {
+        std.sys.Host,
+        std.sys.Stdio,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+    }
+    fails {
+        std.sys.IoError,
+        std.os.Errno,
+        std.Malformed,
+        mamori.core.StoreError,
+        mamori.core.PermissionError,
+        mamori.core.ApprovalError,
+        mamori.llm.LLMError,
+        mamori.report.ReportError,
+        mamori.agents.ScopeError,
+        mamori.plugins.PluginError,
+    }
+{
+    let argv = std.os.args()
+    match try parse_cli_args(argv) {
+        .Err(BinError.Usage { detail: d }) => {
+            // Error de uso: líneas (detalle + ayuda) y salida 1.
+            std.sys.Stdio.write_out(d)?
+            1u8
+        },
+        .Ok(p) => try {
+            // Configuración del stack: flags del comando (defaults argparse)
+            // + entorno (secretos y managers, nunca en el grafo).
+            let wazuh_cfg = mamori.adapters.wazuh.WazuhConfig {
+                host: p.wazuh_host.clone(),
+                user: p.wazuh_user.clone(),
+                password: p.wazuh_password.clone(),
+            }
+            let ar_cfg = mamori.adapters.wazuh.active_response_config_from_env()
+            let dt_cfg = mamori.adapters.darktrace.darktrace_config_from_env()
+            let scope_cfg = mamori.agents.scope_source_config_from_env()
+            let notify_cfg = mamori.notify.notify_config_from_env()
+            let ollama_cfg = mamori.llm.OllamaConfig {
+                model: p.ollama_model.clone(),
+                base_url: std.sys.Env.var_non_empty("MAMORI_OLLAMA_URL") ?? "http://127.0.0.1:11434",
+            }
+            let openai_cfg = mamori.llm.OpenAIConfig {
+                model: p.openai_model.clone(),
+                base_url: std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "",
+                api_key: std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? "",
+            }
+            // El backend sigue a --model (choices validados en el parse): dos
+            // stacks explícitos — provide no acepta capas construidas en un
+            // let, y la elección es del operador en la llamada, no del código.
+            match p.model {
+                "ollama" => provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Live,
+                    mamori.llm.LLM.Ollama(ollama_cfg),
+                    AlertSource.Wazuh(wazuh_cfg.clone()),
+                    HumanPrompt.Tty,
+                    ChatPrompt.Tty,
+                    mamori.agents.ScopeSource.Wazuh(scope_cfg),
+                    mamori.notify.Notifier.Auto(notify_cfg),
+                    mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
+                    mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
+                    mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
+                } {
+                    finish(p)?
+                },
+                "openai" => provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Live,
+                    mamori.llm.LLM.OpenAI(openai_cfg),
+                    AlertSource.Wazuh(wazuh_cfg.clone()),
+                    HumanPrompt.Tty,
+                    ChatPrompt.Tty,
+                    mamori.agents.ScopeSource.Wazuh(scope_cfg),
+                    mamori.notify.Notifier.Auto(notify_cfg),
+                    mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
+                    mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
+                    mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
+                } {
+                    finish(p)?
+                },
+                _ => {
+                    // Defensivo (el parse valida choices): desconocido es uso.
+                    std.sys.Stdio.eprintln("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+                    1u8
+                },
+            }
+        } catch {
+            // Prompt humano ilegible (terminal cerrado o no interactivo):
+            // denegación tipada con la voz del producto — la misma guardia
+            // que respond imprime. El resto de fallos se propaga (blood run
+            // los surfacea como failure tipado y sale ≠ 0).
+            CliError.ReadFailed { detail: d } => {
+                let msg: str = "❌ "
+                msg.push(d)
+                msg.push("\n")
+                std.sys.Stdio.write_out(msg)?
+                1u8
+            },
+            _ => ?,
+        },
+    }
+}

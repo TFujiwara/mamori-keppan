@@ -1,5 +1,5 @@
 // =============================================================================
-// Servidor web de Mamori — blood run mamori.web.serve.main
+// Servidor web de Mamori — blood run mamori.web.main
 //
 // Sirve la interfaz (SPA estática) y la API JSON sobre el mismo puerto,
 // bind a 127.0.0.1 (la interfaz nunca se expone a la red sin decisión

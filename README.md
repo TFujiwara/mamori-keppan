@@ -101,7 +101,7 @@ completa en [`docs/cli.md`](docs/cli.md).
 | `mamori triage` | — (v0.1) | Triaje de alertas Wazuh con informe y evidencias |
 | `mamori respond` | — (v0.4) | Propuesta de respuesta con aprobación humana |
 | `mamori sign-plugin` | — (v1.0) | Firma manifiestos de plugins |
-| `mamori prevent` | Prevention (prevención, propuestas) | Analiza el scope vivo y propone contramedidas al gate |
+| `mamori prevent` | Prevention (prevención, propuestas) | Analiza el scope vivo, propone contramedidas al gate y diseña honeypots/sondas (nunca despliega) |
 | `mamori detect` | — (responder) | Interpreta detecciones externas (Darktrace) y propone respuesta al gate |
 | `mamori register-probe` | — (prevención) | Propone el alta de una sonda Wazuh (otra puerta) |
 | `mamori chat` | — | REPL con un producto, las detecciones externas o el orquestador |
@@ -145,10 +145,15 @@ Variables de entorno (opcionales, con defaults sensatos):
 
 La web **aprueba y deniega** decisiones de nivel 2: identidad humana
 obligatoria (ni modelos ni modos automáticos), decisión registrada en el log
-firmado con la acción exacta y su hash. La **ejecución** queda en la CLI
-(`mamori contain`): alcance explícito y límite de ritmo. La interfaz no
-muestra comandos ni salidas de terminal; los comandos viven en la CLI y en
-[`docs/cli.md`](docs/cli.md).
+firmado con la acción exacta y su hash. También **ejecuta**: la ruta de
+acciones aprobadas (`POST /api/aprobaciones/{id}/ejecutar`) recomprueba
+estado aprobado, alcance explícito y ritmo antes de despachar por la capa de
+producción cableada del entorno (`WazuhManagerAdapter` + `DarktraceAdapter`),
+y entrega los lados de efectos (notificación + SIEM) con advertencias tipadas
+— sin configuración, la escritura rehúsa tipada (denegar por defecto). La CLI
+ejecuta con `mamori contain` (el mismo camino con sus mismas garantías). La
+interfaz no muestra comandos ni salidas de terminal; los comandos viven en la
+CLI y en [`docs/cli.md`](docs/cli.md).
 
 ## Roadmap
 
@@ -160,7 +165,7 @@ muestra comandos ni salidas de terminal; los comandos viven en la CLI y en
 | v0.4 | ✅ | Respuesta con aprobación humana: registro explícito, log firmado |
 | v0.5 | ✅ | Modo purple: emulación en laboratorio aislado + matriz de cobertura |
 | v1.0 | ✅ | Versión estable: plugins firmados (HMAC-SHA256), guía de adaptadores, interfaz web local con API viva |
-| Mamori Keppan (血判, este repo) | ✅ experimental | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
+| Mamori Keppan (血判, este repo) | ✅ experimental | Puerto tipado de v1.0: errores tipados, toolchain en compilación, inyección de servicios, web viva con ruta de ejecución, detecciones externas (Darktrace), prevención (diseños, sin despliegue), chat, capas Live, cableado de producción en CLI y web — [`docs/blood-vs-python.md`](docs/blood-vs-python.md) |
 
 ## Plugins firmados (v1.0)
 

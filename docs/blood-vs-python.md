@@ -64,9 +64,13 @@ audita con `pip-audit`.
 
 ## Lo que Python conserva (trade-off honesto)
 
-- **CLI ejecutable**: `mamori` es un script de consola en Python; en Blood los
-  comandos de producto (`cmd_watch`…`cmd_audit_verify`) son biblioteca testeada
-  y el wrapper binario está documentado como fase posterior (`cli.blood`).
+- **CLI ejecutable**: `mamori` es un script de consola en Python; en Blood la
+  CLI existe como entrypoint binario (`src/mamori/cli/bin.blood`:
+  `blood run mamori.cli.main -- <comando> [flags]`, superficie argparse del
+  original), pero la distribución como script de consola propio (`mamori` en
+  PATH) pertenece a la línea Python/PyPI. Los comandos de producto
+  (`cmd_watch`…`cmd_audit_verify`) son biblioteca testeada
+  (`src/mamori/cli/cli.blood`).
 - **Ecosistema**: clientes ollama/openai/pyvelociraptor, ORM SQLAlchemy,
   distribución en PyPI.
 - **Herramienta madura**: mypy/ruff/pytest con décadas-collective de pluginaje.

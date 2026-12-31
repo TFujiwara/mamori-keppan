@@ -60,10 +60,16 @@ Produce un informe Markdown con cada afirmación enlazada a evidencia del grafo.
 
 ## Respuesta con aprobación (v0.4)
 
-En esta versión: `cmd_respond` (biblioteca, testeada) con la aprobación humana
-por el servicio `HumanPrompt` (capa `Tty` en producción, `Scripted` en tests).
-El comando de shell (`MAMORI_AUDIT_KEY=<clave> mamori respond --alert-id 123456
---scope 10.0.5.20`) es de la versión de referencia Python.
+`cmd_respond` (biblioteca, testeada) con la aprobación humana por el servicio
+`HumanPrompt` (capa `Tty` en producción, `Scripted` en tests). El comando de
+shell de esta línea:
+
+```bash
+MAMORI_AUDIT_KEY=<clave> blood run mamori.cli.main -- respond --alert-id 123456 --scope 10.0.5.20
+```
+
+(El mismo comando con `mamori respond …` es de la versión de referencia
+Python.)
 
 El agente de respuesta **propone** una acción del registro explícito (solo
 acciones reversibles); una persona la aprueba o deniega en terminal

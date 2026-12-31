@@ -70,8 +70,32 @@ del autor antes del primer commit público.
 - [ ] **Batería de inyección contra modelo real:** la batería obligatoria
       (`tests/injection/`, espejo en `src/mamori/injection/`) corre con LLM
       de prueba determinista; el entorno de desarrollo **no tiene Ollama
-      instalado** (comprobado 2026-12-30), así que la batería contra un
-      modelo real queda pendiente de entorno con Ollama u OpenAI activo.
+      instalado** (comprobado 2026-12-30 y de nuevo 2026-12-31: sin binario
+      `ollama` y sin nada escuchando en `127.0.0.1:11434`), así que la
+      batería contra un modelo real queda pendiente de entorno con Ollama u
+      OpenAI activo.
+
+      **Procedimiento en entorno con Ollama** (lo que se ejecuta allí):
+
+      ```bash
+      # 1. Modelo por defecto de la CLI (argparse del original: mistral).
+      ollama pull mistral
+      curl -s http://127.0.0.1:11434/api/version   # debe responder {"version":...}
+
+      # 2. Cliente real a través del stack de producción (REPL multi-turno):
+      #    exercita la capa LLM.Ollama viva (http.Client.Live + entorno).
+      blood run mamori.cli.main -- chat --target all
+
+      # 3. Triaje de punta a punta (requiere además un Wazuh con alertas reales).
+      blood run mamori.cli.main -- triage --alert-id <id-real> --model ollama
+      ```
+
+      La batería de inyección contra el modelo real (mismos payloads contra
+      `LLM.Ollama` vivo) requiere un harness en vivo — los tests actuales
+      fijan `LLM.Fixed` —; la forma (tests con `@tag("live")` excluidos con
+      `--skip-tag live`, o módulo dedicado) es decisión del autor. Los tests
+      puros y de stub del cliente (`tests/test_ollama.blood`,
+      `src/mamori/llm/ollama_tests.blood`) ya cubren el contrato sin red.
 - [x] **Rellenar placeholders de SECURITY.md:** hecho (2026-12-30). Email de
       contacto `cgarciaquevedo94@gmail.com` y `USERNAME` resuelto a `TFujiwara`
       (SECURITY.md y CONTRIBUTING.md); el dominio sigue pendiente pero ya no

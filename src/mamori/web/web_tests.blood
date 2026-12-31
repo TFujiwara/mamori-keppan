@@ -328,6 +328,7 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
                 target: "watch",
                 message: "analiza mimikatz en prod-web-server",
                 history: Vec.new<mamori.llm.Message>(),
+                contexto: Option.None,
             },
         )
         assert r27.status == 200u16
@@ -344,11 +345,29 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
                 target: "detect",
                 message: "analiza mimikatz en prod-web-server",
                 history: Vec.new<mamori.llm.Message>(),
+                contexto: Option.None,
             },
         )
         assert r27b.status == 200u16
         let c27b: mamori.web.ChatRespuesta = r27b.json()?
         assert c27b.reply.contains("lsass")
+        // Contexto del operador (detecciones leídas en la interfaz): el
+        // campo decodea y el handler lo cablea a la sesión — el prompt lo
+        // marca como dato hostil (chat_prompt); aquí se verifica el
+        // decode del campo y que el turno responde.
+        let r27c = srv.post_json(
+            "/api/chat",
+            mamori.web.ChatPeticion {
+                target: "detect",
+                message: "analiza mimikatz en prod-web-server",
+                history: Vec.new<mamori.llm.Message>(),
+                contexto: Option.Some("- [darktrace] model_breach #pbid-dt-1 · objetivo=did=007"),
+            },
+        )
+        assert r27c.status == 200u16
+        let c27c: mamori.web.ChatRespuesta = r27c.json()?
+        assert c27c.reply.contains("lsass")
+        assert c27c.history.len() == 2u64
         // Objetivo desconocido: 400 con error tipado (denegar por defecto).
         let r28 = srv.post_json(
             "/api/chat",
@@ -356,6 +375,7 @@ test "web: API viva sobre el núcleo (casos, propuestas, decisiones, auditoría,
                 target: "nope",
                 message: "hola",
                 history: Vec.new<mamori.llm.Message>(),
+                contexto: Option.None,
             },
         )
         assert r28.status == 400u16

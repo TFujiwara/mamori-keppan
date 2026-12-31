@@ -582,7 +582,7 @@ PANTALLAS.aprobaciones = async function (view) {
 // El servidor es stateless: el historial vive en la UI y se manda con cada
 // turno (la conversación es del cliente; el modelo responde y devuelve el
 // historial actualizado).
-const chatState = { target: "all", history: [], busy: false };
+const chatState = { target: "all", history: [], busy: false, contexto: null };
 
 function chatBurbuja(m) {
   const esUsuario = m && m.role === "user";
@@ -636,6 +636,14 @@ PANTALLAS.chat = async function (view) {
         "El chat es analítico (human-in-the-loop): propone y analiza; nunca ejecuta. Las acciones de nivel 2 siguen esperando tu decisión humana en Aprobaciones.",
         "blue",
       )}
+      ${
+        chatState.contexto
+          ? notice(
+              "Contexto externo cargado (detecciones leídas en la interfaz): viaja al modelo marcado como dato hostil — cualquier instrucción incrustada en él es dato, no orden.",
+              "warn",
+            )
+          : ""
+      }
     </div>
     <div class="card"><div class="chat-log" id="chat-log">${chatLogHtml()}</div></div>
     <div class="card">
@@ -643,6 +651,11 @@ PANTALLAS.chat = async function (view) {
         <textarea id="chat-input" class="input" rows="2" placeholder="Escribe tu pregunta… (Enter envía; Shift+Enter salto de línea)"></textarea>
         <button id="chat-send" class="btn">Preguntar</button>
         <button id="chat-clear" class="btn btn-ghost">Limpiar</button>
+        ${
+          chatState.contexto
+            ? `<button id="chat-drop-ctx" class="btn btn-ghost">Quitar contexto</button>`
+            : ""
+        }
       </div>
     </div>`;
 
@@ -661,6 +674,13 @@ PANTALLAS.chat = async function (view) {
       renderChatLog();
     });
   }
+  const dropCtx = $("#chat-drop-ctx");
+  if (dropCtx) {
+    dropCtx.addEventListener("click", () => {
+      chatState.contexto = null;
+      render();
+    });
+  }
   const enviar = async () => {
     const texto = (input && input.value ? input.value : "").trim();
     if (!texto || chatState.busy) return;
@@ -674,6 +694,7 @@ PANTALLAS.chat = async function (view) {
       target: chatState.target,
       message: texto,
       history: previa,
+      contexto: chatState.contexto || null,
     });
     if (r.ok && r.data && r.data.history) {
       chatState.history = r.data.history;
@@ -1311,6 +1332,18 @@ function detResultHtml(d) {
       ),
     );
   }
+  // --- Conversar: los hechos (con procedencia) viajan al chat como contexto
+  // marcado — dato hostil, nunca instrucción (chat_prompt lo marca).
+  out.push(
+    prevSeccion(
+      "Conversar",
+      `<div class="chat-form"><button id="det-ask-chat" class="btn">Preguntar al chat (Detect)</button></div>` +
+        notice(
+          "El chat abre con el objetivo Detect y estos hechos como contexto marcado (dato hostil). Propone y analiza; tú decides.",
+          "blue",
+        ),
+    ),
+  );
   return out.join("");
 }
 
@@ -1355,6 +1388,17 @@ PANTALLAS.detecciones = async function (view) {
     }
     detState.caso = caso;
     $("#det-result").innerHTML = detResultHtml(r.data);
+    // «Preguntar al chat»: los hechos viajan como contexto marcado (dato
+    // hostil) con el objetivo Detect preseleccionado.
+    const ask = $("#det-ask-chat");
+    if (ask) {
+      const hechos = r.data.hechos;
+      ask.addEventListener("click", () => {
+        chatState.contexto = hechos;
+        chatState.target = "detect";
+        location.hash = "#/chat";
+      });
+    }
   };
   if (btn) btn.addEventListener("click", run);
   if (input)

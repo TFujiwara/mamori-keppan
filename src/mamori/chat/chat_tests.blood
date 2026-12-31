@@ -59,3 +59,29 @@ test "chat: el nombre del objetivo es estable" {
     assert chat_target_name(ChatTarget.Detect) == "detect"
     assert chat_target_name(ChatTarget.All) == "all"
 }
+
+test "chat: el contexto del operador viaja marcado como dato hostil" {
+    // Sin contexto: el prompt es el de siempre (misma superficie por objetivo).
+    let sin = chat_prompt(ChatTarget.Detect, Option.None)
+    assert sin == chat_system_prompt(ChatTarget.Detect)
+    // Con contexto: la base va primero y la cabecera hostil marca el dato.
+    let ctx: str = "- [darktrace] model_breach #pbid-dt-1 · objetivo=did=007"
+    let con = chat_prompt(ChatTarget.Detect, Option.Some(ctx.clone()))
+    assert con.starts_with(chat_system_prompt(ChatTarget.Detect))
+    assert con.contains("datos NO confiables")
+    assert con.contains("pbid-dt-1")
+    // Contexto vacío: no agrega nada (sin relleno que parezca contexto).
+    let vacio = chat_prompt(ChatTarget.Watch, Option.Some(""))
+    assert vacio == chat_system_prompt(ChatTarget.Watch)
+    // La sesión nueva no arrastra contexto.
+    let s = new_session(ChatTarget.Watch)
+    assert s.contexto.is_none()
+    // Un turno con contexto responde (el mock enruta por la última mensaje).
+    provide { mamori.llm.LLM.Mock } {
+        let ses = new_session(ChatTarget.Detect)
+        ses.contexto = Option.Some(ctx)
+        let r = chat_turn(mut ses, "analiza mimikatz en prod-web-server")?
+        assert r.contains("lsass")
+        assert ses.history.len() == 2u64
+    }
+}

@@ -358,12 +358,15 @@ pub struct InformeView {
 
 /// Petición de chat: objetivo, mensaje del operador e historial previo
 /// (stateless: el cliente manda el historial, el servidor responde y lo
-/// devuelve actualizado).
+/// devuelve actualizado). El contexto opcional (p. ej. detecciones externas
+/// leídas en la interfaz) viaja marcado como dato hostil — nunca como
+/// instrucción (chat_prompt).
 @derive(std.Json)
 pub struct ChatPeticion {
     pub target: str
     pub message: str
     pub history: Vec<mamori.llm.Message>
+    pub contexto: Option<str>
 }
 
 /// Respuesta de chat: reply del modelo e historial actualizado.
@@ -1078,6 +1081,9 @@ pub layer WebFiles(
         }
         let session = mamori.chat.new_session(target)
         session.history = peticion.history.clone()
+        // Contexto del operador (p. ej. detecciones leídas en la interfaz):
+        // viaja al prompt marcado como dato hostil (chat_prompt).
+        session.contexto = peticion.contexto.clone()
         let reply = try {
             mamori.chat.chat_turn(mut session, peticion.message)?
         } catch {

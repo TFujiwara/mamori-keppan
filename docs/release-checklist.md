@@ -88,13 +88,23 @@ del autor antes del primer commit público.
 
       # 3. Triaje de punta a punta (requiere además un Wazuh con alertas reales).
       blood run mamori.cli.main -- triage --alert-id <id-real> --model ollama
+
+      # 4. Harness vivo (marks `live`): smoke de round-trip + batería de
+      #    inyección con los mismos payloads contra el modelo real.
+      pytest -m live
       ```
 
       La batería de inyección contra el modelo real (mismos payloads contra
       `LLM.Ollama` vivo) requiere un harness en vivo — los tests actuales
-      fijan `LLM.Fixed` —; la forma (tests con `@tag("live")` excluidos con
-      `--skip-tag live`, o módulo dedicado) es decisión del autor. Los tests
-      puros y de stub del cliente (`tests/test_ollama.blood`,
+      fijan `LLM.Fixed`. **Forma decidida (autor, 2027-01-02): marks pytest
+      `live` en el repo Python** — implementado en `tests/test_ollama_live.py`
+      (round-trip chat/stream del cliente real + batería de inyección con los
+      payloads de `tests/injection/` importados, nunca duplicados, contra el
+      modelo real). Excluido por defecto con `addopts "-m 'not live'"` (la
+      suite normal y la CI no requieren Ollama) y se activa con `pytest -m
+      live`; sin Ollama escuchando el módulo salta con claridad (skip, no
+      error). El item sigue abierto hasta ejecutarlo contra un Ollama real.
+      Los tests puros y de stub del cliente (`tests/test_ollama.blood`,
       `src/mamori/llm/ollama_tests.blood`) ya cubren el contrato sin red.
 - [ ] **Smoke de las capas Live con binarios reales:** ni `velociraptor` ni
       `yara` están instalados en el entorno de desarrollo (comprobado

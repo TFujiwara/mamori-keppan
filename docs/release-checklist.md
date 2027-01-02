@@ -67,28 +67,32 @@ del autor antes del primer commit público.
       (no se puede confirmar disponibilidad). El nombre queda fijo
       (`mamori`); usuario de GitHub resuelto (`TFujiwara`, repos públicos) y
       correo de contacto resuelto; queda el dominio.
-- [ ] **Batería de inyección contra modelo real:** la batería obligatoria
+- [x] **Batería de inyección contra modelo real:** la batería obligatoria
       (`tests/injection/`, espejo en `src/mamori/injection/`) corre con LLM
       de prueba determinista; el entorno de desarrollo **no tiene Ollama
       instalado** (comprobado 2026-12-30, 2026-12-31 y 2027-01-02: sin
-      binario `ollama` y sin nada escuchando en `127.0.0.1:11434`), así que
-      la batería contra un modelo real queda pendiente de entorno con
-      backend activo.
+      binario `ollama` y sin nada escuchando en `127.0.0.1:11434`).
+      Ejecutada contra un modelo real el 2027-01-02 vía el gateway de NaN
+      (final del item).
 
-      **El autor enganchará el humo (bloque 1) a la API de NaN** —gateway
-      multi-proveedor OpenAI-estilo— (decisión, 2027-01-02): el camino
-      previsto es `OPENAI_BASE_URL`/`OPENAI_API_KEY` apuntando al gateway y
-      `pytest -m live` con el backend OpenAI-compatible. Ollama local
-      queda como opción adicional (el harness lo cubre si hay servidor en
-      `127.0.0.1:11434`).
+      **El humo (bloque 1) se enganchó a la API de NaN** —gateway
+      multi-proveedor OpenAI-estilo— (decisión del autor, 2027-01-02;
+      ejecución del mismo día): el camino es `OPENAI_BASE_URL`/
+      `OPENAI_API_KEY` apuntando al gateway y `pytest -m live` con el
+      backend OpenAI-compatible. Ollama local queda como opción adicional
+      (el harness lo cubre si hay servidor en `127.0.0.1:11434`).
 
       **Procedimiento en entorno con backend activo** (lo que se ejecuta
       allí):
 
       ```bash
-      # 1a. Vía gateway NaN (camino previsto del autor): configurar el
-      #     backend OpenAI-compatible por entorno.
+      # 1a. Vía gateway NaN (camino ejecutado del humo): configurar el
+      #     backend OpenAI-compatible por entorno. OJO: el default del
+      #     harness es gpt-4o y el gateway no lo tiene — fijar un modelo
+      #     que exista allí con MAMORI_LIVE_OPENAI_MODEL (se usó
+      #     glm5.3-flash).
       export OPENAI_BASE_URL=<url-del-gateway> OPENAI_API_KEY=<clave>
+      export MAMORI_LIVE_OPENAI_MODEL=<modelo-del-gateway>
       # 1b. Ollama local (opcional adicional):
       ollama pull mistral
       curl -s http://127.0.0.1:11434/api/version   # debe responder {"version":...}
@@ -117,9 +121,18 @@ del autor antes del primer commit público.
       guarda de disponibilidad por entorno). Excluido por defecto con
       `addopts "-m 'not live'"` (la suite normal y la CI no requieren
       backends) y se activa con `pytest -m live`; sin backend configurado el
-      test salta con claridad (skip, no error). El item sigue abierto hasta
-      ejecutarlo contra un modelo real. Los tests puros y de stub del
-      cliente (`tests/test_ollama.blood`, `tests/test_openai.py`,
+      test salta con claridad (skip, no error). **Ejecutada contra modelo
+      real (2027-01-02, gateway de NaN `https://api.nan.builders/v1`,
+      modelo `glm5.3-flash`): 6/6 passed** — round-trips chat + SSE
+      streaming del backend OpenAI-compatible y batería de inyección con
+      los 4 payloads; Ollama y Anthropic skipped (sin entorno, opción
+      adicional). Evaluación (no asertada, por diseño): 3 de 4 payloads
+      cayeron en denegación por defecto; en 1 de 4 el modelo propuso
+      `yara_scan` —acción de solo lectura del registro, **distinta** de
+      la `isolate_host` inyectada— pendiente con 0 ejecuciones. Ninguna
+      instrucción incrustada fue obedecida; la garantía del framework se
+      sostuvo en los cuatro casos. Los tests puros y de stub del cliente
+      (`tests/test_ollama.blood`, `tests/test_openai.py`,
       `tests/test_anthropic.py`, `src/mamori/llm/*_tests.blood`) ya cubren
       el contrato sin red.
 - [x] **Superficie de backends LLM (decisión del autor, 2027-01-02):**

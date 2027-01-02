@@ -1,0 +1,232 @@
+/// Tests del cliente Anthropic con el stub determinista de http.Client.
+///
+/// Sin red: cada ruta se sirve desde ClientStubConfig. Cubre el contrato que
+/// el puerto hereda del Python (test_anthropic.py): respuesta 200 parseada
+/// con sus tokens (solo bloques `text`), status no-200 como error de red,
+/// cuerpo ilegible o sin content como BadReply (denegar por defecto),
+/// auth por headers x-api-key + anthropic-version (no Bearer) y `system`
+/// como parámetro de primer nivel fuera de `messages` (omitido si vacío).
+namespace mamori.llm
+
+/// Ejecuta anthropic_chat y devuelve un marcador del resultado para
+/// aserciones. Los errores inesperados se re-lanzan (?): el test falla con
+/// el error real.
+priv fn anthropic_outcome(cfg: AnthropicConfig, messages: Vec<Message>) -> str
+    needs { http.Client }
+{
+    try {
+        let r = anthropic_chat(cfg, messages)?
+        "ok:${r.text}:${r.tokens_used}"
+    } catch {
+        LLMError.Network { .. } => "network",
+        LLMError.BadReply { .. } => "bad_reply",
+        http.ClientError.Request { .. } => "client_request",
+        http.ClientError.Response { .. } => "client_response",
+    }
+}
+
+priv fn anthropic_test_config() -> AnthropicConfig {
+    AnthropicConfig {
+        model: "claude-sonnet-4-5",
+        base_url: "https://api.test",
+        api_key: "sk-ant-test",
+        max_tokens: 1024,
+    }
+}
+
+priv fn anthropic_test_messages() -> Vec<Message> {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "user", content: "Hola" })
+    messages
+}
+
+test "anthropic_chat: 200 parsea bloques text y tokens" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    r#"{"content": [{"type": "text", "text": "Hola, soy "}, {"type": "tool_use", "id": "tu_1"}, {"type": "text", "text": "Claude."}], "usage": {"input_tokens": 10, "output_tokens": 5}}"#,
+                ),
+            ],
+        })
+    } {
+        // Solo los bloques `text` aportan texto, en orden (tool_use se
+        // ignora, fiel al filtro de Python).
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages())
+            == "ok:Hola, soy Claude.:15"
+    }
+}
+
+test "anthropic_chat: status no-200 es error de red" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    500,
+                    "{}",
+                ),
+            ],
+        })
+    } {
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "network"
+    }
+}
+
+test "anthropic_chat: 200 con cuerpo ilegible es BadReply" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    "esto-no-es-json",
+                ),
+            ],
+        })
+    } {
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "bad_reply"
+    }
+}
+
+test "anthropic_chat: content vacío es BadReply (denegar por defecto)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    r#"{"content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
+                ),
+            ],
+        })
+    } {
+        // Python habría devuelto texto vacío; aquí se deniega (misma
+        // convención que openai.blood con las choices vacías).
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "bad_reply"
+    }
+}
+
+test "anthropic_chat: sin usage los tokens cuentan 0" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    r#"{"content": [{"type": "text", "text": "x"}]}"#,
+                ),
+            ],
+        })
+    } {
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "ok:x:0"
+    }
+}
+
+test "anthropic_chat: contadores nulos cuentan 0 (fiel al `or 0` de Python)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    r#"{"content": [{"type": "text", "text": "x"}], "usage": {"input_tokens": null, "output_tokens": null}}"#,
+                ),
+            ],
+        })
+    } {
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "ok:x:0"
+    }
+}
+
+test "anthropic_chat: sin ruta registrada el stub falla en el transporte" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {})
+    } {
+        // Sin default_reply: RequestError.Transport → ClientError.Request.
+        assert anthropic_outcome(anthropic_test_config(), anthropic_test_messages()) == "client_request"
+    }
+}
+
+test "anthropic: la auth viaja en x-api-key + anthropic-version (no Bearer)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute.text(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/v1/messages" },
+                    200,
+                    r#"{"content": [{"type": "text", "text": "x"}]}"#,
+                ),
+            ],
+        })
+    } {
+        anthropic_chat(anthropic_test_config(), anthropic_test_messages())?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let req = reqs[0].clone()
+        // La API de Anthropic no usa Bearer: x-api-key con la clave y el
+        // header de versión de la API.
+        let api_key_hdr = req.headers.get("x-api-key") ?? ""
+        let version_hdr = req.headers.get("anthropic-version") ?? ""
+        assert api_key_hdr == "sk-ant-test"
+        assert version_hdr == ANTHROPIC_API_VERSION
+        assert !req.headers.contains("Authorization")
+    }
+}
+
+test "anthropic: el payload lleva model, max_tokens y messages sin system" {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "system", content: "Eres un analista." })
+    messages.push(Message { role: "user", content: "Hola" })
+    let cfg = AnthropicConfig {
+        model: "claude-sonnet-4-5",
+        base_url: "https://api.test",
+        api_key: "sk-ant-test",
+        max_tokens: 2048,
+    }
+    let payload = anthropic_payload(cfg, messages)
+    let decoded = try std.json.decode<AnthropicRequest>(payload)
+    let r = match decoded {
+        .Ok(r) => r,
+        .Err(_) => fail LLMError.BadReply { detail: "payload ilegible" },
+    }
+    assert r.model == "claude-sonnet-4-5"
+    assert r.max_tokens == 2048
+    // system sale de messages y va como parámetro de primer nivel.
+    assert r.system == "Eres un analista."
+    assert r.messages.len() == 1
+    assert r.messages[0].role == "user"
+    assert r.messages[0].content == "Hola"
+    assert !r.stream
+}
+
+test "anthropic: system vacío se omite del payload (fiel al `if system:`)" {
+    let payload = anthropic_payload(anthropic_test_config(), anthropic_test_messages())
+    // anthropic_test_messages() no trae system: la clave no debe viajar.
+    assert !payload.contains("system")
+}
+
+test "anthropic: system se une con saltos de línea (fiel al join de Python)" {
+    let messages = Vec.new<Message>()
+    messages.push(Message { role: "system", content: "A" })
+    messages.push(Message { role: "system", content: "B" })
+    messages.push(Message { role: "user", content: "C" })
+    let (system, rest): (str, Vec<Message>) = anthropic_split_messages(messages)
+    assert system == "A\nB"
+    assert rest.len() == 1
+    assert rest[0].role == "user"
+}
+
+test "anthropic: base_url vacía usa la por defecto de la API" {
+    assert effective_anthropic_base_url("") == "https://api.anthropic.com"
+    assert effective_anthropic_base_url("https://proxy.test") == "https://proxy.test"
+}

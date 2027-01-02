@@ -130,6 +130,7 @@ test "cli: respond sin terminal interactiva no aprueba (propuesta pendiente)" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r.code == 1
         // La guardia: sin terminal, la propuesta queda pendiente (última
@@ -180,6 +181,7 @@ test "cli: triage completo abre el caso, lee la telemetría y genera informe" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r.code == 0
         assert std.text.contains(r.lines[0], "Caso abierto: case-777")
@@ -223,6 +225,7 @@ priv fn triage_args(adapter: str, model: str, output: Option<str>) -> TriageArgs
         model: model.clone(),
         ollama_model: "mistral",
         openai_model: "gpt-4o",
+        anthropic_model: "claude-sonnet-4-5",
     }
 }
 
@@ -244,6 +247,7 @@ priv fn respond_args_cli(enable: bool, model: str) -> RespondArgs {
         model: model.clone(),
         ollama_model: "mistral",
         openai_model: "gpt-4o",
+        anthropic_model: "claude-sonnet-4-5",
     }
 }
 
@@ -518,6 +522,7 @@ test "cli: watch agrupa alertas en un caso y deja rastro (esquema 2)" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r.code == 0
         assert std.text.contains(r.lines[0], "Caso abierto: case-777+888")
@@ -562,6 +567,7 @@ test "cli: watch sin alert-id sale 1" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r.code == 1
         assert std.text.contains(r.lines[0], "al menos un --alert-id")
@@ -806,6 +812,7 @@ test "cli: contain ejecuta una acción aprobada con su identificador (esquema 2)
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r1.code == 0
         let graph = mamori.core.CaseGraph {
@@ -879,6 +886,7 @@ test "cli: contain niega una acción no aprobada (solo se ejecutan aprobadas)" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r1.code == 0
         let graph = mamori.core.CaseGraph {
@@ -984,6 +992,7 @@ priv fn chat_args(target: str, model: str) -> ChatArgs {
         model: model.clone(),
         ollama_model: "llama3",
         openai_model: "gpt-4o-mini",
+        anthropic_model: "claude-sonnet-4-5",
     }
 }
 
@@ -1095,6 +1104,7 @@ test "cli: contain notifica la ejecución; un fallo de entrega es advertencia" {
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r1.code == 0
         let graph = mamori.core.CaseGraph {
@@ -1165,6 +1175,7 @@ test "cli: contain registra la alerta en el SIEM si el indexer está configurado
             model: "ollama",
             ollama_model: "mistral",
             openai_model: "gpt-4o",
+            anthropic_model: "claude-sonnet-4-5",
         })?
         assert r1.code == 0
         let graph = mamori.core.CaseGraph {

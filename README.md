@@ -21,7 +21,7 @@ documentadas en [`docs/blood-vs-python.md`](docs/blood-vs-python.md).
 - La telemetría es un dato hostil
 - Solo lectura por defecto
 - Toda acción exige aprobación humana
-- Agnóstico del modelo (OpenAI, Ollama, LM Studio)
+- Agnóstico del modelo (Ollama, OpenAI-compatible, Anthropic)
 - Todo verificable: cada afirmación enlaza a evidencia
 
 ## Arquitectura

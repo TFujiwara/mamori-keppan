@@ -68,6 +68,7 @@ pub struct TriageArgs {
     pub model: str
     pub ollama_model: str
     pub openai_model: str
+    pub anthropic_model: str
 }
 
 /// Argumentos de `respond` (superficie argparse del original).
@@ -87,6 +88,7 @@ pub struct RespondArgs {
     pub model: str
     pub ollama_model: str
     pub openai_model: str
+    pub anthropic_model: str
 }
 
 /// Argumentos de `sign-plugin`.
@@ -109,6 +111,7 @@ pub struct WatchArgs {
     pub model: str
     pub ollama_model: str
     pub openai_model: str
+    pub anthropic_model: str
 }
 
 /// Argumentos de `hunt` (v1.0: investigar con consultas de solo lectura —
@@ -447,9 +450,9 @@ pub fn cmd_triage(args: TriageArgs) -> CmdResult
     lines.push(fetched_msg)
 
     // 3. Modelo: el CLI valida el nombre; la construcción vive en la raíz de
-    //    composición (capa LLM.Ollama / futura LLM.OpenAI).
-    if args.model != "ollama" && args.model != "openai" {
-        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+    //    composición (capas LLM.Ollama / LLM.OpenAI / LLM.Anthropic).
+    if args.model != "ollama" && args.model != "openai" && args.model != "anthropic" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'")
         return CmdResult { code: 1, lines: lines }
     }
 
@@ -601,8 +604,8 @@ pub fn cmd_respond(args: RespondArgs) -> CmdResult
         },
     }
 
-    if args.model != "ollama" && args.model != "openai" {
-        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+    if args.model != "ollama" && args.model != "openai" && args.model != "anthropic" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'")
         return CmdResult { code: 1, lines: lines }
     }
 
@@ -864,8 +867,8 @@ pub fn cmd_watch(args: WatchArgs) -> CmdResult
         lines.push("⚠️  Solo se soporta 'wazuh' como adaptador en v1.0")
         return CmdResult { code: 1, lines: lines }
     }
-    if args.model != "ollama" && args.model != "openai" {
-        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+    if args.model != "ollama" && args.model != "openai" && args.model != "anthropic" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'")
         return CmdResult { code: 1, lines: lines }
     }
     let graph = mamori.core.CaseGraph {
@@ -2089,6 +2092,7 @@ pub struct ChatArgs {
     pub ollama_model: str
     /// Nombre del modelo OpenAI.
     pub openai_model: str
+    pub anthropic_model: str
 }
 
 /// Palabras de salida del REPL (coincidencia exacta tras trim).
@@ -2128,8 +2132,8 @@ pub fn cmd_chat(args: ChatArgs) -> CmdResult
         },
     }
     // Backend (misma validación que el resto de comandos).
-    if args.model != "ollama" && args.model != "openai" {
-        lines.push("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+    if args.model != "ollama" && args.model != "openai" && args.model != "anthropic" {
+        lines.push("❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'")
         return CmdResult { code: 1, lines: lines }
     }
     let header: str = "🧠 Chat con Mamori · objetivo: "

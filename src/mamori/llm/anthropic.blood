@@ -1,0 +1,217 @@
+/// Cliente Anthropic (Claude) vía su API HTTP (/v1/messages)
+/// (puerto de src/mamori/llm/anthropic.py).
+///
+/// Habla HTTP directo con el endpoint /v1/messages a través del servicio
+/// http.Client: en producción se provee la capa Live; en pruebas,
+/// Client.Stub (determinista, sin red). La separación lectura/acción del
+/// framework se mantiene: este cliente solo LEE del modelo; nunca ejecuta
+/// nada.
+///
+/// Por qué cliente propio y no un OpenAI-compatible con otro base_url: la
+/// API de Anthropic NO es compatible con OpenAI — auth por header
+/// `x-api-key` (no Bearer), `system` como parámetro de primer nivel (no un
+/// mensaje dentro de `messages`), respuesta en bloques de contenido (solo
+/// los de tipo `text` aportan texto) y `max_tokens` como parámetro
+/// OBLIGATORIO.
+///
+/// Adaptación del puerto: Python usaba httpx crudo con timeout y omitía
+/// `system` cuando venía vacío. En Blood el transporte es http.Client
+/// (RequestOptions: headers x-api-key + anthropic-version) y el
+/// equivalente de esa omisión es `@std.Json(omit_empty: true)` sobre
+/// `system`. Un status no-200 es LLMError.Network (el backend falló); un
+/// 200 con cuerpo ilegible o sin `content` es LLMError.BadReply (en
+/// Python la forma inesperada era NetworkError: aquí la denegación tipada
+/// es BadReply, misma convención que openai.blood con las choices).
+/// `chat_stream` queda como característica de transporte (los agentes del
+/// framework son síncronos): el contrato del servicio es `chat`.
+namespace mamori.llm
+
+/// Versión de la API de Anthropic (header `anthropic-version`; misma
+/// constante que API_VERSION de Python).
+pub const ANTHROPIC_API_VERSION: str = "2023-06-01"
+
+/// Configuración de un backend Anthropic.
+pub struct AnthropicConfig {
+    pub model: str = "claude-sonnet-4-5"
+    /// Vacía: la por defecto de la API (https://api.anthropic.com, igual
+    /// que DEFAULT_BASE_URL de Python).
+    pub base_url: str = ""
+    /// Clave del operador para el header `x-api-key`. En la práctica
+    /// obligatoria: el CLI deniega tipada antes de montar el stack si
+    /// ANTHROPIC_API_KEY no está en el entorno (misma guardia que la CLI
+    /// Python). Una clave vacía aquí nunca llega a un stack montado.
+    pub api_key: str = ""
+    /// Parámetro OBLIGATORIO de la API de Anthropic (mismo default que
+    /// Python: cubre las respuestas del framework —bloques de análisis y
+    /// propuestas JSON—; ajustar si el uso lo pide).
+    pub max_tokens: u64 = 1024
+}
+
+/// Payload de /v1/messages (wire): modelo, max_tokens obligatorio,
+/// mensajes (sin system) y stream=false (los agentes del framework son
+/// síncronos, como el contrato del servicio LLM — misma fijación que
+/// ChatRequest de Ollama). `system` se omite cuando viene vacío (fiel al
+/// `if system:` de Python).
+@derive(std.Json)
+pub struct AnthropicRequest {
+    pub model: str
+    pub max_tokens: u64
+    @std.Json(omit_empty: true)
+    pub system: str = ""
+    pub messages: Vec<Message>
+    pub stream: bool
+}
+
+/// Un bloque de contenido de la respuesta (wire). Solo los de tipo `text`
+/// aportan texto; el resto (tool_use, thinking…) se ignora (fiel al
+/// filtro de Python). `text` ausente cuenta como "".
+@derive(std.Json)
+pub struct AnthropicContentBlock {
+    pub type: str
+    pub text: str = ""
+}
+
+/// Contadores de tokens: null/ausente cuenta como 0 (fiel al `or 0` de
+/// Python sobre usage.input_tokens/output_tokens).
+@derive(std.Json, Copy)
+pub struct AnthropicUsage {
+    pub input_tokens: Option<u64> = Option.None
+    pub output_tokens: Option<u64> = Option.None
+}
+
+/// Respuesta completa de /v1/messages (wire).
+@derive(std.Json)
+pub struct AnthropicReply {
+    pub content: Vec<AnthropicContentBlock>
+    pub usage: Option<AnthropicUsage> = Option.None
+}
+
+/// Separa los mensajes: `system` pasa al parámetro de primer nivel
+/// (Anthropic no acepta el rol system dentro de `messages`, unidos con
+/// "\n") y user/assistant pasan tal cual (fiel a _split_messages de
+/// Python).
+pub fn anthropic_split_messages(messages: Vec<Message>) -> (str, Vec<Message>) {
+    let system_parts: Vec<str> = Vec.new<str>()
+    let rest: Vec<Message> = Vec.new<Message>()
+    for m in messages.clone() {
+        if m.role == "system" {
+            system_parts.push(m.content.clone())
+        } else {
+            rest.push(m.clone())
+        }
+    }
+    (std.text.join(system_parts, "\n"), rest)
+}
+
+/// Construye el payload JSON de la petición (función pura, testeable sin
+/// red).
+pub fn anthropic_payload(cfg: AnthropicConfig, messages: Vec<Message>) -> str {
+    let (system, rest): (str, Vec<Message>) = anthropic_split_messages(messages)
+    std.json.encode(AnthropicRequest {
+        model: cfg.model.clone(),
+        max_tokens: cfg.max_tokens,
+        system: system,
+        messages: rest,
+        stream: false,
+    })
+}
+
+/// Base URL efectiva: vacía significa la por defecto de la API (fiel al
+/// base_url=None de Python, que cae en DEFAULT_BASE_URL).
+pub fn effective_anthropic_base_url(move base_url: str) -> str {
+    if base_url.len() == 0 {
+        "https://api.anthropic.com"
+    } else {
+        base_url
+    }
+}
+
+/// Parsea el cuerpo de una respuesta 200 de Anthropic (función pura).
+/// Denegar por defecto: JSON ilegible o sin bloques de contenido es
+/// BadReply; el texto se compone solo de los bloques `text` en orden.
+pub fn parse_anthropic_reply(body: str) -> LLMResult fails { LLMError } {
+    let decoded = try std.json.decode<AnthropicReply>(body)
+    let reply = match decoded {
+        .Ok(r) => r,
+        .Err(_) => fail LLMError.BadReply {
+            detail: "la respuesta de Anthropic no es JSON válido"
+        },
+    }
+    if reply.content.is_empty() {
+        fail LLMError.BadReply { detail: "la respuesta de Anthropic no trae content" }
+    }
+    let text: str = ""
+    for block in reply.content.clone() {
+        if block.type == "text" {
+            text.push(block.text)
+        }
+    }
+    let usage_tokens: u64 = match reply.usage {
+        .Some(u) => (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
+        .None => 0,
+    }
+    LLMResult {
+        text: text,
+        tokens_used: usage_tokens,
+    }
+}
+
+/// Conversación con Anthropic: POST /v1/messages y parseo de la respuesta.
+///
+/// Un status no-200 es LLMError.Network (el backend falló); un 200 con
+/// cuerpo ilegible o sin content es LLMError.BadReply. El transporte
+/// (http.ClientError) se propaga tal cual: quien llama decide si
+/// reintentar.
+pub fn anthropic_chat(cfg: AnthropicConfig, messages: Vec<Message>) -> LLMResult
+    needs { http.Client }
+    fails { LLMError, http.ClientError }
+{
+    let payload = anthropic_payload(cfg, messages)
+    let base = effective_anthropic_base_url(cfg.base_url.clone())
+    let url: str = base
+    url.push("/v1/messages")
+    // La auth de Anthropic no es Bearer: x-api-key + anthropic-version
+    // (fiel a _headers() de Python). El content-type lo pone el propio
+    // ClientBody.Json.
+    let options = http.RequestOptions {
+        headers: [
+            ("x-api-key", cfg.api_key.clone()),
+            ("anthropic-version", ANTHROPIC_API_VERSION),
+        ],
+    }
+    let resp = http.Client.post(url, http.ClientBody.Json { data: payload }, options)?
+    if resp.status != 200 {
+        fail LLMError.Network { detail: "Anthropic respondió con status ${resp.status}" }
+    }
+    // Cuerpo no-UTF8: ?? lo deja como texto vacío y el decode lo convierte
+    // en BadReply (denegar por defecto, sin inventar contenido).
+    parse_anthropic_reply(resp.body.to_str() ?? "")?
+}
+
+/// Capa de producción del servicio LLM: el servicio hablándole a
+/// Anthropic.
+///
+/// En pruebas se provee LLM.Fixed/LLM.Mock; en producción,
+/// `provide { LLM.Anthropic(cfg) }` junto a un http.Client real. El agente
+/// no sabe qué backend hay detrás: solo ve el servicio.
+pub layer LLM.Anthropic(move cfg: AnthropicConfig): LLM needs { http.Client } {
+    fn chat(messages: Vec<Message>) -> LLMResult fails { LLMError } {
+        // El contrato del servicio es LLMError: el error de transporte se
+        // mapea en la frontera de la capa (denegar por defecto: un fallo de
+        // red es un error, nunca texto vacío que el agente interprete).
+        try {
+            anthropic_chat(cfg, messages)?
+        } catch {
+            http.ClientError.Request { .. } => fail LLMError.Network {
+                detail: "fallo de red hacia Anthropic"
+            },
+            http.ClientError.Response { .. } => fail LLMError.Network {
+                detail: "la respuesta de Anthropic no se pudo leer"
+            },
+            _ => ?,
+        }
+    }
+    fn model_name() -> str {
+        cfg.model.clone()
+    }
+}

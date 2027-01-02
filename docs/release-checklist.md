@@ -70,42 +70,76 @@ del autor antes del primer commit público.
 - [ ] **Batería de inyección contra modelo real:** la batería obligatoria
       (`tests/injection/`, espejo en `src/mamori/injection/`) corre con LLM
       de prueba determinista; el entorno de desarrollo **no tiene Ollama
-      instalado** (comprobado 2026-12-30 y de nuevo 2026-12-31: sin binario
-      `ollama` y sin nada escuchando en `127.0.0.1:11434`), así que la
-      batería contra un modelo real queda pendiente de entorno con Ollama u
-      OpenAI activo.
+      instalado** (comprobado 2026-12-30, 2026-12-31 y 2027-01-02: sin
+      binario `ollama` y sin nada escuchando en `127.0.0.1:11434`), así que
+      la batería contra un modelo real queda pendiente de entorno con
+      backend activo.
 
-      **Procedimiento en entorno con Ollama** (lo que se ejecuta allí):
+      **El autor enganchará el humo (bloque 1) a la API de NaN** —gateway
+      multi-proveedor OpenAI-estilo— (decisión, 2027-01-02): el camino
+      previsto es `OPENAI_BASE_URL`/`OPENAI_API_KEY` apuntando al gateway y
+      `pytest -m live` con el backend OpenAI-compatible. Ollama local
+      queda como opción adicional (el harness lo cubre si hay servidor en
+      `127.0.0.1:11434`).
+
+      **Procedimiento en entorno con backend activo** (lo que se ejecuta
+      allí):
 
       ```bash
-      # 1. Modelo por defecto de la CLI (argparse del original: mistral).
+      # 1a. Vía gateway NaN (camino previsto del autor): configurar el
+      #     backend OpenAI-compatible por entorno.
+      export OPENAI_BASE_URL=<url-del-gateway> OPENAI_API_KEY=<clave>
+      # 1b. Ollama local (opcional adicional):
       ollama pull mistral
       curl -s http://127.0.0.1:11434/api/version   # debe responder {"version":...}
 
       # 2. Cliente real a través del stack de producción (REPL multi-turno):
-      #    exercita la capa LLM.Ollama viva (http.Client.Live + entorno).
-      blood run mamori.cli.main -- chat --target all
+      #    exercita la capa LLM viva (http.Client.Live + entorno).
+      blood run mamori.cli.main -- chat --target all          # --model ollama (default)
+      blood run mamori.cli.main -- chat --target all --model openai
 
       # 3. Triaje de punta a punta (requiere además un Wazuh con alertas reales).
       blood run mamori.cli.main -- triage --alert-id <id-real> --model ollama
 
-      # 4. Harness vivo (marks `live`): smoke de round-trip + batería de
-      #    inyección con los mismos payloads contra el modelo real.
+      # 4. Harness vivo (marks `live`, en el repo Python): smoke de
+      #    round-trip + batería de inyección con los mismos payloads contra
+      #    el modelo real, para los tres backends según entorno disponible.
       pytest -m live
       ```
 
       La batería de inyección contra el modelo real (mismos payloads contra
-      `LLM.Ollama` vivo) requiere un harness en vivo — los tests actuales
+      el backend vivo) requiere un harness en vivo — los tests actuales
       fijan `LLM.Fixed`. **Forma decidida (autor, 2027-01-02): marks pytest
-      `live` en el repo Python** — implementado en `tests/test_ollama_live.py`
+      `live` en el repo Python** — implementado en `tests/test_llm_live.py`
       (round-trip chat/stream del cliente real + batería de inyección con los
       payloads de `tests/injection/` importados, nunca duplicados, contra el
-      modelo real). Excluido por defecto con `addopts "-m 'not live'"` (la
-      suite normal y la CI no requieren Ollama) y se activa con `pytest -m
-      live`; sin Ollama escuchando el módulo salta con claridad (skip, no
-      error). El item sigue abierto hasta ejecutarlo contra un Ollama real.
-      Los tests puros y de stub del cliente (`tests/test_ollama.blood`,
-      `src/mamori/llm/ollama_tests.blood`) ya cubren el contrato sin red.
+      modelo real; Ollama, OpenAI-compatible y Anthropic, cada uno con su
+      guarda de disponibilidad por entorno). Excluido por defecto con
+      `addopts "-m 'not live'"` (la suite normal y la CI no requieren
+      backends) y se activa con `pytest -m live`; sin backend configurado el
+      test salta con claridad (skip, no error). El item sigue abierto hasta
+      ejecutarlo contra un modelo real. Los tests puros y de stub del
+      cliente (`tests/test_ollama.blood`, `tests/test_openai.py`,
+      `tests/test_anthropic.py`, `src/mamori/llm/*_tests.blood`) ya cubren
+      el contrato sin red.
+- [x] **Superficie de backends LLM (decisión del autor, 2027-01-02):**
+      Anthropic con **backend directo** en ambos repos (elección del autor
+      frente a vía gateway): su API no es compatible con OpenAI (auth por
+      `x-api-key`, `system` como parámetro de primer nivel, respuesta en
+      bloques de contenido, `max_tokens` obligatorio), por eso lleva cliente
+      propio — `src/mamori/llm/anthropic.py` (httpx crudo) y espejo
+      `src/mamori/llm/anthropic.blood` (http.Client, capa `LLM.Anthropic`).
+      `--model` acepta `ollama|openai|anthropic` en los comandos que lo
+      declaran; `--anthropic-model` (default `claude-sonnet-4-5`);
+      `ANTHROPIC_API_KEY` obligatoria (sin ella deniega tipada antes de
+      montar el stack) y `ANTHROPIC_BASE_URL` permite apuntar a un proxy que
+      hable el formato de Anthropic. El backend OpenAI-compatible se
+      configura por entorno (`OPENAI_BASE_URL`/`OPENAI_API_KEY`, ahora
+      también en la CLI Python —parity con Blood—) para engancharlo al
+      gateway de NaN. Otros proveedores no OpenAI-estilo: se decidirá
+      cuando aparezcan. Tests: `tests/test_anthropic.py` +
+      `src/mamori/llm/anthropic_tests.blood` (sin red); docs README y
+      docs/cli.md actualizados en ambos repos.
 - [ ] **Smoke de las capas Live con binarios reales:** ni `velociraptor` ni
       `yara` están instalados en el entorno de desarrollo (comprobado
       2026-12-31). Las capas Live están cubiertas por tests de contrato

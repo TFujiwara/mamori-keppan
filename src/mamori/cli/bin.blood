@@ -31,6 +31,9 @@
 //   MAMORI_OLLAMA_URL     base del backend Ollama (default http://127.0.0.1:11434)
 //   OPENAI_API_KEY        clave del backend OpenAI (como el paquete openai)
 //   OPENAI_BASE_URL       base del backend OpenAI (vacía: la de la API)
+//   ANTHROPIC_API_KEY     clave del backend Anthropic (obligatoria con --model anthropic)
+//   ANTHROPIC_BASE_URL    base del backend Anthropic (vacía: la de la API;
+//                         proxy que hable el formato de Anthropic)
 // =============================================================================
 
 namespace mamori.cli
@@ -68,6 +71,7 @@ pub struct ParsedCli {
     pub model: str
     pub ollama_model: str
     pub openai_model: str
+    pub anthropic_model: str
     pub audit_database: str
     /// `--enable-response`: activa explícitamente el nivel 2.
     pub enable_response: bool
@@ -104,6 +108,7 @@ priv fn parsed_defaults() -> ParsedCli {
         model: "ollama",
         ollama_model: "mistral",
         openai_model: "gpt-4o",
+        anthropic_model: "claude-sonnet-4-5",
         audit_database: "audit.db",
         enable_response: false,
         plugin_dir: "",
@@ -143,7 +148,8 @@ priv fn usage_help() -> str {
     s.push("  deploy-honeypot   proponer el despliegue de un honeypot/decoy vía active-response\n")
     s.push("  chat              REPL con un producto o con el orquestador\n")
     s.push("\nFlags comunes: --database (default mamori.db), --scope (alcance explícito),\n")
-    s.push("--model ollama|openai, --ollama-model (default mistral), --openai-model (default gpt-4o).\n")
+    s.push("--model ollama|openai|anthropic, --ollama-model (default mistral), --openai-model (default gpt-4o),\n")
+    s.push("--anthropic-model (default claude-sonnet-4-5).\n")
     s.push("Entorno: MAMORI_AUDIT_KEY, MAMORI_NOTIFY, MAMORI_WAZUH_*, MAMORI_AR_*, MAMORI_DARKTRACE_*.\n")
     s
 }
@@ -179,9 +185,9 @@ priv fn is_known_command(command: str) -> bool {
         || command == "chat"
 }
 
-/// Si el comando declara --model (y con él, choices ollama|openai del
-/// original). sign-plugin/contain/audit/register-probe/deploy-honeypot no lo
-/// declaran: pasárselo es flag desconocido (fiel a argparse).
+/// Si el comando declara --model (y con él, choices ollama|openai|anthropic
+/// del original). sign-plugin/contain/audit/register-probe/deploy-honeypot no
+/// lo declaran: pasárselo es flag desconocido (fiel a argparse).
 priv fn accepts_model(command: str) -> bool {
     command == "triage"
         || command == "respond"
@@ -205,6 +211,7 @@ priv fn accepts(command: str, flag: str) -> bool {
         || flag == "--output"
         || flag == "--scope"
     let llm = flag == "--model" || flag == "--ollama-model" || flag == "--openai-model"
+        || flag == "--anthropic-model"
     match command {
         "triage" => wazuh_read || llm,
         "respond" =>
@@ -348,6 +355,7 @@ pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
             "--model" => p.model = val,
             "--ollama-model" => p.ollama_model = val,
             "--openai-model" => p.openai_model = val,
+            "--anthropic-model" => p.anthropic_model = val,
             "--audit-database" => p.audit_database = val,
             "--case" => p.case_id = val,
             "--vql" => p.vql = val,
@@ -419,11 +427,11 @@ pub fn parse_cli_args(argv: Vec<str>) -> ParsedCli fails { BinError } {
         },
         _ => {},
     }
-    // Valor de --model (choices=["ollama","openai"] del original): la misma
-    // línea que usan los cmd_* para que el mensaje no cambie según quien
-    // valide.
-    if accepts_model(command) && p.model != "ollama" && p.model != "openai" {
-        fail BinError.Usage { detail: "❌ Modelo no reconocido. Usa 'ollama' o 'openai'\n" }
+    // Valor de --model (choices=["ollama","openai","anthropic"] del
+    // original): la misma línea que usan los cmd_* para que el mensaje no
+    // cambie según quien valide.
+    if accepts_model(command) && p.model != "ollama" && p.model != "openai" && p.model != "anthropic" {
+        fail BinError.Usage { detail: "❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'\n" }
     }
     p
 }
@@ -480,6 +488,7 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             model: p.model.clone(),
             ollama_model: p.ollama_model.clone(),
             openai_model: p.openai_model.clone(),
+            anthropic_model: p.anthropic_model.clone(),
         })?,
         "respond" => cmd_respond(RespondArgs {
             adapter: p.adapter.clone(),
@@ -495,6 +504,7 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             model: p.model.clone(),
             ollama_model: p.ollama_model.clone(),
             openai_model: p.openai_model.clone(),
+            anthropic_model: p.anthropic_model.clone(),
         })?,
         "sign-plugin" => cmd_sign_plugin(SignPluginArgs { plugin_dir: p.plugin_dir.clone() })?,
         "watch" => cmd_watch(WatchArgs {
@@ -509,6 +519,7 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             model: p.model.clone(),
             ollama_model: p.ollama_model.clone(),
             openai_model: p.openai_model.clone(),
+            anthropic_model: p.anthropic_model.clone(),
         })?,
         "hunt" => cmd_hunt(HuntArgs {
             database: p.database.clone(),
@@ -566,6 +577,7 @@ priv fn run_dispatch(p: ParsedCli) -> CmdResult
             model: p.model.clone(),
             ollama_model: p.ollama_model.clone(),
             openai_model: p.openai_model.clone(),
+            anthropic_model: p.anthropic_model.clone(),
         })?,
         _ => {
             // Defensivo (parse garantiza el comando): desconocido es uso.
@@ -677,9 +689,17 @@ pub fn main() -> u8
                 base_url: std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "",
                 api_key: std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? "",
             }
-            // El backend sigue a --model (choices validados en el parse): dos
-            // stacks explícitos — provide no acepta capas construidas en un
-            // let, y la elección es del operador en la llamada, no del código.
+            let anthropic_key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY")
+            let anthropic_cfg = mamori.llm.AnthropicConfig {
+                model: p.anthropic_model.clone(),
+                base_url: std.sys.Env.var_non_empty("ANTHROPIC_BASE_URL") ?? "",
+                api_key: anthropic_key.clone() ?? "",
+                max_tokens: 1024,
+            }
+            // El backend sigue a --model (choices validados en el parse):
+            // tres stacks explícitos — provide no acepta capas construidas
+            // en un let, y la elección es del operador en la llamada, no
+            // del código.
             match p.model {
                 "ollama" => provide {
                     std.tasks.PoolTasks,
@@ -715,9 +735,36 @@ pub fn main() -> u8
                 } {
                     finish(p)?
                 },
+                "anthropic" => match anthropic_key {
+                    // La API de Anthropic exige clave: sin ANTHROPIC_API_KEY
+                    // en el entorno se deniega tipada antes de montar el
+                    // stack (misma guardia que la CLI Python, que devuelve
+                    // None y termina el comando).
+                    .None => {
+                        std.sys.Stdio.eprintln("❌ Falta la variable de entorno ANTHROPIC_API_KEY. Expórtala para usar --model anthropic")
+                        1u8
+                    },
+                    .Some(_) => provide {
+                        std.tasks.PoolTasks,
+                        http.DnsLookup,
+                        http.Client.Live,
+                        mamori.llm.LLM.Anthropic(anthropic_cfg),
+                        AlertSource.Wazuh(wazuh_cfg.clone()),
+                        HumanPrompt.Tty,
+                        ChatPrompt.Tty,
+                        mamori.agents.ScopeSource.Wazuh(scope_cfg),
+                        mamori.notify.Notifier.Auto(notify_cfg),
+                        mamori.adapters.wazuh.ActionAdapter.WazuhManager(wazuh_cfg, ar_cfg),
+                        mamori.adapters.darktrace.ActionAdapter.DarktraceAdapter(dt_cfg.clone()),
+                        mamori.adapters.darktrace.DetectionSource.Darktrace(dt_cfg),
+                        mamori.adapters.velociraptor.VelociraptorAPI.Live(vrl_cfg.clone()),
+                    } {
+                        finish(p)?
+                    },
+                },
                 _ => {
                     // Defensivo (el parse valida choices): desconocido es uso.
-                    std.sys.Stdio.eprintln("❌ Modelo no reconocido. Usa 'ollama' o 'openai'")
+                    std.sys.Stdio.eprintln("❌ Modelo no reconocido. Usa 'ollama', 'openai' o 'anthropic'")
                     1u8
                 },
             }

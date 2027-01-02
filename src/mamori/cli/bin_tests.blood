@@ -334,6 +334,8 @@ test "bin: --model inválido es Usage (choices del original)" {
         BinError.Usage { detail: d } => d,
     }
     assert detail.contains("Modelo no reconocido")
+    // El mensaje nombra las tres choices (la misma línea que los cmd_*).
+    assert detail.contains("anthropic")
     // Modelo válido pasa (y viaja al stack).
     let ok: Vec<str> = Vec.new<str>()
     ok.push("harden")
@@ -346,6 +348,27 @@ test "bin: --model inválido es Usage (choices del original)" {
     let p = parse_cli_args(ok)?
     assert p.model == "openai"
     assert p.openai_model == "gpt-x"
+}
+
+test "bin: --model anthropic y --anthropic-model son superficie válida" {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("triage")
+    argv.push("--alert-id")
+    argv.push("1")
+    argv.push("--model")
+    argv.push("anthropic")
+    argv.push("--anthropic-model")
+    argv.push("claude-x")
+    let p = parse_cli_args(argv)?
+    assert p.model == "anthropic"
+    assert p.anthropic_model == "claude-x"
+    // El default de argparse es claude-sonnet-4-5 (el mismo del CLI Python).
+    let bare: Vec<str> = Vec.new<str>()
+    bare.push("chat")
+    bare.push("--target")
+    bare.push("all")
+    let p2 = parse_cli_args(bare)?
+    assert p2.anthropic_model == "claude-sonnet-4-5"
 }
 
 test "bin: falta el valor de un flag es Usage" {

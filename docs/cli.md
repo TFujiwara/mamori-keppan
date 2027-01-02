@@ -57,7 +57,7 @@ mamori watch --alert-id 123456 --alert-id 123457 --scope 10.0.5.20
 | `--database` | Grafo del caso (default `mamori.db`) |
 | `--output` | Directorio donde guardar el informe |
 | `--scope` | Hosts/cuentas/redes en alcance |
-| `--model` | `ollama` (default) u `openai` |
+| `--model` | `ollama` (default), `openai` o `anthropic` |
 
 ### `mamori hunt` — investigar y correlacionar (solo lectura)
 
@@ -224,7 +224,7 @@ mamori prevent --case case-123456
 |------|-------------|
 | `--case` | Caso al que se cuelgan las propuestas (debe existir) |
 | `--database` | Grafo del caso |
-| `--model` | `ollama` (default) u `openai` |
+| `--model` | `ollama` (default), `openai` o `anthropic` |
 
 ### `mamori detect` — detecciones externas al gate
 
@@ -244,7 +244,7 @@ MAMORI_DARKTRACE_PRIVATE_TOKEN=... mamori detect --case case-123456
 |------|-------------|
 | `--case` | Caso al que se cuelga la propuesta (debe existir) |
 | `--database` | Grafo del caso |
-| `--model` | `ollama` (default) u `openai` |
+| `--model` | `ollama` (default), `openai` o `anthropic` |
 
 Sin configuración (`MAMORI_DARKTRACE_*`) o con la fuente caída, deniega
 tipado: nunca un listado vacío que parezca «sin detecciones».
@@ -326,9 +326,28 @@ mamori chat --target all
 | Flag | Significado |
 |------|-------------|
 | `--target` | `watch`, `hunt`, `harden`, `contain`, `detect` o `all` |
-| `--model` | `ollama` (default) u `openai` |
+| `--model` | `ollama` (default), `openai` o `anthropic` |
 
 Sin terminal donde leer deniega (código 1): el REPL es interacción humana.
+
+## Backends LLM
+
+`--model` elige el backend; cada backend tiene su flag de modelo:
+
+| Backend | `--model` | Flag de modelo (default) | Configuración por entorno |
+|---------|-----------|--------------------------|--------------------------|
+| Ollama (local) | `ollama` (default) | `--ollama-model` (`mistral`) | `MAMORI_OLLAMA_URL` (default `http://127.0.0.1:11434`) |
+| OpenAI-compatible | `openai` | `--openai-model` (`gpt-4o`) | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (vacía: la de la API; gateways tipo NaN, vLLM, LM Studio…) |
+| Anthropic | `anthropic` | `--anthropic-model` (`claude-sonnet-4-5`) | `ANTHROPIC_API_KEY` (obligatoria: sin ella deniega tipada), `ANTHROPIC_BASE_URL` (vacía: la de la API; proxy que hable el formato de Anthropic) |
+
+Los tres backends hablan HTTP directo vía `http.Client` (capa Live en
+producción, `Client.Stub` en pruebas): no necesitan SDK de ningún
+proveedor. La API de Anthropic no es compatible con OpenAI (auth por
+`x-api-key`, `system` como parámetro de primer nivel, respuesta en
+bloques), por eso tiene cliente propio. El modelo es una herramienta de
+análisis, no fuente de verdad: lo que devuelve viaja como dato y las
+acciones de nivel 2 siguen el flujo de aprobación existente sea cual sea
+el backend.
 
 ## Modelo de seguridad de la CLI
 
